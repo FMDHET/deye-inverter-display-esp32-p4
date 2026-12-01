@@ -184,6 +184,7 @@
                        border-top:2px solid var(--acc);
                        border-bottom:1px solid var(--tbg); font-weight:600; }
   section.tab[hidden] { display:none; }
+  .card[hidden] { display:none !important; }   /* Unterkarten im Modbus-TCP-Reiter */
   section.tab > .lead { color:var(--mut); margin:0 0 14px; font-size:12px; }
 
 /* ---- system / update tab ---- */
@@ -309,7 +310,33 @@
   /* Akkus sperren: Name und Zustand in festen Spalten, damit beide Zeilen fluchten */
   /* Akku-Felder: kompakte Kacheln -- Zustand oben (Batteriesymbol rechts),
      darunter Sperre, Zwangsbetrieb, (BYD) Ladegrenze mit kleinen Bedienelementen */
-  .em-bats { display:grid; gap:10px; grid-template-columns:repeat(auto-fill,minmax(270px,320px)); margin:10px 0 0; align-items:start; }
+  /* Kachelraster im Status: ein Platz (.em-slot) = eine Spalte, die Akkus zwei.
+     Eine Zeile ist so hoch wie ihr hoechster Platz; ein Stapel aus zwei kleinen
+     Kacheln teilt sich diese Hoehe, steht er neben einem Akku, ist er also genau
+     so hoch wie der. */
+  .em-grid { display:grid; gap:10px; margin:10px 0 0; align-items:stretch; position:relative;
+             grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); }
+  .em-slot { display:flex; flex-direction:column; gap:10px; min-width:0; position:relative; }
+  .em-slot.em-big { grid-column:span 2; }
+  .em-slot > .tile { flex:1 1 auto; }
+  .em-slot:not(:has(> .tile:not([hidden]))) { display:none; }
+  .em-grid .tile { position:relative; }
+  .em-grid .tile .lbl, .em-grid .tile .bt-head .lbl { cursor:grab; touch-action:none; user-select:none; -webkit-user-select:none; }
+  .em-grid .tile .lbl::after { content:"\283F"; margin-left:6px; opacity:0; transition:opacity .15s; letter-spacing:0; }
+  .em-grid .tile:hover .lbl::after { opacity:.55; }
+  .em-grid .tile.em-src-drag { opacity:.3; }
+  .em-ghost { position:fixed; z-index:50; pointer-events:none; margin:0; box-shadow:0 10px 28px rgba(0,0,0,.28);
+              opacity:.95; cursor:grabbing; transform:rotate(-1deg); }
+  body.em-dragging, body.em-dragging * { cursor:grabbing !important; user-select:none; -webkit-user-select:none; }
+  /* Einrast-Anzeige: Balken zwischen zwei Plaetzen oder halbe Kachel beim Stapeln */
+  .em-drop { position:absolute; z-index:40; pointer-events:none; border-radius:6px;
+             transition:left .08s, top .08s, width .08s, height .08s; }
+  .em-drop.bar  { background:var(--acc); width:4px; }
+  .em-drop.half { border:2px dashed var(--acc); background:color-mix(in srgb, var(--acc) 14%, transparent); }
+  .em-gridbar { margin:8px 0 0; display:flex; gap:6px 8px; flex-wrap:wrap; justify-content:flex-end; align-items:center; }
+  .em-gridbar button { font-size:11px; color:var(--mut); }
+  .em-gridbar .hint { margin-right:auto; }
+  .em-gridbar[hidden] { display:none; }
   .em-battile .bt-head { position:relative; padding-right:36px; min-height:60px; }
   .em-battile .bt-head svg.em-bat { position:absolute; right:0; top:0; height:60px; width:auto; aspect-ratio:40 / 96; display:block; }
   .em-battile .bt-head svg.em-bat text { font-size:17px; }
@@ -420,7 +447,12 @@
     #emRefRow .hint { grid-column:1 / -1; }
 
     /* Akku-Felder untereinander; Eingaben bleiben bei 16 px (iOS zoomt sonst) */
-    .em-bats { grid-template-columns:1fr; }
+    .em-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+    .em-slot { gap:6px; }
+    .em-gridbar:not([hidden]) { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px; }
+    .em-gridbar .hint { grid-column:1 / -1; margin:0; }
+    .em-gridbar .hint:empty { display:none; }
+    .em-gridbar button { font-size:11px; padding:6px 4px; min-height:40px; }
     .em-battile input, .em-battile select { font-size:16px; height:34px; }
     .em-battile button { font-size:14px; height:34px; padding:2px 8px; }
 
@@ -695,7 +727,7 @@
   <button data-tab="em" data-short="Energie">Energie</button>
   <button data-tab="cfg" data-short="Einstell.">Einstellungen</button>
   <button data-tab="regs" data-short="Register">Modbus-Register</button>
-  <button data-tab="frm" data-short="Fronius">Fronius-Simulator</button>
+  <button data-tab="frm" data-short="Modbus TCP">Modbus-TCP-Simulator</button>
   <button data-tab="sys" data-short="System">System &amp; Update</button>
 </nav>
 
@@ -964,15 +996,18 @@
   </div>
   <div class="tiles" id="emTiles">
     <div class="tile em-wide" id="emTNow"><div class="lbl">Jetzt</div><div class="val">&ndash;</div><div class="foot"></div></div>
-    <div class="tile" id="emTPrice"><div class="lbl">Strompreis jetzt</div><div class="val">&ndash;</div><div class="foot"></div></div>
-    <div class="tile" id="emTMix"><div class="lbl">Netzmix jetzt</div><div class="val">&ndash;</div><div class="foot"></div></div>
-    <div class="tile" id="emTPv"><div class="lbl">PV-Prognose heute</div><div class="val">&ndash;</div><div class="foot"></div></div>
-    <div class="tile" id="emTSave"><div class="lbl">Erwartete Ersparnis</div><div class="val">&ndash;</div><div class="foot"></div></div>
-    <div class="tile" id="emTSig"><div class="lbl">Verbraucher-Signale</div><div class="val">&ndash;</div><div class="foot"></div></div>
   </div>
-  <!-- Die beiden Akkus: Zustand oben, darunter Sperre, Zwangsbetrieb, (BYD) Ladegrenze -->
-  <div class="em-bats">
-    <div class="tile em-battile" id="emTDeye">
+  <!-- Kachelraster: per Ziehen am Titel umsortieren, zwei kleine Kacheln lassen sich
+       zu einem Stapel so hoch wie eine Akku-Kachel uebereinanderlegen (emGrid-Modul).
+       Jede Kachel steht in einem .em-slot; die Akkus sind doppelt breit. -->
+  <div class="em-grid" id="emGrid">
+    <div class="em-slot"><div class="tile" id="emTPrice" data-k="price"><div class="lbl">Strompreis jetzt</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="em-slot"><div class="tile" id="emTMix" data-k="mix"><div class="lbl">Netzmix jetzt</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="em-slot"><div class="tile" id="emTPv" data-k="pv"><div class="lbl">PV-Prognose heute</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="em-slot"><div class="tile" id="emTSave" data-k="save"><div class="lbl">Erwartete Ersparnis</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="em-slot"><div class="tile" id="emTSig" data-k="sig"><div class="lbl">Verbraucher-Signale</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <!-- Die beiden Akkus: Zustand oben, darunter Sperre, Zwangsbetrieb, (BYD) Ladegrenze -->
+    <div class="em-slot em-big"><div class="tile em-battile" id="emTDeye" data-k="deye">
       <div class="bt-head"><div class="lbl">Deye-Akku</div><div class="val">&ndash;</div><div class="foot"></div></div>
       <div class="bt-sec em-lock" data-bat="deye">
         <h4>Sperre <b class="em-lock-state">–</b></h4>
@@ -996,7 +1031,8 @@
         <p class="hint em-force-state">–</p>
       </div>
     </div>
-    <div class="tile em-battile" id="emTByd">
+    </div>
+    <div class="em-slot em-big"><div class="tile em-battile" id="emTByd" data-k="byd">
       <div class="bt-head"><div class="lbl">BYD-Akku</div><div class="val">&ndash;</div><div class="foot"></div></div>
       <div class="bt-sec em-lock" data-bat="byd">
         <h4>Sperre <b class="em-lock-state">–</b></h4>
@@ -1024,7 +1060,13 @@
         <div class="bt-cap"><select aria-label="Obere Ladegrenze des BYD-Akkus"></select></div>
         <span class="hint em-lock-msg"></span>
       </div>
-    </div>
+    </div></div>
+  </div>
+  <div class="em-gridbar" id="emGridBar" hidden>
+    <span class="hint" id="emGridMsg"></span>
+    <button type="button" data-act="save" title="Diese Anordnung auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst angeordnet hat">Als Standard speichern</button>
+    <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Anordnung zurück">Standardanordnung</button>
+    <button type="button" data-act="factory" title="Die eingebaute Anordnung">Werksanordnung</button>
   </div>
   <p class="hint nomob" style="margin:8px 0 0;"><b>Sperre:</b> der Akku gibt nichts ab, l&auml;dt aber weiter aus PV-&Uuml;berschuss (etwa w&auml;hrend das Auto l&auml;dt);
     Deye &uuml;ber die Z&auml;hler-Emulation, nach einem Ausfall des Displays nach 2 Minuten wieder frei; BYD &uuml;ber den Fronius, das Display hebt die Sperre
@@ -1334,9 +1376,17 @@
 </section>
 
 <section class="tab" id="tab-frm" hidden>
-  <p class="lead">Der Deye als Fronius Smart Meter der Kategorie Erzeuger, &uuml;ber Modbus TCP.</p>
+  <p class="lead">Das Display als Modbus-TCP-Server im LAN: als Fronius-Z&auml;hler f&uuml;r den Deye
+     und als Br&uuml;cke, &uuml;ber die man den Deye per Modbus TCP abfragt. Beide teilen sich einen Port.</p>
 
-  <div class="card" data-sec="frmstate">
+  <div class="formrow" style="margin:0 0 12px;">
+    <span class="seg" role="tablist" aria-label="Unterkarte" id="mbSub">
+      <button type="button" data-sub="frm" role="tab">Fronius-Simulator</button>
+      <button type="button" data-sub="gw" role="tab">Deye-Bridge</button>
+    </span>
+  </div>
+
+  <div class="card" data-sec="frmstate" data-sub="frm">
     <h2>Fronius-Simulator</h2>
     <div class="formrow" style="margin:0 0 12px;">
       <span id="frmState" class="pill">&hellip;</span>
@@ -1349,7 +1399,7 @@
     </div>
   </div>
 
-  <div class="card" data-sec="frmcfg">
+  <div class="card" data-sec="frmcfg" data-sub="frm">
     <h2>Einstellung</h2>
     <div class="formrow">
       <span class="sw"><input type="checkbox" id="frmEn"> <label for="frmEn" style="font-size:13px;color:var(--fg);">Z&auml;hler anbieten</label></span>
@@ -1366,7 +1416,7 @@
     </div>
   </div>
 
-  <div class="card" data-sec="frmhow">
+  <div class="card" data-sec="frmhow" data-sub="frm">
   <details class="fold" id="frmHow">
     <summary><h2>Am Fronius einrichten</h2></summary>
     <ol class="hint" style="margin:10px 0 0 18px; padding:0; line-height:1.6;">
@@ -1374,6 +1424,74 @@
       <li>IP <b id="frmIp"></b>, Port <b id="frmPort2"></b>, Modbus-Adresse <b id="frmUnit2"></b></li>
       <li>Kategorie <b>Erzeuger</b>, dann <b>Scan</b></li>
       <li>Seriennummer ge&auml;ndert: am Fronius neu scannen</li>
+    </ol>
+  </details>
+  </div>
+
+  <div class="card" data-sec="gwstate" data-sub="gw" hidden>
+    <h2>Deye-Bridge</h2>
+    <div class="formrow" style="margin:0 0 12px;">
+      <span id="gwState" class="pill">&hellip;</span>
+    </div>
+    <div class="tiles">
+      <div class="tile" id="gwTC"><div class="lbl">Clients</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="gwTO"><div class="lbl">Beantwortet</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="gwTE"><div class="lbl">Ohne Antwort</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="gwTR"><div class="lbl">Abgewiesen</div><div class="val">&ndash;</div><div class="foot"></div></div>
+    </div>
+  </div>
+
+  <div class="card" data-sec="gwcfg" data-sub="gw" hidden>
+    <h2>Einstellung</h2>
+    <div class="formrow">
+      <span class="sw"><input type="checkbox" id="gwEn"> <label for="gwEn" style="font-size:13px;color:var(--fg);">Bridge an</label></span>
+      <label>Port
+        <select id="gwPort"><option>502</option><option>503</option><option>1502</option><option>5020</option></select></label>
+      <label>Antwortzeit
+        <select id="gwTmo"><option value="300">300 ms</option><option value="500">500 ms</option>
+          <option value="800">800 ms</option><option value="1000">1000 ms</option><option value="1500">1500 ms</option>
+          <option value="2000">2000 ms</option><option value="3000">3000 ms</option><option value="5000">5000 ms</option></select></label>
+    </div>
+    <div class="formrow" id="gwBuses"></div>
+    <div class="formrow">
+      <button class="primary" id="gwSave">Speichern</button>
+      <span class="hint" id="gwMsg"></span>
+    </div>
+    <p class="hint" style="margin:8px 0 0;">Nur Busse in der Rolle Master werden gebr&uuml;ckt; auf einem
+       Slave-Bus fragt der Deye selbst ab, eine eingeschobene Anfrage w&uuml;rde kollidieren. Rolle,
+       Slave-ID und Baudrate stellt man am Display ein (Einstellungen &rarr; Mod RTU). Der Port gilt
+       auch f&uuml;r den Fronius-Simulator.</p>
+  </div>
+
+  <div class="card" data-sec="gwtest" data-sub="gw" hidden>
+    <h2>Testabfrage</h2>
+    <p class="hint" style="margin:0 0 10px;">Liest &uuml;ber denselben Weg wie ein Modbus-TCP-Client:
+       gleiche Zuordnung der Unit-ID, gleicher RS485-Bus, gleiche Antwortzeit.</p>
+    <div class="formrow">
+      <label>Unit-ID <input type="number" class="num" id="gwTU" min="1" max="247" value="1" style="width:70px;"></label>
+      <label>Funktion
+        <select id="gwTF"><option value="3">03 Holding</option><option value="4">04 Input</option></select></label>
+      <label>Register <input type="number" class="num" id="gwTA" min="0" max="65535" value="3" style="width:90px;"></label>
+      <label>Anzahl <input type="number" class="num" id="gwTN" min="1" max="32" value="5" style="width:60px;"></label>
+      <button class="primary" id="gwTGo">Lesen</button>
+      <span class="hint" id="gwTMsg">Register 3&ndash;7: Seriennummer des Deye</span>
+    </div>
+    <table id="gwTTbl" style="margin-top:10px;" hidden>
+      <thead><tr><th>Register</th><th>Dezimal</th><th>Hex</th><th>Vorzeichen</th><th>Text</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="card" data-sec="gwhow" data-sub="gw" hidden>
+  <details class="fold" id="gwHow">
+    <summary><h2>Deye per Modbus TCP abfragen</h2></summary>
+    <ol class="hint" style="margin:10px 0 0 18px; padding:0; line-height:1.6;">
+      <li>Im Client (Home Assistant, Modbus-Werkzeug, Skript) <b>Modbus TCP</b> w&auml;hlen, nicht RTU over TCP</li>
+      <li>IP <b id="gwIp"></b>, Port <b id="gwPort2"></b>, Unit-ID <b id="gwUnit2"></b> (Slave-ID des Deye)</li>
+      <li>Holding-Register lesen (Funktion 03), wie in der Deye-Registertabelle; Schreiben (06/16) geht ebenso</li>
+      <li>H&ouml;chstens <b id="gwMax"></b> Verbindungen gleichzeitig; nicht schneller als einmal pro Sekunde abfragen,
+          der Bus wird mit dem Display geteilt</li>
+      <li id="gwFrmNote" hidden>Unit-ID <b id="gwFrmUnit"></b> geh&ouml;rt dem Fronius-Simulator und geht nicht an den Deye</li>
     </ol>
   </details>
   </div>
@@ -5324,12 +5442,414 @@ renderPlanes();
       })
       .catch(function (e) { m.textContent = "Fehler: " + e.message; });
   });
-  window.frmTabVisible = function (visible) {
+  window.frmSubVisible = function (visible) {
     if (visible && !timer) { poll(); timer = setInterval(poll, 2000); }
     if (!visible && timer) { clearInterval(timer); timer = null; }
   };
   if (window.matchMedia && matchMedia("(max-width:640px)").matches) $("frmHow").open = false;
   else $("frmHow").open = true;
+})();
+
+/* ---------------- Deye-Bridge (Modbus TCP -> RS485) ----------------
+ * Pollt /api/gw nur, solange die Unterkarte sichtbar ist. */
+(function () {
+  var timer = null, loaded = false, last = null;
+  function $(id) { return document.getElementById(id); }
+  function num(x) { return Number(x).toLocaleString("de-DE"); }
+  function tile(id, val, foot, cls) {
+    var t = $(id);
+    t.querySelector(".val").textContent = val;
+    t.querySelector(".val").className = "val" + (cls ? " " + cls : "");
+    t.querySelector(".foot").textContent = foot || "";
+  }
+  var BUS = ["A", "B"];
+  function busOk(b) { return b.en && b.role === 0; }
+  function bridged(d) {
+    var out = [];
+    d.bus.forEach(function (b, i) { if (b.gw) out.push(i); });
+    return out;
+  }
+  function buildBuses(d) {
+    var box = $("gwBuses");
+    box.textContent = "";
+    d.bus.forEach(function (b, i) {
+      var sp = document.createElement("span"); sp.className = "sw";
+      var cb = document.createElement("input"); cb.type = "checkbox"; cb.id = "gwBus" + i;
+      cb.checked = !!(d.mask & (1 << i));
+      var lb = document.createElement("label"); lb.htmlFor = cb.id;
+      lb.style.fontSize = "13px"; lb.style.color = "var(--fg)";
+      lb.textContent = "Bus " + BUS[i] + " — " +
+        (!b.en ? "aus" : (b.role === 0 ? "Master, Slave-ID " + b.id + ", " + b.baud + " Bd"
+                                       : "Slave (Zähler für den Deye), nicht brückbar"));
+      if (!busOk(b)) { cb.disabled = true; lb.style.color = "var(--mut)"; }
+      sp.appendChild(cb); sp.appendChild(lb); box.appendChild(sp);
+    });
+  }
+  function render(d) {
+    last = d;
+    var on = bridged(d);
+    var st = $("gwState"), txt, cls;
+    if (!d.en)              { txt = "aus"; cls = ""; }
+    else if (!d.listening)  { txt = "Port " + d.port + " nicht belegt"; cls = "bad"; }
+    else if (!on.length)    { txt = "kein Bus gebrückt (Master nötig)"; cls = "bad"; }
+    else if (d.clients)     { txt = "aktiv · Bus " + on.map(function (i) { return BUS[i]; }).join("+"); cls = "ok"; }
+    else                    { txt = "bereit · Bus " + on.map(function (i) { return BUS[i]; }).join("+"); cls = "hot"; }
+    st.textContent = txt; st.className = "pill" + (cls ? " " + cls : "");
+
+    tile("gwTC", d.clients + " / " + d.maxcl, "Port " + d.port);
+    tile("gwTO", num(d.ok), "Anfragen an den Deye");
+    tile("gwTE", num(d.err), d.err ? "Ausnahme 0x0A/0x0B" : "", d.err ? "pos" : "");
+    tile("gwTR", num(d.rej),
+         d.rej ? (d.errno === 23 ? "Socket-Vorrat leer" : (d.errno ? "errno " + d.errno : "Client-Limit")) : "",
+         d.rej ? "pos" : "");
+
+    var unit = on.length ? d.bus[on[0]].id : (d.bus[0] ? d.bus[0].id : 1);
+    $("gwIp").textContent = location.hostname;
+    $("gwPort2").textContent = d.port;
+    $("gwUnit2").textContent = on.length > 1
+      ? on.map(function (i) { return d.bus[i].id + " (Bus " + BUS[i] + ")"; }).join(" oder ") : unit;
+    $("gwMax").textContent = d.maxcl;
+    $("gwFrmNote").hidden = !d.frm_en;
+    $("gwFrmUnit").textContent = d.frm_unit;
+    if (!loaded) {            /* Formular nur einmal fuellen, sonst ueberschreibt das Polling die Eingabe */
+      loaded = true;
+      $("gwEn").checked = !!d.en;
+      $("gwPort").value = String(d.port);
+      $("gwTmo").value = String(d.tmo);
+      if ($("gwTmo").value !== String(d.tmo)) {
+        var o = document.createElement("option"); o.value = d.tmo; o.textContent = d.tmo + " ms";
+        $("gwTmo").appendChild(o); $("gwTmo").value = String(d.tmo);
+      }
+      $("gwTU").value = unit;
+      buildBuses(d);
+    }
+  }
+  function poll() {
+    fetch("/api/gw", { cache: "no-store" }).then(function (r) { return r.json(); })
+      .then(render).catch(function () {
+        var st = $("gwState"); st.textContent = "keine Verbindung zum Display"; st.className = "pill bad";
+      });
+  }
+  function jget(url) {
+    return fetch(url, { cache: "no-store" }).then(function (r) {
+      if (r.status === 401) throw new Error("Anmeldung nötig");
+      return r.json();
+    });
+  }
+  $("gwSave").addEventListener("click", function () {
+    var m = $("gwMsg"), mask = 0;
+    if (!last) { m.textContent = "noch keine Daten vom Display"; return; }
+    last.bus.forEach(function (b, i) { var cb = $("gwBus" + i); if (cb && cb.checked) mask |= (1 << i); });
+    m.textContent = "speichert…";
+    jget("/api/gw/set?en=" + ($("gwEn").checked ? 1 : 0) + "&port=" + $("gwPort").value +
+         "&tmo=" + $("gwTmo").value + "&mask=" + mask)
+      .then(function (j) {
+        if (!j.ok) throw new Error(j.err || "abgelehnt");
+        m.textContent = "gespeichert"; loaded = false; render(j.st);
+      })
+      .catch(function (e) { m.textContent = "Fehler: " + e.message; });
+  });
+  function txt2(v) {
+    var a = v >> 8, b = v & 255;
+    function c(x) { return x >= 32 && x < 127 ? String.fromCharCode(x) : "·"; }
+    return c(a) + c(b);
+  }
+  $("gwTGo").addEventListener("click", function () {
+    var m = $("gwTMsg"), tb = $("gwTTbl"), body = tb.querySelector("tbody");
+    var reg = parseInt($("gwTA").value, 10);
+    m.textContent = "fragt ab…";
+    jget("/api/gw/test?unit=" + encodeURIComponent($("gwTU").value) + "&fc=" + $("gwTF").value +
+         "&reg=" + encodeURIComponent($("gwTA").value) + "&n=" + encodeURIComponent($("gwTN").value))
+      .then(function (j) {
+        if (!j.ok) throw new Error(j.err || "abgelehnt");
+        body.textContent = "";
+        var all = "";
+        j.regs.forEach(function (v, i) {
+          var tr = document.createElement("tr");
+          [reg + i, v, "0x" + v.toString(16).toUpperCase().padStart(4, "0"),
+           v > 32767 ? v - 65536 : v, txt2(v)].forEach(function (x) {
+            var td = document.createElement("td"); td.textContent = x; tr.appendChild(td);
+          });
+          body.appendChild(tr);
+          all += txt2(v);
+        });
+        tb.hidden = false;
+        m.textContent = "Antwort von Bus " + BUS[j.bus] + " in " + j.ms + " ms" +
+          (/^[\x20-\x7e]+$/.test(all) && /[A-Za-z0-9]{3}/.test(all) ? " · Text: " + all.trim() : "");
+      })
+      .catch(function (e) { tb.hidden = true; m.textContent = "Fehler: " + e.message; });
+  });
+  window.gwSubVisible = function (visible) {
+    if (visible && !timer) { poll(); timer = setInterval(poll, 2000); }
+    if (!visible && timer) { clearInterval(timer); timer = null; }
+  };
+  if (window.matchMedia && matchMedia("(max-width:640px)").matches) $("gwHow").open = false;
+  else $("gwHow").open = true;
+})();
+
+/* ---------------- Energie-Status: Kachelraster ----------------
+ * Eine Kachel am Titel ziehen; beim Loslassen rastet sie in einen Platz ein.
+ * Rand eines Platzes = davor/dahinter einreihen, Mitte einer kleinen Kachel =
+ * mit ihr stapeln (obere/untere Haelfte = oben/unten). Akkus stapeln nicht.
+ * Anordnung als Text: "price+mix,pv,deye,..." ("+" = Stapel). Es gilt die
+ * dieses Browsers, sonst der Standard vom Geraet (/api/ui/order?tab=emtiles),
+ * sonst die Werksanordnung -- wie bei der Reihenfolge der Karten. */
+(function () {
+  const grid = document.getElementById("emGrid");
+  if (!grid) return;
+  const bar = document.getElementById("emGridBar"), msgEl = document.getElementById("emGridMsg");
+  const KEY = "deyeEmTiles", TAB = "emtiles";
+  const BIG = { deye: 1, byd: 1 };
+  const tiles = {};
+  grid.querySelectorAll(".tile[data-k]").forEach(t => { tiles[t.dataset.k] = t; });
+  const FACTORY = Object.keys(tiles).map(k => [k]);
+  let layout = FACTORY.map(s => s.slice());
+
+  function sig(ms) { try { return AbortSignal.timeout(ms); } catch (e) { return undefined; } }
+  const enc = L => L.map(s => s.join("+")).join(",");
+  function dec(str) {
+    if (typeof str !== "string" || !str) return null;
+    const seen = {}, out = [];
+    str.split(",").forEach(part => {
+      const ks = part.split("+").filter(k => tiles[k] && !seen[k] && (seen[k] = 1));
+      if (ks.length === 2 && !BIG[ks[0]] && !BIG[ks[1]]) out.push(ks);
+      else ks.forEach(k => out.push([k]));
+    });
+    FACTORY.forEach(s => { if (!seen[s[0]]) out.push([s[0]]); });   /* neue Kacheln hinten an */
+    return out;
+  }
+  function loadLocal() { try { return dec(localStorage.getItem(KEY)); } catch (e) { return null; } }
+  function saveLocal() { try { localStorage.setItem(KEY, enc(layout)); } catch (e) {} }
+  function hasLocal() { try { return localStorage.getItem(KEY) !== null; } catch (e) { return false; } }
+  function msg(t) {
+    msgEl.textContent = t;
+    clearTimeout(msg.t);
+    msg.t = setTimeout(() => { msgEl.textContent = ""; updBar(); }, 4000);
+    bar.hidden = false;
+  }
+  function updBar() { bar.hidden = !hasLocal() && enc(layout) === enc(FACTORY) && !msgEl.textContent; }
+
+  /* Plaetze neu aufbauen; die Kacheln selbst wandern nur (Inhalt, Eingaben und
+   * Listener bleiben). Mit animate gleiten sie von der alten an die neue Stelle. */
+  function render(animate) {
+    const before = {};
+    if (animate) for (const k in tiles) before[k] = tiles[k].getBoundingClientRect();
+    grid.querySelectorAll(":scope > .em-slot").forEach(s => s.remove());
+    layout.forEach((s, i) => {
+      const slot = document.createElement("div");
+      slot.className = "em-slot" + (BIG[s[0]] ? " em-big" : "");
+      slot._i = i;
+      s.forEach(k => slot.appendChild(tiles[k]));
+      grid.appendChild(slot);
+    });
+    updBar();
+    if (!animate) return;
+    const moved = [];
+    for (const k in tiles) {
+      const a = before[k], b = tiles[k].getBoundingClientRect(), t = tiles[k];
+      const dx = a.left - b.left, dy = a.top - b.top;
+      if (!dx && !dy) continue;
+      t.style.transition = "none";
+      t.style.transform = "translate(" + dx + "px," + dy + "px)";
+      moved.push(t);
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => moved.forEach(t => {
+      t.style.transition = "transform .2s cubic-bezier(.2,.8,.3,1)";
+      t.style.transform = "";
+      setTimeout(() => { t.style.transition = ""; }, 260);
+    })));
+  }
+
+  /* ---- Ziehen ---- */
+  let drag = null;
+  const ind = document.createElement("div");
+  ind.className = "em-drop";
+  ind.hidden = true;
+  grid.appendChild(ind);
+
+  function target(x, y) {
+    const slots = Array.from(grid.querySelectorAll(":scope > .em-slot")).filter(s => s.offsetParent !== null);
+    let best = null, bd = Infinity;
+    for (const s of slots) {
+      const r = s.getBoundingClientRect();
+      const dx = x < r.left ? r.left - x : (x > r.right ? x - r.right : 0);
+      const dy = y < r.top ? r.top - y : (y > r.bottom ? y - r.bottom : 0);
+      const d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = { s: s, r: r }; }
+    }
+    if (!best) return null;
+    const s = best.s, r = best.r, i = s._i, ks = layout[i];
+    const fx = (x - r.left) / r.width, fy = (y - r.top) / r.height;
+    const mid = bd === 0 && fx > 0.25 && fx < 0.75 && !BIG[drag.k];
+    /* Mitte einer einzelnen kleinen Kachel, oder des eigenen Stapels (umdrehen) */
+    if (mid && ((ks.length === 1 && !BIG[ks[0]] && ks[0] !== drag.k) ||
+                (ks.length === 2 && ks.indexOf(drag.k) >= 0)))
+      return { type: "stack", i: i, pos: fy < 0.5 ? 0 : 1, r: r };
+    return { type: "ins", i: i, after: fx >= 0.5, r: r };
+  }
+  function showInd(t) {
+    if (!t) { ind.hidden = true; return; }
+    const g = grid.getBoundingClientRect(), r = t.r;
+    ind.hidden = false;
+    if (t.type === "stack") {
+      const h = (r.height - 10) / 2;
+      ind.className = "em-drop half";
+      ind.style.left = (r.left - g.left) + "px";
+      ind.style.width = r.width + "px";
+      ind.style.top = (r.top - g.top + (t.pos ? r.height - h : 0)) + "px";
+      ind.style.height = h + "px";
+    } else {
+      ind.className = "em-drop bar";
+      ind.style.left = ((t.after ? r.right + 5 : r.left - 5) - g.left - 2) + "px";
+      ind.style.width = "";
+      ind.style.top = (r.top - g.top) + "px";
+      ind.style.height = r.height + "px";
+    }
+  }
+  function drop(t) {
+    const k = drag.k, L = layout.map(s => s.slice());
+    const src = L.findIndex(s => s.indexOf(k) >= 0);
+    const others = L[t.i].filter(x => x !== k);
+    L[src] = L[src].filter(x => x !== k);
+    if (t.type === "stack") L[t.i] = t.pos === 0 ? [k].concat(others) : others.concat([k]);
+    else L.splice(t.i + (t.after ? 1 : 0), 0, [k]);
+    const next = L.filter(s => s.length);
+    if (enc(next) === enc(layout)) return;
+    layout = next;
+    render(true);
+    saveLocal();
+    updBar();
+  }
+  function start() {
+    const t = drag.tile, r = t.getBoundingClientRect();
+    const gh = t.cloneNode(true);
+    gh.removeAttribute("id");
+    gh.querySelectorAll("[id]").forEach(n => n.removeAttribute("id"));
+    gh.classList.add("em-ghost");
+    gh.style.width = r.width + "px";
+    gh.style.height = r.height + "px";
+    drag.ox = drag.x0 - r.left; drag.oy = drag.y0 - r.top;
+    drag.ghost = gh;
+    document.body.appendChild(gh);
+    t.classList.add("em-src-drag");
+    document.body.classList.add("em-dragging");
+    drag.on = true;
+    /* Am Fensterrand weiterscrollen, solange der Zeiger dort steht */
+    drag.timer = setInterval(() => {
+      if (!drag) return;
+      const h = window.innerHeight, y = drag.y;
+      const d = y < 70 ? -Math.ceil((70 - y) / 5) : (y > h - 70 ? Math.ceil((y - h + 70) / 5) : 0);
+      if (d) { window.scrollBy(0, d); move(drag.x, drag.y); }
+    }, 16);
+  }
+  function move(x, y) {
+    drag.x = x; drag.y = y;
+    drag.ghost.style.left = (x - drag.ox) + "px";
+    drag.ghost.style.top = (y - drag.oy) + "px";
+    drag.t = target(x, y);
+    showInd(drag.t);
+  }
+  function finish(commit) {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (!d.on) return;
+    clearInterval(d.timer);
+    d.ghost.remove();
+    d.tile.classList.remove("em-src-drag");
+    document.body.classList.remove("em-dragging");
+    ind.hidden = true;
+    if (commit && d.t) { drag = d; drop(d.t); drag = null; }
+  }
+  grid.addEventListener("pointerdown", e => {
+    if (e.button !== 0 || drag) return;
+    const lbl = e.target.closest(".lbl");
+    const tile = lbl && lbl.closest(".tile[data-k]");
+    if (!tile || !grid.contains(tile)) return;
+    e.preventDefault();
+    lbl.setPointerCapture(e.pointerId);
+    drag = { k: tile.dataset.k, tile: tile, id: e.pointerId, x0: e.clientX, y0: e.clientY, on: false, t: null };
+  });
+  grid.addEventListener("pointermove", e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (!drag.on) {
+      if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 6) return;
+      start();
+    }
+    move(e.clientX, e.clientY);
+  });
+  grid.addEventListener("pointerup", e => { if (drag && e.pointerId === drag.id) finish(true); });
+  grid.addEventListener("pointercancel", () => finish(false));
+  grid.addEventListener("lostpointercapture", () => finish(true));
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && drag) finish(false); });
+
+  /* ---- Standard auf dem Geraet ---- */
+  async function deviceLayout() {
+    try {
+      const r = await fetch("/api/ui/order?tab=" + TAB, { cache: "no-store", signal: sig(4000) });
+      const d = await r.json();
+      return d.order ? dec(d.order) : null;
+    } catch (e) { return undefined; }   /* undefined = Geraet nicht erreicht */
+  }
+  bar.querySelector('[data-act="save"]').addEventListener("click", async () => {
+    try {
+      const r = await fetch("/api/ui/order?o=" + encodeURIComponent(enc(layout)) + "&tab=" + TAB,
+                            { method: "POST", signal: sig(4000) });
+      const d = await r.json();
+      if (!d.ok) throw new Error(d.err || "abgelehnt");
+      try { localStorage.removeItem(KEY); } catch (e) {}
+      msg("als Standard gespeichert");
+    } catch (e) { msg("nicht gespeichert: " + (e.message || "keine Verbindung")); }
+  });
+  bar.querySelector('[data-act="reset"]').addEventListener("click", async () => {
+    try { localStorage.removeItem(KEY); } catch (e) {}
+    const o = await deviceLayout();
+    if (o === undefined) { msg("Gerät nicht erreicht"); return; }
+    layout = o || FACTORY.map(s => s.slice());
+    render(true);
+    msg(o ? "Standardanordnung" : "kein Standard gespeichert – Werksanordnung");
+  });
+  bar.querySelector('[data-act="factory"]').addEventListener("click", () => {
+    layout = FACTORY.map(s => s.slice());
+    render(true);
+    saveLocal();          /* bleibt die eigene Anordnung dieses Browsers */
+    msg("Werksanordnung");
+  });
+
+  const loc = loadLocal();
+  if (loc) layout = loc;
+  render(false);
+  if (!loc) deviceLayout().then(o => { if (o && !hasLocal()) { layout = o; render(false); } });
+})();
+
+/* ---------------- Modbus-TCP-Reiter: Unterkarten ----------------
+ * Die Karten bleiben direkte Kinder des Reiters (sonst greift das Sortieren
+ * nicht); der Umschalter blendet sie ueber data-sub ein und aus. Welche
+ * Unterkarte offen ist, merkt sich der Browser. */
+(function () {
+  var KEY = "deyeMbSub", sub = "frm", tabOn = false;
+  try { var s = localStorage.getItem(KEY); if (s === "frm" || s === "gw") sub = s; } catch (e) {}
+  var btns = document.querySelectorAll("#mbSub button");
+  function apply() {
+    btns.forEach(function (b) {
+      var on = b.dataset.sub === sub;
+      b.classList.toggle("on", on); b.setAttribute("aria-selected", String(on));
+    });
+    document.querySelectorAll("#tab-frm > .card[data-sub]").forEach(function (c) {
+      c.hidden = c.dataset.sub !== sub;
+    });
+    if (window.frmSubVisible) window.frmSubVisible(tabOn && sub === "frm");
+    if (window.gwSubVisible)  window.gwSubVisible(tabOn && sub === "gw");
+  }
+  btns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      sub = b.dataset.sub;
+      try { localStorage.setItem(KEY, sub); } catch (e) {}
+      apply();
+    });
+  });
+  window.frmTabVisible = function (visible) { tabOn = visible; apply(); };
+  apply();
 })();
 
 /* ---------------- Tabs ----------------

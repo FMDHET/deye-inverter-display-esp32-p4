@@ -35,6 +35,7 @@
 #include <time.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 
 static const char *TAG = "deye_web";
 
@@ -429,6 +430,7 @@ static esp_err_t order_post_handler(httpd_req_t *req)
     size_t n = 0;
     for (const char *p = raw; *p && n + 1 < sizeof(o); p++) {
         if (p[0] == '%' && p[1] == '2' && (p[2] == 'C' || p[2] == 'c')) { o[n++] = ','; p += 2; }
+        else if (p[0] == '%' && p[1] == '2' && (p[2] == 'B' || p[2] == 'b')) { o[n++] = '+'; p += 2; }
         else o[n++] = *p;
     }
     o[n] = '\0';
@@ -883,8 +885,6 @@ static int em_plan_json(char *b)
         o = isnan(v) ? jcat(b, EM_JSON_CAP, o, "%snull", i ? "," : "")
                      : jcat(b, EM_JSON_CAP, o, "%s%.2f", i ? "," : "", v);
     }
-    modbus_tcp_status_t ts;
-    modbus_tcp_get_status(&ts);
     bat_lock_t ld, lb;
     bat_lock_get(BAT_DEYE, &ld);
     bat_lock_get(BAT_BYD, &lb);
@@ -901,7 +901,7 @@ static int em_plan_json(char *b)
     o = em_str(b, o, "end", dfo.end);
     o = jcat(b, EM_JSON_CAP, o, "}");
     o = jcat(b, EM_JSON_CAP, o, ",\"byd\":{\"ok\":%d,", fs.ok ? 1 : 0);
-    o = em_num(b, o, "soc", fs.ok ? fs.soc_pct : (ts.byd_soc > 0.0f ? ts.byd_soc : NAN), 1);
+    o = em_num(b, o, "soc", em_byd_soc_now(), 1);
     o = jcat(b, EM_JSON_CAP, o, ",\"blocked\":%d,\"no_revert\":%d,\"forcing\":%d,\"force\":%u,"
              "\"force_w\":%u,\"force_until\":%lld,\"force_soc\":%.0f,",
              fs.blocked ? 1 : 0, fs.no_revert ? 1 : 0, fs.forcing ? 1 : 0, fs.force,
@@ -1238,6 +1238,173 @@ static esp_err_t frm_set_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, buf);
 }
 
+/* ---------------- the Deye bridge (Modbus-TCP -> RS485) ----------------
+ * "Deye-Bridge" sub-card of the Modbus-TCP tab on /deye (modbus_gw.h). The
+ * same fields as the "Mod RTU" tab on the display; the bus roles themselves
+ * stay there, this page only picks which master buses are bridged. */
+
+/* The ports the display's dropdown offers. The web form is held to the same
+ * list: a port outside it would show as 502 on the display, and its next save
+ * there would silently write 502 back. */
+static const uint16_t GW_WEB_PORTS[] = { 502, 503, 1502, 5020 };
+
+static int gw_json(char *buf, size_t cap)
+{
+    mb_rtu_cfg_t c;
+    modbus_rtu_get_cfg(&c);
+    modbus_gw_status_t g;
+    modbus_gw_get_status(&g);
+    int o = snprintf(buf, cap,
+        "{\"en\":%d,\"port\":%u,\"tmo\":%u,\"mask\":%u,\"maxcl\":%u,"
+        "\"listening\":%d,\"clients\":%u,\"ok\":%lu,\"err\":%lu,\"rej\":%lu,\"errno\":%ld,"
+        "\"frm_en\":%d,\"frm_unit\":%u,\"bus\":[",
+        c.gw_enabled ? 1 : 0, (unsigned)c.gw_port, (unsigned)c.gw_timeout_ms,
+        (unsigned)c.gw_bus_mask, (unsigned)c.gw_max_clients,
+        g.running ? 1 : 0, (unsigned)g.clients, (unsigned long)g.req_ok,
+        (unsigned long)g.req_err, (unsigned long)g.conn_rej, (long)g.last_errno,
+        c.frm_enabled ? 1 : 0, (unsigned)c.frm_unit);
+    for (int i = 0; i < MB_RTU_BUSES && o < (int)cap; i++) {
+        o += snprintf(buf + o, cap - o,
+                      "%s{\"en\":%d,\"role\":%u,\"id\":%u,\"baud\":%lu,\"gw\":%d}",
+                      i ? "," : "", c.bus[i].enabled ? 1 : 0, (unsigned)c.bus[i].role,
+                      (unsigned)c.bus[i].slave_id, (unsigned long)c.bus[i].baud,
+                      modbus_rtu_bus_can_gateway(i) ? 1 : 0);
+    }
+    if (o < (int)cap) o += snprintf(buf + o, cap - o, "]}");
+    return o;
+}
+
+/* GET /api/gw -> configuration + live status of the bridge. */
+static esp_err_t gw_handler(httpd_req_t *req)
+{
+    char buf[512];
+    gw_json(buf, sizeof(buf));
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, buf);
+}
+
+/* GET /api/gw/set?en=0|1&port=N&mask=0..3&tmo=ms
+ *   -> {"ok":true,"st":{...}} or {"ok":false,"err":".."}.
+ * Every parameter optional; a missing one keeps its value. */
+static esp_err_t gw_set_handler(httpd_req_t *req)
+{
+    if (!web_auth_ok(req)) return ESP_OK;
+    mb_rtu_cfg_t c;
+    modbus_rtu_get_cfg(&c);
+    int en   = qparam_int(req, "en",   c.gw_enabled);
+    int port = qparam_int(req, "port", c.gw_port);
+    int mask = qparam_int(req, "mask", c.gw_bus_mask);
+    int tmo  = qparam_int(req, "tmo",  c.gw_timeout_ms);
+
+    httpd_resp_set_type(req, "application/json");
+    const char *err = NULL;
+    bool port_ok = false;
+    for (size_t i = 0; i < sizeof(GW_WEB_PORTS) / sizeof(GW_WEB_PORTS[0]); i++)
+        if (port == GW_WEB_PORTS[i]) port_ok = true;
+    if (!port_ok) {
+        err = "Port 502, 503, 1502 oder 5020";
+    } else if (mask < 0 || mask >= (1 << MB_RTU_BUSES)) {
+        err = "Busauswahl ungültig";
+    } else if (tmo < 100 || tmo > 5000) {
+        err = "Antwortzeit 100 bis 5000 ms";
+    } else if (en && c.frm_enabled) {
+        /* The Fronius simulator takes its unit id out before the bus routing,
+         * so a bridged bus under the same id would simply vanish. Same rule as
+         * frm_set_handler(), checked from this side. */
+        for (int i = 0; i < MB_RTU_BUSES; i++) {
+            if ((mask & (1 << i)) && c.bus[i].enabled && c.bus[i].role == MB_RTU_MASTER &&
+                c.bus[i].slave_id == c.frm_unit) {
+                err = "Slave-ID eines Busses ist die Unit-ID des Fronius-Simulators";
+                break;
+            }
+        }
+    }
+    if (err) {
+        char e[120];
+        snprintf(e, sizeof(e), "{\"ok\":false,\"err\":\"%s\"}", err);
+        return httpd_resp_sendstr(req, e);
+    }
+
+    c.gw_enabled    = en ? 1 : 0;
+    c.gw_port       = (uint16_t)port;
+    c.gw_bus_mask   = (uint8_t)mask;
+    c.gw_timeout_ms = (uint16_t)tmo;
+    if (modbus_rtu_set_cfg(&c) != ESP_OK)
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Speichern fehlgeschlagen\"}");
+    ESP_LOGI(TAG, "bridge set via web: en=%d port=%d mask=%d tmo=%d", en ? 1 : 0, port, mask, tmo);
+
+    char buf[540];
+    int o = snprintf(buf, sizeof(buf), "{\"ok\":true,\"st\":");
+    o += gw_json(buf + o, sizeof(buf) - o - 2);
+    snprintf(buf + o, sizeof(buf) - o, "}");
+    return httpd_resp_sendstr(req, buf);
+}
+
+/* GET /api/gw/test?unit=N&fc=3|4&reg=R&n=1..32
+ * One read through EXACTLY the path a Modbus-TCP client takes after the MBAP
+ * header is gone: same unit-id routing, same RS485 transaction slot, same
+ * timeout. Only the TCP leg is skipped -- a loopback connection would cost a
+ * socket from the 16-socket pool that is the bridge's real limit.
+ *   -> {"ok":true,"bus":0,"ms":42,"regs":[...]}  or {"ok":false,"err":".."} */
+#define GW_TEST_MAX_REGS 32
+
+static esp_err_t gw_test_handler(httpd_req_t *req)
+{
+    if (!web_auth_ok(req)) return ESP_OK;
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    mb_rtu_cfg_t c;
+    modbus_rtu_get_cfg(&c);
+    int unit = qparam_int(req, "unit", 1);
+    int fc   = qparam_int(req, "fc",   3);
+    int reg  = qparam_int(req, "reg",  -1);
+    int n    = qparam_int(req, "n",    1);
+
+    char e[160];
+    const char *err = NULL;
+    int bus = -1;
+    if (unit < 1 || unit > 247)                   err = "Unit-ID 1 bis 247";
+    else if (fc != 3 && fc != 4)                  err = "nur Lesen: Funktion 3 oder 4";
+    else if (reg < 0 || reg > 65535)              err = "Register 0 bis 65535";
+    else if (n < 1 || n > GW_TEST_MAX_REGS)       err = "Anzahl 1 bis 32";
+    else if (reg + n > 65536)                     err = "Bereich endet hinter Register 65535";
+    else if (!c.gw_enabled)                       err = "Bridge ist aus";
+    else if (c.frm_enabled && unit == c.frm_unit) err = "diese Unit-ID beantwortet der Fronius-Simulator";
+    else if ((bus = modbus_rtu_gw_route((uint8_t)unit)) < 0)
+        err = "kein gebrückter Bus für diese Unit-ID (Ausnahme 0x0A)";
+    if (err) {
+        snprintf(e, sizeof(e), "{\"ok\":false,\"err\":\"%s\"}", err);
+        return httpd_resp_sendstr(req, e);
+    }
+
+    uint8_t rq[6] = { (uint8_t)unit, (uint8_t)fc, (uint8_t)(reg >> 8), (uint8_t)reg,
+                      (uint8_t)(n >> 8), (uint8_t)n };
+    uint8_t rs[3 + 2 * GW_TEST_MAX_REGS];
+    int64_t t0 = esp_timer_get_time();
+    int rc = modbus_rtu_txn(bus, rq, sizeof(rq), rs, sizeof(rs), c.gw_timeout_ms);
+    int ms = (int)((esp_timer_get_time() - t0) / 1000);
+
+    if (rc >= 3 && (rs[1] & 0x80)) {
+        snprintf(e, sizeof(e), "{\"ok\":false,\"err\":\"Modbus-Ausnahme %u vom Gerät\",\"ms\":%d}",
+                 (unsigned)rs[2], ms);
+        return httpd_resp_sendstr(req, e);
+    }
+    if (rc < 3 || rs[1] != fc || rs[2] != 2 * n || rc < 3 + 2 * n) {
+        snprintf(e, sizeof(e), "{\"ok\":false,\"err\":\"%s (rc %d)\",\"ms\":%d}",
+                 rc < 0 ? "keine Antwort auf RS485 (Ausnahme 0x0B)" : "Antwort unvollständig",
+                 rc, ms);
+        return httpd_resp_sendstr(req, e);
+    }
+    char buf[96 + 7 * GW_TEST_MAX_REGS];
+    int o = snprintf(buf, sizeof(buf), "{\"ok\":true,\"bus\":%d,\"ms\":%d,\"regs\":[", bus, ms);
+    for (int i = 0; i < n; i++)
+        o += snprintf(buf + o, sizeof(buf) - o, "%s%u", i ? "," : "",
+                      (unsigned)((rs[3 + 2 * i] << 8) | rs[4 + 2 * i]));
+    snprintf(buf + o, sizeof(buf) - o, "]}");
+    return httpd_resp_sendstr(req, buf);
+}
+
 void deye_web_register(httpd_handle_t server)
 {
     httpd_uri_t page  = { .uri = "/deye",       .method = HTTP_GET, .handler = page_handler };
@@ -1266,5 +1433,11 @@ void deye_web_register(httpd_handle_t server)
     httpd_uri_t frms  = { .uri = "/api/frm/set", .method = HTTP_GET, .handler = frm_set_handler };
     httpd_register_uri_handler(server, &frm);
     httpd_register_uri_handler(server, &frms);
+    httpd_uri_t gw    = { .uri = "/api/gw",      .method = HTTP_GET, .handler = gw_handler };
+    httpd_uri_t gws   = { .uri = "/api/gw/set",  .method = HTTP_GET, .handler = gw_set_handler };
+    httpd_uri_t gwt   = { .uri = "/api/gw/test", .method = HTTP_GET, .handler = gw_test_handler };
+    httpd_register_uri_handler(server, &gw);
+    httpd_register_uri_handler(server, &gws);
+    httpd_register_uri_handler(server, &gwt);
     ESP_LOGI(TAG, "/deye routes registered");
 }

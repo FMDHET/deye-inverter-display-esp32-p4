@@ -456,9 +456,7 @@ static void publish_em_state(void)
     o = jf(j, sizeof(j), o, "pv_today", st.pv_today_kwh, 2);
     o = jf(j, sizeof(j), o, "pv_tomorrow", st.pv_tomorrow_kwh, 2);
     o = jf(j, sizeof(j), o, "saving", st.saving_ct / 100.0f, 2);
-    modbus_tcp_status_t ts;
-    modbus_tcp_get_status(&ts);
-    o = jf(j, sizeof(j), o, "byd_soc", fs.ok ? fs.soc_pct : (ts.byd_soc > 0.0f ? ts.byd_soc : NAN), 1);
+    o = jf(j, sizeof(j), o, "byd_soc", em_byd_soc_now(), 1);
     bat_cost_status_t bs;
     bat_cost_get(&bs);
     o = jf(j, sizeof(j), o, "deye_bat_ct",   bs.deye.valid ? bs.deye.out_ct : NAN, 2);

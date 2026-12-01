@@ -53,7 +53,7 @@ uint8_t   nvs_store_get_contrast(void);
 esp_err_t nvs_store_set_contrast(uint8_t pct);
 
 /* Standard section order of the /deye workbench ("live,curve,..."), for every
- * browser that has not sorted on its own. Only [a-z0-9,], shorter than
+ * browser that has not sorted on its own. Only [a-z0-9,+], shorter than
  * NVS_SEC_ORDER_MAX; anything else is refused (ESP_ERR_INVALID_ARG). An empty
  * string erases it, a missing or invalid record reads as "". */
 #define NVS_SEC_ORDER_MAX 128

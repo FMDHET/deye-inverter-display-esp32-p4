@@ -685,6 +685,17 @@ esp_err_t em_mgr_set_mode(uint8_t mode, char *err, size_t errlen)
     return e;
 }
 
+float em_byd_soc_now(void)
+{
+    modbus_tcp_status_t ts;
+    modbus_tcp_get_status(&ts);
+    if (ts.dev_count && ts.connected && ts.byd_soc > 0.0f) return ts.byd_soc;
+    fronius_storage_status_t fs;             /* ~250 bytes, called from web and MQTT */
+    fronius_storage_get(&fs);
+    int64_t age = (int64_t)time(NULL) - fs.read_at;
+    return fs.ok && fs.read_at && age >= 0 && age <= 120 ? fs.soc_pct : NAN;
+}
+
 void em_mgr_want_fronius(void)
 {
     s_fronius_wanted = (int64_t)time(NULL) + 120;

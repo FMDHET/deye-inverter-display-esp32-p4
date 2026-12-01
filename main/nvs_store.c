@@ -258,7 +258,8 @@ uint8_t   nvs_store_get_orientation(void)       { return get_u8(NS_DISP, K_ORIEN
 esp_err_t nvs_store_set_orientation(uint8_t deg){ return set_u8(NS_DISP, K_ORIENT, deg); }
 
 /* Section order of the /deye workbench: the page's own section names,
- * comma-separated. Only that alphabet goes in -- it ends up in a JSON string
+ * comma-separated; '+' joins two stacked tiles (Energie status grid, tab
+ * "emtiles"). Only that alphabet goes in -- it ends up in a JSON string
  * and in the page, so nothing that needs escaping can ever be stored. */
 #define K_SEC_ORDER "sec_order"
 
@@ -268,7 +269,7 @@ bool nvs_store_sec_order_ok(const char *s)
     size_t n = strlen(s);
     if (n >= NVS_SEC_ORDER_MAX) return false;
     for (size_t i = 0; i < n; i++)
-        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == ','))
+        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == ',' || s[i] == '+'))
             return false;
     return true;
 }

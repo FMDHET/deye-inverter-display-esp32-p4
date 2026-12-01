@@ -69,3 +69,8 @@ void em_mgr_request(const char *what);
 /* The Fronius card is being looked at: keep reading the storage model for
  * the next two minutes even when nothing is controlled. */
 void em_mgr_want_fronius(void);
+/* The BYD's SoC to show (%, NAN unknown). The regular poll reads it every few
+ * seconds; the storage module's copy only while it talks to the Fronius, so
+ * it is taken only when fresh -- otherwise a value from hours ago stood on
+ * the page (99 % from noon in the evening, 2026-11-22). */
+float em_byd_soc_now(void);

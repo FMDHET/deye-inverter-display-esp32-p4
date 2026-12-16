@@ -13,6 +13,7 @@
 
 static em_plan_in_t in;
 static em_plan_t    out;
+static em_plan_work_t work;
 
 /* A neutral house: flat 30 ct, no PV, 0.5 kW load, 10 kWh battery at 50 %. */
 static void base_in(uint16_t n)
@@ -91,7 +92,7 @@ static void check_invariants(void)
 static void test_flat_price_plans_nothing(void)
 {
     base_in(96);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(out.n, 96);
     CHECK_I(count_act(EM_ACT_NORMAL, 0, 96), 96);
     CHECK_F(out.cost_plan_ct, out.cost_base_ct, 1e-3);
@@ -104,7 +105,7 @@ static void test_horizon_ends_at_first_nan(void)
     base_in(96);
     in.pv_kw[40] = NAN;                     /* the forecast stops here */
     in.price_ct[60] = NAN;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(out.n, 40);
     CHECK_I(out.s[40].act, EM_ACT_NORMAL);
     CHECK_I(out.s[40].for_slot, -1);
@@ -112,7 +113,7 @@ static void test_horizon_ends_at_first_nan(void)
 
     base_in(96);
     in.price_ct[0] = NAN;                   /* nothing known: nothing planned */
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(out.n, 0);
     CHECK_I(out.iterations, 0);
 }
@@ -123,7 +124,7 @@ static void test_no_capacity_plans_nothing(void)
     set(0, 16, 10.0f, 0.0f, 0.5f);
     set(32, 48, 60.0f, 0.0f, 2.0f);
     in.cap_kwh = 0.0f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(count_act(EM_ACT_NORMAL, 0, 48), 48);
     CHECK_I(out.iterations, 0);
     CHECK_F(out.cost_plan_ct, out.cost_base_ct, 1e-4);
@@ -132,7 +133,7 @@ static void test_no_capacity_plans_nothing(void)
 
     in.cap_kwh = 10.0f;                       /* unknown SoC: same */
     in.soc_pct = NAN;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(count_act(EM_ACT_NORMAL, 0, 48), 48);
 }
 
@@ -155,7 +156,7 @@ static void night_day_evening(float evening_ct)
 static void test_cheap_night_charges_for_the_evening(void)
 {
     night_day_evening(45.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
 
     /* The evening is served from the battery ... */
@@ -179,23 +180,26 @@ static void test_spread_below_minimum_plans_nothing(void)
 {
     /* 18 -> 30 ct pays after losses and wear (about 7 ct/kWh) ... */
     night_day_evening(30.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK(count_act(EM_ACT_CHARGE, 0, 48) > 0);
 
     /* ... but not when the operator asks for 15 ct of spread. */
     night_day_evening(30.0f);
     in.min_spread_ct = 15.0f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(count_act(EM_ACT_NORMAL, 0, 48), 48);
     CHECK_F(out.cost_plan_ct, out.cost_base_ct, 1e-4);
     check_invariants();
 
     /* And a spread that the losses eat is never worth it, whatever the
-     * operator's minimum: 18 ct bought is 23 ct delivered. */
-    night_day_evening(22.0f);
+     * operator's minimum: 18 ct bought is ~20.3 ct delivered (the inverter's
+     * idle draw is paid in every slot, so only the losses on top of it
+     * count). */
+    night_day_evening(20.0f);
+    set(16, 32, 20.0f, 0.0f, 0.5f);
     in.min_spread_ct = 0.0f;
     in.cycle_cost_ct = 0.0f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(count_act(EM_ACT_CHARGE, 0, 48), 0);
 }
 
@@ -205,14 +209,14 @@ static void test_morning_sun_makes_night_charge_pointless(void)
      * the peak. Charging at night would only push PV into the grid at 8 ct. */
     night_day_evening(45.0f);
     set(16, 32, 30.0f, 7.0f, 0.5f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK_I(count_act(EM_ACT_CHARGE, 0, 48), 0);
     CHECK(import_kwh(32, 48) < 0.1f);
 
     /* Even when the planner only trusts 80 % of that sun. */
     in.pv_confidence = 0.8f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(count_act(EM_ACT_CHARGE, 0, 48), 0);
 }
 
@@ -235,19 +239,19 @@ static void test_pv_confidence_buys_insurance(void)
      * left over is worth keeping -- that is not what this test is about.) */
     night_day_evening(45.0f);
     set(16, 32, 30.0f, 3.5f, 0.5f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_F(charged_for_horizon_kwh(), 0.0f, 0);
     CHECK(import_kwh(32, 48) < 0.1f);
 
     in.pv_confidence = 0.5f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK(charged_for_horizon_kwh() > 1.0f);
     CHECK(import_kwh(32, 48) < 0.1f);
     check_invariants();
 
     /* An unset confidence (0) is full trust, not "no sun". */
     in.pv_confidence = 0.0f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_F(charged_for_horizon_kwh(), 0.0f, 0);
 }
 
@@ -262,7 +266,7 @@ static void test_end_value_keeps_cheap_energy(void)
     in.min_spread_ct = 1.0f;
     set(0, 16, 15.0f, 0.0f, 0.2f);
     set(16, 32, 35.0f, 0.0f, 0.5f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK(count_act(EM_ACT_HOLD, 0, 16) > 0);
     for (int i = 0; i < 16; i++)
@@ -285,7 +289,7 @@ static void test_hold_beats_charge_when_the_energy_is_there(void)
     set(0, 4, 28.0f, 0.0f, 0.3f);
     set(4, 12, 30.0f, 0.0f, 1.0f);
     set(12, 20, 50.0f, 0.0f, 2.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK_I(count_act(EM_ACT_CHARGE, 0, 20), 0);
     CHECK(count_act(EM_ACT_HOLD, 0, 12) > 0);
@@ -304,7 +308,7 @@ static void test_hold_bridges_cheap_afternoon(void)
     in.soc_pct = 60.0f;                   /* 5 kWh usable */
     set(0, 16, 30.0f, 0.0f, 1.0f);
     set(16, 32, 40.0f, 0.0f, 1.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK(count_act(EM_ACT_HOLD, 0, 16) > 0);
     CHECK_I(count_act(EM_ACT_CHARGE, 0, 32), 0);
@@ -331,7 +335,7 @@ static void test_grid_charge_stops_at_soc_max_pv_fills_to_full(void)
     set(0, 8, 18.0f, 0.0f, 0.3f);
     set(8, 16, 30.0f, 0.0f, 0.5f);
     set(16, 32, 60.0f, 0.0f, 5.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK(count_act(EM_ACT_CHARGE, 0, 8) > 0);
     CHECK_F(top_soc(0, 32), in.soc_max_pct, 0.01);
@@ -340,7 +344,7 @@ static void test_grid_charge_stops_at_soc_max_pv_fills_to_full(void)
      * night charge leaves exactly the room the sun needs: the grid charge
      * stops below soc_max and almost no PV goes to the grid. */
     set(8, 16, 30.0f, 3.0f, 0.5f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK(count_act(EM_ACT_CHARGE, 0, 8) > 0);
     CHECK(top_soc(0, 8) <= in.soc_max_pct + 1e-3f);
@@ -351,7 +355,7 @@ static void test_grid_charge_stops_at_soc_max_pv_fills_to_full(void)
 
     /* Above soc_max already: no grid charge, the sun still fills it. */
     in.soc_pct = 95.0f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_I(count_act(EM_ACT_CHARGE, 0, 32), 0);
     CHECK_F(top_soc(0, 32), 100.0f, 0.01);
 }
@@ -362,7 +366,7 @@ static void test_soc_min_is_never_undercut(void)
     in.soc_pct = 30.0f;
     in.soc_min_pct = 20.0f;
     set(0, 32, 40.0f, 0.0f, 3.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     float lo = 100.0f;
     for (int i = 0; i < 32; i++) if (out.s[i].soc_end < lo) lo = out.s[i].soc_end;
@@ -371,20 +375,74 @@ static void test_soc_min_is_never_undercut(void)
 
     /* Starting below the floor: no discharge at all. */
     in.soc_pct = 15.0f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     for (int i = 0; i < 32; i++) CHECK_F(out.s[i].soc_end, 15.0f, 1e-3);
 }
 
 static void test_tiny_load_is_not_worth_the_idle_loss(void)
 {
-    /* Loss model sanity: 0.05 kW from the battery costs 0.14 kW DC. */
+    /* Loss model sanity: below the knee the loss runs from the idle draw
+     * (0.05 kW) up to the fit at 0.15 kW (0.09 + 0.004 * 0.0225). */
     base_in(4);
     in.soc_pct = 50.0f;
     set(0, 4, 30.0f, 0.0f, 0.05f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     float dc = (50.0f - out.s[3].soc_end) / 100.0f * 10.0f;
-    CHECK_F(dc, 4.0f * 0.25f * (0.05f + 0.09f + 0.004f * 0.0025f), 1e-4);
+    float knee = 0.09f + 0.004f * 0.0225f;
+    float loss = EM_LOSS_IDLE + (knee - EM_LOSS_IDLE) / EM_LOSS_KNEE_KW * 0.05f;
+    CHECK_F(dc, 4.0f * 0.25f * (0.05f + loss), 1e-4);
     CHECK_F(out.s[0].grid_kw, 0.0f, 1e-5);
+}
+
+/* The idle draw does not stop in a HOLD: the Deye only drives its AC output
+ * to 0 W and keeps running on the battery (measured 2026-12-04). */
+static void test_hold_still_draws_idle(void)
+{
+    base_in(4);
+    in.soc_pct = 50.0f;
+    in.idle_kw = 0.06f;
+    set(0, 4, 30.0f, 0.0f, 0.5f);
+    em_plan_compute(&in, &out, &work);
+    /* through the planner's own simulator, a HOLD slot */
+    ctx_t c;
+    ctx_init(&c, &in, 4, &work);
+    step_t st;
+    float e = slot_step(&c, &in, 0, 5.0f, EM_ACT_HOLD, 0.0f, &st);
+    CHECK_F(5.0f - e, 0.06f * 0.25f, 1e-6);
+    CHECK_F(st.grid, 0.5f, 1e-6);                    /* the house from the grid */
+    /* empty: the idle draw comes from the grid */
+    e = slot_step(&c, &in, 0, c.e_min, EM_ACT_HOLD, 0.0f, &st);
+    CHECK_F(e, c.e_min, 1e-6);
+    CHECK_F(st.grid, 0.56f, 1e-6);
+    e = slot_step(&c, &in, 0, c.e_min, EM_ACT_NORMAL, 0.0f, &st);
+    CHECK_F(st.grid, 0.56f, 1e-6);
+    /* serving nothing costs the same as holding: no free 0.1 kW in a HOLD */
+    set(0, 4, 30.0f, 0.5f, 0.5f);
+    float eh = slot_step(&c, &in, 0, 5.0f, EM_ACT_HOLD, 0.0f, &st);
+    float en = slot_step(&c, &in, 0, 5.0f, EM_ACT_NORMAL, 0.0f, &st);
+    CHECK_F(eh, en, 1e-6);
+}
+
+/* The house of 2026-12-04, 09:00: in one dear morning slot the sun just
+ * about covers the load. The old model held the battery there for the dear
+ * evening -- serving a 10 W gap "cost" its 90 W fixed loss, holding cost
+ * nothing -- and the house bought at 98 ct whatever the sun fell short.
+ * The battery must simply run there. */
+static void test_no_hold_where_the_sun_covers_the_house(void)
+{
+    for (float gap = 0.005f; gap <= 0.1f; gap += 0.015f) {
+        base_in(96);
+        in.soc_pct = 40.0f; in.soc_max_pct = 100.0f;
+        in.min_spread_ct = 3.0f; in.cycle_cost_ct = 1.17f; in.feedin_ct = 11.0f;
+        set(0, 10, 98.0f, 0.0f, 0.7f);               /* dear morning, no sun yet */
+        set(10, 11, 98.0f, 0.7f - gap, 0.7f);        /* sun just short of the load */
+        set(11, 30, 90.0f, 1.7f, 0.7f);              /* sunny day */
+        set(30, 40, 49.0f, 0.0f, 1.0f);              /* cheap night */
+        set(40, 96, 106.0f, 0.0f, 1.0f);             /* dear evening */
+        em_plan_compute(&in, &out, &work);
+        check_invariants();
+        CHECK_I(out.s[10].act, EM_ACT_NORMAL);
+    }
 }
 
 /* --------------------------- randomised -------------------------------- */
@@ -435,7 +493,7 @@ static void test_random_scenarios_keep_invariants(void)
             in.n = np;
             in.n_ext = (uint16_t)(EM_MAX_SLOTS - np);
         }
-        em_plan_compute(&in, &out);
+        em_plan_compute(&in, &out, &work);
         if (r % 2) CHECK_I(out.n, in.n);
         check_invariants();
         /* Grid charging never lifts the battery above soc_max on its own:
@@ -451,6 +509,79 @@ static void test_random_scenarios_keep_invariants(void)
     }
 }
 
+
+/* ------------------------- forecast prices and the cap -------------------- */
+
+/* An empty battery, a cheap night (slots 0..15) and a dear evening: the
+ * plan charges at night for the evening -- unless the evening's price is a
+ * forecast and the margin eats the advantage, or the night is above the
+ * operator's cap. */
+static void night_and_evening(float night, float evening)
+{
+    base_in(96);
+    in.soc_pct = 10.0f; in.soc_min_pct = 10.0f;
+    set(0, 16, night, 0.0f, 0.5f);
+    set(16, 64, 24.0f, 0.0f, 0.5f);       /* not worth charging the night for */
+    set(64, 84, evening, 0.0f, 1.0f);
+    set(84, 96, 24.0f, 0.0f, 0.5f);
+}
+
+static void test_forecast_margin(void)
+{
+    /* 20 -> 38 ct: worth it with 2 ct spread and losses, not with 10 more */
+    night_and_evening(20.0f, 30.0f + 8.0f);
+    em_plan_compute(&in, &out, &work);
+    CHECK(count_act(EM_ACT_CHARGE, 0, 16) > 0);
+
+    night_and_evening(20.0f, 30.0f + 8.0f);
+    in.fc_from = 64; in.fc_margin_ct = 10.0f;            /* the evening is a forecast */
+    em_plan_compute(&in, &out, &work);
+    CHECK_I(count_act(EM_ACT_CHARGE, 0, 96), 0);
+    check_invariants();
+
+    /* the same margin while the evening's price is real: charged as before */
+    night_and_evening(20.0f, 30.0f + 8.0f);
+    in.fc_from = 90; in.fc_margin_ct = 10.0f;
+    em_plan_compute(&in, &out, &work);
+    CHECK(count_act(EM_ACT_CHARGE, 0, 16) > 0);
+
+    /* a wide advantage survives the margin */
+    night_and_evening(10.0f, 60.0f);
+    in.fc_from = 64; in.fc_margin_ct = 10.0f;
+    em_plan_compute(&in, &out, &work);
+    CHECK(count_act(EM_ACT_CHARGE, 0, 16) > 0);
+
+    /* fc_from beyond the horizon or 0: no forecast at all */
+    night_and_evening(20.0f, 38.0f);
+    in.fc_from = 500; in.fc_margin_ct = 10.0f;
+    em_plan_compute(&in, &out, &work);
+    CHECK(count_act(EM_ACT_CHARGE, 0, 16) > 0);
+}
+
+static void test_charge_cap(void)
+{
+    night_and_evening(20.0f, 45.0f);
+    in.max_chg_ct = 19.9f;                               /* below the night */
+    em_plan_compute(&in, &out, &work);
+    CHECK_I(count_act(EM_ACT_CHARGE, 0, 96), 0);
+    check_invariants();
+
+    night_and_evening(20.0f, 45.0f);
+    in.max_chg_ct = 20.0f;                               /* at it: allowed */
+    em_plan_compute(&in, &out, &work);
+    CHECK(count_act(EM_ACT_CHARGE, 0, 16) > 0);
+    for (int i = 0; i < out.n; i++)
+        if (out.s[i].act == EM_ACT_CHARGE) CHECK(in.price_ct[i] <= 20.0f);
+
+    /* the cap leaves holding alone: energy that is there is still kept */
+    night_and_evening(20.0f, 45.0f);
+    in.soc_pct = 40.0f;
+    in.max_chg_ct = 5.0f;
+    em_plan_compute(&in, &out, &work);
+    CHECK_I(count_act(EM_ACT_CHARGE, 0, 96), 0);
+    CHECK(count_act(EM_ACT_HOLD, 0, 64) > 0);
+}
+
 static double now_ms(void)
 {
     struct timespec ts;
@@ -460,22 +591,26 @@ static double now_ms(void)
 
 static void test_runtime_full_horizon(void)
 {
-    /* The device runs at 400 MHz with a single-precision FPU; the host is
-     * maybe 20-50x faster. 50 ms here is a comfortable second on the P4,
-     * and the plan is recomputed every quarter hour at most. */
+    /* The work is counted in simulated quarter hours (em_plan_work_t.steps),
+     * the same here as on the device, where ~0.4 M take a second. Realistic
+     * six-day plans stay far below the budget; noise-like prices may reach it
+     * and must then stop close to it with a valid plan. */
     double worst = 0.0;
     uint16_t it_max = 0;
+    uint32_t steps_real = 0, steps_adv = 0;
     for (int r = 0; r < 20; r++) {
-        realistic_two_days(3.0f + 6.0f * frand(), 25.0f);
+        realistic_two_days(3.0f + 6.0f * frand(), 6.0f);
         in.soc_pct = 10.0f;
         in.min_spread_ct = 1.0f;
         double t0 = now_ms();
-        em_plan_compute(&in, &out);
+        em_plan_compute(&in, &out, &work);
         double dt = now_ms() - t0;
         if (dt > worst) worst = dt;
         if (out.iterations > it_max) it_max = out.iterations;
+        if (work.steps > steps_real) steps_real = work.steps;
         CHECK_I(out.n, EM_MAX_SLOTS);
         CHECK(out.iterations <= EM_PLAN_MAX_ITER);
+        CHECK(!work.budget_hit);
         check_invariants();
     }
     /* Adversarial: pure noise prices, no spread, every slot a candidate. */
@@ -488,15 +623,50 @@ static void test_runtime_full_horizon(void)
             in.load_kw[i]  = 0.2f + 3.0f * frand();
         }
         double t0 = now_ms();
-        em_plan_compute(&in, &out);
+        em_plan_compute(&in, &out, &work);
         double dt = now_ms() - t0;
         if (dt > worst) worst = dt;
         if (out.iterations > it_max) it_max = out.iterations;
+        if (work.steps > steps_adv) steps_adv = work.steps;
+        /* stops close to the budget: at most one pass's candidate past it */
+        CHECK(work.steps <= EM_PLAN_DEF_STEPS + 8u * EM_MAX_SLOTS);
+        CHECK(out.cost_plan_ct < out.cost_base_ct);       /* it still found moves */
         check_invariants();
     }
-    printf("    em_planner: 192 slots, worst %.2f ms, max %u passes\n",
-           worst, (unsigned)it_max);
-    CHECK(worst < 50.0);
+    printf("    em_planner: %d slots, worst %.2f ms here, max %u passes, steps realistic %.2f M, noise %.2f M\n",
+           EM_MAX_SLOTS, worst, (unsigned)it_max, steps_real / 1e6, steps_adv / 1e6);
+    CHECK(steps_real < EM_PLAN_DEF_STEPS / 2);
+}
+
+/* A tight budget stops early with a plan that is still valid and no dearer
+ * than doing nothing; the yield hook is called while it works. */
+static int yields;
+static void count_yield(void) { yields++; }
+static void test_budget(void)
+{
+    realistic_two_days(6.0f, 6.0f);
+    in.soc_pct = 10.0f;
+    in.min_spread_ct = 1.0f;
+    work.max_steps = 0;
+    work.yield = count_yield;
+    yields = 0;
+    em_plan_compute(&in, &out, &work);
+    float full = out.cost_plan_ct;
+    uint32_t used = work.steps;
+    CHECK(!work.budget_hit);
+    /* every EM_PLAN_YIELD_STEPS units of work, the skipped slots counted:
+     * never a stretch without a yield, whatever steps the budget counts */
+    CHECK(work.work >= used);
+    CHECK_I(yields, (int)(work.work / EM_PLAN_YIELD_STEPS));
+
+    work.max_steps = used / 4;
+    em_plan_compute(&in, &out, &work);
+    CHECK(work.budget_hit);
+    CHECK(out.cost_plan_ct <= out.cost_base_ct + 1e-3f);
+    CHECK(out.cost_plan_ct >= full - 1e-3f);             /* less refined, not better */
+    check_invariants();
+    work.max_steps = 0;
+    work.yield = NULL;
 }
 
 /* --------------------------- after the horizon --------------------------- */
@@ -535,7 +705,7 @@ static void test_tomorrows_sun_limits_the_night_charge(void)
     /* Cloudy tomorrow: what is bought cheaply tonight saves the median price
      * all day tomorrow -- charge up to soc_max. */
     evening_then_tomorrow(0.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     float cloudy = charged_for_end_kwh();
     CHECK(cloudy > 7.5f);
@@ -545,7 +715,7 @@ static void test_tomorrows_sun_limits_the_night_charge(void)
      * morning, so carried-over energy is worth only the night until the sun
      * comes -- 6 h x 0.8 kW plus losses. Charge for that, not to soc_max. */
     evening_then_tomorrow(4.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     float sunny = charged_for_end_kwh();
     CHECK(sunny > 3.0f);
@@ -557,14 +727,14 @@ static void test_tomorrows_sun_limits_the_night_charge(void)
      * flat, as before: like the cloudy day. */
     evening_then_tomorrow(4.0f);
     in.n_ext = 0;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK(charged_for_end_kwh() > 7.5f);
 
     /* A forecast that stops early counts up to its first gap only; one
      * shorter than an hour is ignored (flat value). */
     evening_then_tomorrow(4.0f);
     in.pv_kw[16 + 2] = NAN;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK(charged_for_end_kwh() > 7.5f);
     check_invariants();
 
@@ -573,7 +743,7 @@ static void test_tomorrows_sun_limits_the_night_charge(void)
      * for the end in the 40 ct slots. */
     evening_then_tomorrow(4.0f);
     in.soc_pct = 70.0f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK_I(count_act(EM_ACT_HOLD, 0, 8), 0);
     CHECK(charged_for_end_kwh() < 1.5f);
@@ -588,7 +758,7 @@ static void test_charge_slows_near_full(void)
     base_in(4);
     in.cap_kwh = 100.0f; in.soc_max_pct = 100.0f;
     ctx_t c;
-    ctx_init(&c, &in, 4);
+    ctx_init(&c, &in, 4, &work);
     step_t st;
     CHECK_F(accept_kw(&c, 100.0f), 5.0f * EM_TAPER_END, 1e-4);
     CHECK_F(accept_kw(&c, 95.0f), 3.0f, 1e-4);
@@ -614,7 +784,7 @@ static void test_charge_slows_near_full(void)
     set(0, 2, 15.0f, 0.0f, 0.3f);
     set(2, 8, 30.0f, 0.0f, 0.3f);
     set(8, 24, 45.0f, 0.0f, 3.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK(count_act(EM_ACT_CHARGE, 0, 2) == 2);
     CHECK(out.s[1].soc_end < 99.0f);
@@ -632,7 +802,7 @@ static void test_fills_early_rather_than_buying_dearer(void)
     set(0, 16, 18.7f, 0.0f, 0.4f);
     set(16, 20, 21.0f, 0.0f, 0.4f);
     set(20, 48, 27.0f, 0.0f, 3.0f);
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK_I(count_act(EM_ACT_CHARGE, 16, 20), 0);
     CHECK(out.s[15].soc_end > 97.0f);
@@ -644,19 +814,20 @@ static void test_no_feed_in_pay_at_negative_prices(void)
     base_in(8);
     set(0, 8, -5.0f, 3.0f, 0.5f);         /* 2.5 kW export for 2 h, battery full */
     in.soc_pct = 100.0f;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     float paid = out.cost_base_ct;
     in.feedin_neg0 = 1;
-    em_plan_compute(&in, &out);
-    CHECK_F(out.cost_base_ct - paid, 2.5f * 2.0f * 8.0f, 0.5f);   /* the 40 ct are gone */
+    em_plan_compute(&in, &out, &work);
+    /* the 40 ct are gone -- of 2.5 kW less the full battery's idle draw */
+    CHECK_F(out.cost_base_ct - paid, (2.5f - EM_LOSS_IDLE) * 2.0f * 8.0f, 0.1f);
     check_invariants();
     /* a positive price still pays */
     set(0, 8, 5.0f, 3.0f, 0.5f);
     in.feedin_neg0 = 0;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     paid = out.cost_base_ct;
     in.feedin_neg0 = 1;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     CHECK_F(out.cost_base_ct, paid, 1e-3f);
 }
 
@@ -670,10 +841,17 @@ static void test_negative_price_charges(void)
     set(8, 32, 30.0f, 0.0f, 0.5f);
     set(32, 48, 45.0f, 0.0f, 2.0f);
     in.feedin_neg0 = 1;
-    em_plan_compute(&in, &out);
+    em_plan_compute(&in, &out, &work);
     check_invariants();
     CHECK(count_act(EM_ACT_CHARGE, 0, 8) > 0);
-    CHECK_I(count_act(EM_ACT_CHARGE, 8, 48), 0);
+    /* At 30 ct only what the held battery's idle draw takes is bought
+     * back (24 slots x 0.05 kW x 0.25 h = 0.3 kWh, for the 45 ct evening),
+     * in few slots, not a charge of its own. */
+    float topup = 0.0f;
+    for (int i = 8; i < 32; i++)
+        if (out.s[i].act == EM_ACT_CHARGE) topup += (out.s[i].grid_kw - 0.5f) * 0.25f;
+    CHECK(topup < 0.4f);
+    CHECK(count_act(EM_ACT_CHARGE, 8, 48) <= 2);
 }
 
 int main(void)
@@ -693,10 +871,15 @@ int main(void)
     RUN(test_grid_charge_stops_at_soc_max_pv_fills_to_full);
     RUN(test_soc_min_is_never_undercut);
     RUN(test_tiny_load_is_not_worth_the_idle_loss);
+    RUN(test_hold_still_draws_idle);
+    RUN(test_no_hold_where_the_sun_covers_the_house);
     RUN(test_tomorrows_sun_limits_the_night_charge);
     RUN(test_charge_slows_near_full);
     RUN(test_fills_early_rather_than_buying_dearer);
     RUN(test_random_scenarios_keep_invariants);
     RUN(test_runtime_full_horizon);
+    RUN(test_budget);
+    RUN(test_forecast_margin);
+    RUN(test_charge_cap);
     return t_report("em_planner");
 }

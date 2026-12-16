@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 static const char *LH_TAG = "load_hist";
 
@@ -207,6 +208,11 @@ static bool load_hist_get_l(int k, lh_day_t *out)
     static EXT_RAM_BSS_ATTR lh_rec_t r;
     int seen = 0;
     for (int back = 0; back < s_lh_nrec; back++) {
+        /* Asking for a day older than the history walks all 4096 slots, each
+         * a flash read with the caches off: let CPU 0 breathe now and then,
+         * or its idle task misses the watchdog (core dump 2026-12-16,
+         * energy_mgr in load_weather's fit at boot). */
+        if ((back & 63) == 63) vTaskDelay(1);
         int i = ((s_lh_newest - back) % s_lh_nrec + s_lh_nrec) % s_lh_nrec;
         if (!lh_read_slot(i, &r)) continue;
         if (seen++ == k) {

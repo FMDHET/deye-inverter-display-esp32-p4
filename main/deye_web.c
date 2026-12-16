@@ -442,6 +442,15 @@ static esp_err_t order_post_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+/* Off the httpd stack (single task, see s_live_json): on the 6 kB stack the
+ * 1.8 kB JSON plus a float snprintf below it left almost no margin. Same for
+ * the em_cfg_t the POST /api/em/... routes edit -- three branch-local copies of
+ * it pushed em_post_handler to 2.4 kB, and with em_mgr_set_mode -> em_cfg_set
+ * -> ESP_LOGI(%f) below that the server task overflowed (panics 2026-12-02/03). */
+#define EM_CFG_JSON_CAP 1800
+static EXT_RAM_BSS_ATTR char s_em_cfg_json[EM_CFG_JSON_CAP];
+static EXT_RAM_BSS_ATTR em_cfg_t s_em_post_cfg;
+
 /* ---------------- energy manager settings (Energie tab) ----------------
  * GET  /api/em/cfg -> everything but the Tibber token, which only reports
  *                     whether it is set ("tok":1).
@@ -451,21 +460,33 @@ static esp_err_t em_cfg_route_get(httpd_req_t *req)
 {
     em_cfg_t c;
     em_cfg_get(&c);
-    char buf[1200];
-    int o = snprintf(buf, sizeof(buf),
+    char wd[16] = "null", wb[16] = "null";       /* wear per kWh, null = not computable */
+    float w0 = em_cfg_wear_ct(&c, EM_THR_DEYE), w1 = em_cfg_wear_ct(&c, EM_THR_BYD);
+    if (isfinite(w0)) snprintf(wd, sizeof(wd), "%.2f", w0);
+    if (isfinite(w1)) snprintf(wb, sizeof(wb), "%.2f", w1);
+    char *buf = s_em_cfg_json;                    /* static, see s_em_cfg_json */
+    int o = snprintf(buf, EM_CFG_JSON_CAP,
         "{\"lat\":%.5f,\"lon\":%.5f,\"deye_kwh\":%.2f,\"byd_kwh\":%.2f,\"byd_res\":%u,\"byd_max\":%u,"
         "\"charge_kw\":%.2f,\"spread\":%.2f,\"cycle\":%.2f,\"soc_min\":%u,\"soc_max\":%u,"
-        "\"mode\":%u,\"byd_ctrl\":%u,\"feedin\":%.2f,\"byd_eff\":%u,\"neg0\":%u,\"win_h\":%u,\"byd_plan\":%u,\"tok\":%d,\"max\":%d,\"planes\":[",
+        "\"mode\":%u,\"byd_ctrl\":%u,\"feedin\":%.2f,\"byd_eff\":%u,\"neg0\":%u,\"win_h\":%u,\"byd_plan\":%u,"
+        "\"epex\":%u,\"fc_margin\":%u,\"max_chg\":%.2f,\"byd_grid\":%u,\"byd_grid_w\":%u,"
+        "\"thr\":{\"deye\":{\"on\":%u,\"ct\":%.2f,\"w\":%u,\"soc\":%u},\"byd\":{\"on\":%u,\"ct\":%.2f,\"w\":%u,\"soc\":%u}},"
+        "\"inv_deye\":%.0f,\"cyc_deye\":%u,\"inv_byd\":%.0f,\"cyc_byd\":%u,\"wear_deye\":%s,\"wear_byd\":%s,"
+        "\"tok\":%d,\"max\":%d,\"planes\":[",
         c.lat, c.lon, c.deye_kwh, c.byd_kwh, c.byd_reserve_pct, c.byd_max_soc ? c.byd_max_soc : 100,
         c.charge_kw, c.min_spread_ct, c.cycle_cost_ct, c.soc_min_pct, c.soc_max_pct,
-        c.mode, c.byd_ctrl, c.feedin_ct, c.byd_eff_pct, c.feedin_neg0, c.win_hours, c.byd_plan, c.tibber_token[0] ? 1 : 0, EM_MAX_PLANES);
-    for (int i = 0; i < c.nplanes && o < (int)sizeof(buf) - 120; i++) {
+        c.mode, c.byd_ctrl, c.feedin_ct, c.byd_eff_pct, c.feedin_neg0, c.win_hours, c.byd_plan,
+        c.epex_off ? 0 : 1, c.fc_margin_ct, c.max_chg_ct, c.byd_grid, c.byd_grid_w,
+        c.thr_on[0], c.thr_ct[0], c.thr_w[0], c.thr_soc[0], c.thr_on[1], c.thr_ct[1], c.thr_w[1], c.thr_soc[1],
+        c.inv_eur[0], c.cycles[0], c.inv_eur[1], c.cycles[1], wd, wb,
+        c.tibber_token[0] ? 1 : 0, EM_MAX_PLANES);
+    for (int i = 0; i < c.nplanes && o < (int)EM_CFG_JSON_CAP - 120; i++) {
         const em_plane_t *p = &c.plane[i];
-        o += snprintf(buf + o, sizeof(buf) - o,
+        o += snprintf(buf + o, EM_CFG_JSON_CAP - o,
                       "%s{\"name\":\"%s\",\"kwp\":%.2f,\"tilt\":%d,\"az\":%d,\"meter\":%d,\"ac\":%.2f}",
                       i ? "," : "", p->name, p->kwp, p->tilt, p->azimuth, p->meter, p->ac_w / 1000.0);
     }
-    snprintf(buf + o, sizeof(buf) - o, "]}");
+    snprintf(buf + o, EM_CFG_JSON_CAP - o, "]}");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, buf);
@@ -477,11 +498,15 @@ static float jnum(const cJSON *o, const char *k, float def)
     return cJSON_IsNumber(v) ? (float)v->valuedouble : def;
 }
 
-static esp_err_t em_cfg_route_post(httpd_req_t *req)
+/* noinline: inlined, its frame (body + em_cfg_t + cJSON) sat on the stack of
+ * every POST /api/em/... route, including mode -> em_cfg_set -> NVS. */
+static EXT_RAM_BSS_ATTR char s_em_cfg_body[1536];
+
+static __attribute__((noinline)) esp_err_t em_cfg_route_post(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/json");
-    char body[1536];
-    if (req->content_len <= 0 || req->content_len >= sizeof(body))
+    char *const body = s_em_cfg_body;
+    if (req->content_len <= 0 || req->content_len >= sizeof(s_em_cfg_body))
         return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Anfrage leer oder zu groß\"}");
     int got = 0;
     while (got < (int)req->content_len) {
@@ -522,6 +547,18 @@ static esp_err_t em_cfg_route_post(httpd_req_t *req)
     c.byd_plan    = jnum(root, "byd_plan", c.byd_plan) ? 1 : 0;
     float wh      = jnum(root, "win_h", c.win_hours);
     c.win_hours   = (wh >= 0 && wh <= 99) ? (uint8_t)(wh + 0.5f) : 99;          /* 99: refused by em_cfg */
+    c.epex_off    = jnum(root, "epex", !c.epex_off) ? 0 : 1;
+    float fm      = jnum(root, "fc_margin", c.fc_margin_ct);
+    c.fc_margin_ct = (fm >= 0 && fm <= 200) ? (uint8_t)(fm + 0.5f) : 200;       /* 200: refused by em_cfg */
+    c.max_chg_ct  = jnum(root, "max_chg", c.max_chg_ct);
+    c.byd_grid    = jnum(root, "byd_grid", c.byd_grid) ? 1 : 0;
+    c.inv_eur[EM_THR_DEYE] = jnum(root, "inv_deye", c.inv_eur[EM_THR_DEYE]);
+    c.inv_eur[EM_THR_BYD]  = jnum(root, "inv_byd", c.inv_eur[EM_THR_BYD]);
+    float cy0 = jnum(root, "cyc_deye", c.cycles[EM_THR_DEYE]), cy1 = jnum(root, "cyc_byd", c.cycles[EM_THR_BYD]);
+    c.cycles[EM_THR_DEYE] = (cy0 >= 0 && cy0 <= 60000) ? (uint16_t)(cy0 + 0.5f) : 60000;   /* 60000: refused */
+    c.cycles[EM_THR_BYD]  = (cy1 >= 0 && cy1 <= 60000) ? (uint16_t)(cy1 + 0.5f) : 60000;
+    float gw      = jnum(root, "byd_grid_w", c.byd_grid_w);
+    c.byd_grid_w  = (gw >= 100 && gw <= 10000) ? (uint16_t)(gw + 0.5f) : 1;     /* 1: refused by em_cfg */
 
     char err[120] = "";
     const cJSON *pl = cJSON_GetObjectItem(root, "planes");
@@ -564,9 +601,9 @@ static esp_err_t em_cfg_route_post(httpd_req_t *req)
 /* ---------- the energy manager's data: /api/em/<what> ----------
  * One GET and one POST handler dispatch on the path (wildcard match), so the
  * whole family costs two of the server's handler slots. The documents are
- * large (192 slots per series), so they are built in one PSRAM buffer; the
+ * large (576 slots per series), so they are built in one PSRAM buffer; the
  * server runs one handler at a time, so one buffer is enough. */
-#define EM_JSON_CAP (40 * 1024)
+#define EM_JSON_CAP (80 * 1024)
 static char *s_emj;
 
 /* Series as a JSON array, null for unknown, from slot offset `from`. */
@@ -608,8 +645,8 @@ static int em_prices(char *b)
     o = em_str(b, o, "src", ps.src);
     o = jcat(b, EM_JSON_CAP, o, ",\"fetched\":%lld,", (long long)ps.fetched);
     o = em_str(b, o, "err", ps.err);
-    o = jcat(b, EM_JSON_CAP, o, ",\"tomorrow\":%d,\"t0\":%lld,\"step\":%d,",
-             ps.tomorrow ? 1 : 0, (long long)ps.total.t0, EM_SLOT_S);
+    o = jcat(b, EM_JSON_CAP, o, ",\"tomorrow\":%d,\"t0\":%lld,\"step\":%d,\"known\":%u,\"fc_fetched\":%lld,",
+             ps.tomorrow ? 1 : 0, (long long)ps.total.t0, EM_SLOT_S, ps.known, (long long)ps.fc_fetched);
     o = em_arr(b, o, "total", &ps.total, 2);
     o = jcat(b, EM_JSON_CAP, o, ",");
     o = em_arr(b, o, "energy", &ps.energy, 2);
@@ -636,9 +673,11 @@ static int em_prices(char *b)
 
     /* Is each source reachable: last attempt, last success, next attempt. */
     static const char *const SRC_NAME[PF_SRC_N] = { "Tibber", "Energy-Charts Preise", "Energy-Charts Strommix",
-                                                     "Energy-Charts Erzeugung" };
+                                                     "Energy-Charts Erzeugung", "EPEX Predictor (Prognose)" };
     static const char *const SRC_HOST[PF_SRC_N] = { "api.tibber.com", "api.energy-charts.info",
-                                                     "api.energy-charts.info", "api.energy-charts.info" };
+                                                     "api.energy-charts.info", "api.energy-charts.info",
+                                                     "epexpredictor.batzill.com" };
+    _Static_assert(PF_SRC_N == 5, "a name and a host for every price source");
     static EXT_RAM_BSS_ATTR pf_src_t src[PF_SRC_N];
     static EXT_RAM_BSS_ATTR pv_fc_t pv;
     int64_t now = time(NULL);
@@ -863,7 +902,29 @@ static int em_plan_json(char *b)
     for (int i = 0; i < p.n; i++) o = jcat(b, EM_JSON_CAP, o, "%s%.2f", i ? "," : "", p.s[i].grid_kw);
     o = jcat(b, EM_JSON_CAP, o, "],\"for\":[");
     for (int i = 0; i < p.n; i++) o = jcat(b, EM_JSON_CAP, o, "%s%d", i ? "," : "", p.s[i].for_slot);
-    o = jcat(b, EM_JSON_CAP, o, "],\"cost_plan\":%.1f,\"cost_base\":%.1f,\"now\":{\"act\":%u,",
+    /* The BYD's grid charge, on the plan's grid (1 = charge from the grid). */
+    {
+        static EXT_RAM_BSS_ATTR uint8_t bc[EM_MAX_SLOTS];
+        int64_t bt0 = 0;
+        uint16_t bn = em_mgr_get_byd_chg(bc, &bt0);
+        o = jcat(b, EM_JSON_CAP, o, "],\"bydc\":[");
+        for (int i = 0; i < p.n; i++) {
+            int64_t t = p.t0 + (int64_t)i * EM_SLOT_S;
+            int k = bn && t >= bt0 ? (int)((t - bt0) / EM_SLOT_S) : -1;
+            o = jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", k >= 0 && k < bn ? bc[k] : 0);
+        }
+    }
+    o = jcat(b, EM_JSON_CAP, o, "],\"fc_from\":%lld,\"steps\":%lu,\"cut\":%d,",
+             (long long)st.fc_from, (unsigned long)st.plan_steps, st.plan_cut ? 1 : 0);
+    o = jcat(b, EM_JSON_CAP, o, "\"byd_grid\":{\"on\":%d,\"now\":%d,\"ours\":%d,\"from\":%lld,\"to\":%lld,",
+             st.byd_grid_on ? 1 : 0, st.byd_chg_now ? 1 : 0, st.byd_chg_ours ? 1 : 0,
+             (long long)st.byd_chg_from, (long long)st.byd_chg_to);
+    o = em_num(b, o, "need", st.byd_chg_need, 2);
+    o = jcat(b, EM_JSON_CAP, o, "},\"run\":{\"deye\":{\"by\":%u,\"w\":%d,\"until\":%lld,\"soc\":%d},\"byd\":{\"by\":%u}",
+             st.deye_run_by, st.deye_run_w, (long long)st.deye_run_until, st.deye_run_soc, st.byd_run_by);
+    o = jcat(b, EM_JSON_CAP, o, "},\"thr\":{\"deye\":{\"active\":%d,\"full\":%d},\"byd\":{\"active\":%d,\"full\":%d}",
+             st.thr_active[0] ? 1 : 0, st.thr_full[0] ? 1 : 0, st.thr_active[1] ? 1 : 0, st.thr_full[1] ? 1 : 0);
+    o = jcat(b, EM_JSON_CAP, o, "},\"cost_plan\":%.1f,\"cost_base\":%.1f,\"now\":{\"act\":%u,",
              p.n ? p.cost_plan_ct : 0.0f, p.n ? p.cost_base_ct : 0.0f, st.act_now);
     o = em_str(b, o, "why", st.why);
     o = jcat(b, EM_JSON_CAP, o, ",");
@@ -1018,6 +1079,33 @@ static esp_err_t em_post_handler(httpd_req_t *req)
         } else {
             snprintf(err, sizeof(err), "cmd=charge|discharge&w=…&min=…&soc=… oder cmd=stop");
         }
+    } else if (wl == 3 && !strncmp(what, "thr", 3)) {
+        /* "Charge below X ct": bat=deye|byd, on=0|1, ct (end price, may be
+         * negative), w, soc. Missing values keep what is set. */
+        char bt[8] = "deye";
+        httpd_query_key_value(q, "bat", bt, sizeof(bt));
+        int b = !strcmp(bt, "byd") ? EM_THR_BYD : EM_THR_DEYE;
+        em_cfg_t *const c = &s_em_post_cfg;
+        em_cfg_get(c);
+        if (httpd_query_key_value(q, "on", v, sizeof(v)) == ESP_OK) c->thr_on[b] = v[0] == '1';
+        if (httpd_query_key_value(q, "ct", v, sizeof(v)) == ESP_OK) {
+            for (char *p = v; *p; p++) if (*p == ',') *p = '.';
+            char *end;
+            float x = strtof(v, &end);
+            c->thr_ct[b] = (end != v && *end == '\0') ? x : NAN;     /* NAN: refused by em_cfg */
+        }
+        if (httpd_query_key_value(q, "w", v, sizeof(v)) == ESP_OK) {
+            long w = strtol(v, NULL, 10);
+            c->thr_w[b] = (w >= 0 && w <= 65535) ? (uint16_t)w : 0;
+        }
+        if (httpd_query_key_value(q, "soc", v, sizeof(v)) == ESP_OK) {
+            long sc = strtol(v, NULL, 10);
+            c->thr_soc[b] = (sc >= 0 && sc <= 255) ? (uint8_t)sc : 0;
+        }
+        if (b == EM_THR_BYD && c->thr_on[b] && !c->byd_ctrl)
+            snprintf(err, sizeof(err), "Erst in den Einstellungen „BYD-Entladung sperren erlaubt“ setzen");
+        else if (em_cfg_set(c, err, sizeof(err)) == ESP_OK)
+            em_mgr_request("plan");
     } else if (wl == 4 && !strncmp(what, "lock", 4)) {
         /* The operator's battery locks: bat=deye|byd (missing: deye), on=1
          * (min=0 or missing: until lifted, else 1..1440 minutes), on=0 lifts. */
@@ -1026,10 +1114,10 @@ static esp_err_t em_post_handler(httpd_req_t *req)
         bool byd = !strcmp(bt, "byd");
         bool on = httpd_query_key_value(q, "on", v, sizeof(v)) == ESP_OK && v[0] == '1';
         long mi = httpd_query_key_value(q, "min", v, sizeof(v)) == ESP_OK ? strtol(v, NULL, 10) : 0;
-        em_cfg_t c;
-        em_cfg_get(&c);
+        em_cfg_t *const c = &s_em_post_cfg;
+        em_cfg_get(c);
         esp_err_t e = (!byd && strcmp(bt, "deye")) || mi < 0 ? ESP_ERR_INVALID_ARG
-                    : (byd && on && !c.byd_ctrl) ? ESP_ERR_NOT_ALLOWED
+                    : (byd && on && !c->byd_ctrl) ? ESP_ERR_NOT_ALLOWED
                     : bat_lock_set(byd ? BAT_BYD : BAT_DEYE, on, (uint32_t)mi, (int64_t)time(NULL));
         if (byd) em_mgr_want_fronius();
         if (e == ESP_ERR_INVALID_ARG)        snprintf(err, sizeof(err), "bat=deye|byd, min=0 (bis aufgehoben) oder 1…%d", BAT_LOCK_MAX_MIN);
@@ -1043,11 +1131,11 @@ static esp_err_t em_post_handler(httpd_req_t *req)
         else em_mgr_request(v);
     } else if (wl == 7 && !strncmp(what, "fronius", 7)) {
         em_mgr_want_fronius();
-        em_cfg_t c;
-        em_cfg_get(&c);
+        em_cfg_t *const c = &s_em_post_cfg;
+        em_cfg_get(c);
         char cmd[16] = "";
         httpd_query_key_value(q, "cmd", cmd, sizeof(cmd));
-        if (!c.byd_ctrl) {
+        if (!c->byd_ctrl) {
             snprintf(err, sizeof(err), "BYD-Steuerung ist in den Einstellungen nicht erlaubt");
         } else if (!strcmp(cmd, "block")) {
             /* The operator's BYD lock (bat_lock); min as in /api/em/lock. */

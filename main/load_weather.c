@@ -50,6 +50,7 @@ float lw_factor(const lw_model_t *m, float t)
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "load_wx";
 
@@ -121,6 +122,7 @@ static void fit_and_publish(const int32_t *days, const float *temps, int nd, int
     int n = 0;
     double e_sum = 0;
     for (int k = 0; n < LW_PAST_DAYS && load_hist_get(k, &d); k++) {
+        vTaskDelay(1);                           /* k flash reads per call: see load_hist_get */
         if (d.day >= today) continue;
         float t = NAN;
         for (int i = 0; i < nd; i++) if (days[i] == d.day) { t = temps[i]; break; }

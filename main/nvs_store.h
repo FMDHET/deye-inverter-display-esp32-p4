@@ -95,6 +95,13 @@ esp_err_t nvs_store_set_mb_devices(const void *buf, size_t len);
  * older firmware still finds its device list. */
 esp_err_t nvs_store_get_mb_devices_legacy(const char *key, void *buf, size_t *len);
 
+/* Modbus-TCP trace output (mb_trace.h): level 0..2 and device mask. Its own
+ * keys, so backups and every other record stay as they are. Defaults: off,
+ * all devices. */
+uint8_t   nvs_store_get_mbt_level(void);
+uint8_t   nvs_store_get_mbt_mask(void);
+esp_err_t nvs_store_set_mbt(uint8_t level, uint8_t mask);
+
 /* Modbus-RTU config blob (mb_rtu_cfg_t). */
 esp_err_t nvs_store_get_mb_rtu(void *buf, size_t len);
 esp_err_t nvs_store_set_mb_rtu(const void *buf, size_t len);

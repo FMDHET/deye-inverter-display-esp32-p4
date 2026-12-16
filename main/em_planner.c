@@ -32,8 +32,22 @@
 /* Smallest saving a move must bring on top of the spread, in ct. Guards
  * against accepting float noise as a "saving" when min_spread is 0. */
 #define MIN_GAIN_CT 0.01f
+/* What a charge slot that takes (next to) nothing must still be worth to
+ * stay (release()). With the idle draw in the model (em_planner.h), a HOLD
+ * at soc_max loses ~13 Wh a slot, and topping that up from the grid every
+ * other slot looked a tenth of a cent cheaper -- not worth switching the
+ * inverter back and forth for. */
+#define MIN_KEEP_CT 0.5f
 /* Smallest energy a move must actually move to count as one. */
 #define MIN_MOVE_KWH 1e-4f
+/* Smallest energy a HOLD must keep, or a grid charge add, in its slot: 50 Wh,
+ * 200 W over the quarter hour. Below that the "decision" lives in the noise
+ * of the PV and load forecast -- a hold in the quarter hour where the sun
+ * just about covers the house saves a fraction of a cent on paper and costs
+ * the full price when a cloud comes (operator, 2026-12-04: "with enough in
+ * the battery it must not be blocked"). Bridge holds are not affected: they
+ * sit where the battery is empty anyway. */
+#define MIN_ACT_KWH 0.05f
 
 #define TERM_N 129            /* points of the end-value table              */
 
@@ -44,8 +58,16 @@ typedef struct {
     float e_full;             /* PV may fill up to here                    */
     float dis_max, chg_max;   /* AC kW                                     */
     float ld[3], lc[3];       /* loss coefficients, discharge / charge     */
+    /* Below EM_LOSS_KNEE_KW (see em_planner.h): the loss runs linearly from
+     * the idle draw at 0 kW to the fit at the knee. */
+    float idle;               /* kW the running inverter draws converting nothing */
+    float ld_knee, lc_knee;   /* the fits at the knee                      */
+    float sd, sc;             /* slopes below the knee, discharge / charge */
     float spread, cycle, feedin;
     bool  feedin_neg0;        /* exports earn nothing at a negative price  */
+    uint16_t fc_from;         /* first forecast slot, 0 = none             */
+    float fc_margin;          /* extra spread for a forecast slot          */
+    float max_chg;            /* no grid charge above this price, 0 = none */
     float pv_scale;
     float term_per_kwh;       /* value of one DC kWh left at the end       */
     /* With slots after the horizon (in->n_ext): the value of the energy left
@@ -54,6 +76,10 @@ typedef struct {
     float term_step;
     float term_tab[TERM_N];
     float rt_max;             /* best round-trip efficiency of the model   */
+    em_plan_work_t *w;        /* budget and yield (steps counted in delta/run) */
+    /* Below this energy no limit acts on a charge: under the taper, under
+     * soc_max (grid) and under full (PV). See lin_margins(). */
+    float lin_top;
     bool  battery;            /* false: nothing to plan                    */
 } ctx_t;
 
@@ -111,6 +137,33 @@ static inline float loss_kw(const float *l, float p)
     return l[0] + (l[1] + l[2] * p) * p;
 }
 
+/* The losses the simulation uses: the fit from the knee on, below it the
+ * line from the idle draw up to the fit. Continuous at 0 kW with the idle
+ * draw a HOLD (or a balanced slot) costs -- so serving a 10 W gap from the
+ * battery is never 130 W dearer than not serving it. */
+static inline float loss_dis(const ctx_t *c, float p)
+{
+    return p < EM_LOSS_KNEE_KW ? c->idle + c->sd * p : loss_kw(c->ld, p);
+}
+
+static inline float loss_chg(const ctx_t *c, float p)
+{
+    return p < EM_LOSS_KNEE_KW ? c->idle + c->sc * p : loss_kw(c->lc, p);
+}
+
+/* The AC power P the battery can still deliver when only `r` DC kW are
+ * left: P + loss_dis(P) = r. 0 when r does not even cover the idle draw. */
+static float dis_solve(const ctx_t *c, float r)
+{
+    if (r <= c->idle) return 0.0f;
+    if (r <= EM_LOSS_KNEE_KW + c->ld_knee) return (r - c->idle) / (1.0f + c->sd);
+    float rr = r - c->ld[0];
+    float b1 = 1.0f + c->ld[1];
+    float p  = c->ld[2] > 0.0f ? (sqrtf(b1 * b1 + 4.0f * c->ld[2] * rr) - b1) / (2.0f * c->ld[2])
+                               : rr / b1;
+    return p > EM_LOSS_KNEE_KW ? p : EM_LOSS_KNEE_KW;
+}
+
 /* Finite and non-negative, else the fallback. Inputs come from forecasts and
  * NVS; a NAN that slipped through must not poison every sum downstream. */
 static inline float sane(float v, float fallback)
@@ -134,6 +187,9 @@ static float slot_step(const ctx_t *c, const em_plan_in_t *in, uint16_t i,
     float def  = net < 0.0f ? -net : 0.0f;
     float g    = (act == EM_ACT_CHARGE && g_req > 0.0f) ? g_req : 0.0f;
     float pv_used = 0.0f, g_used = 0.0f, p_dis = 0.0f, dc_dis = 0.0f;
+    /* The inverter's own draw that an empty battery cannot give: from the
+     * grid. It runs either way, so every action pays it somewhere. */
+    float idle_grid = 0.0f;
 
     /* Charging: PV surplus and grid charge go through the inverter together,
      * so the loss is taken at their SUM -- 1 kW of grid charge on top of
@@ -142,7 +198,7 @@ static float slot_step(const ctx_t *c, const em_plan_in_t *in, uint16_t i,
      * 100 %, the grid only to soc_max. */
     float p_in = sur + g;
     if (p_in > 0.0f) {
-        float rate = p_in - loss_kw(c->lc, p_in);
+        float rate = p_in - loss_chg(c, p_in);
         if (rate > 0.0f) {
             float dc_pv_u = rate * DT_H * (sur / p_in);
             float dc_g_u  = rate * DT_H * (g / p_in);
@@ -159,9 +215,28 @@ static float slot_step(const ctx_t *c, const em_plan_in_t *in, uint16_t i,
             if (dc_pv_u > 0.0f) pv_used = sur * (dc_pv / dc_pv_u);
             if (dc_g_u  > 0.0f) g_used  = g   * (dc_g  / dc_g_u);
             e += dc_pv + dc_g;
+            /* Capped -- full, or at soc_max for the grid: the inverter still
+             * runs and draws at least its idle, from the surplus that is
+             * left, else from the grid. A charge the battery cannot take is
+             * no free HOLD. */
+            float ac_in = pv_used + g_used;
+            if (ac_in < c->idle) {
+                float need = c->idle - ac_in, left = sur - pv_used;
+                float pv_x = need < left ? need : left;
+                pv_used  += pv_x;
+                idle_grid = need - pv_x;
+            }
         }
-        /* rate <= 0: the trickle does not even cover the inverter's own
-         * consumption. Nothing is stored; the surplus counts as exported. */
+        else {
+            /* The trickle does not even cover the inverter's own draw: it
+             * takes all of it, the battery (or, empty, the grid) the rest. */
+            float d = -rate * DT_H, avail = e > c->e_min ? e - c->e_min : 0.0f;
+            if (d > avail) { idle_grid = (d - avail) / DT_H; d = avail; }
+            pv_used = sur;
+            g_used  = g;
+            e      -= d;
+            dc_dis  = d;
+        }
     }
 
     /* Discharging: only NORMAL, only for a deficit, at most dis_max, and only
@@ -169,28 +244,31 @@ static float slot_step(const ctx_t *c, const em_plan_in_t *in, uint16_t i,
      * P + loss(P) = available/dt for the AC power that is still possible. */
     if (act == EM_ACT_NORMAL && def > 0.0f && c->dis_max > 0.0f) {
         float p    = def < c->dis_max ? def : c->dis_max;
-        float need = (p + loss_kw(c->ld, p)) * DT_H;
+        float need = (p + loss_dis(c, p)) * DT_H;
         float avail = e - c->e_min;
         if (avail <= 0.0f) {
             p = 0.0f; need = 0.0f;
+            idle_grid = c->idle;
         } else if (need > avail) {
-            float r = avail / DT_H - c->ld[0];
-            if (r <= 0.0f) {
-                p = 0.0f; need = 0.0f;   /* too little left to run at all */
-            } else {
-                float b1 = 1.0f + c->ld[1];
-                p = c->ld[2] > 0.0f
-                    ? (sqrtf(b1 * b1 + 4.0f * c->ld[2] * r) - b1) / (2.0f * c->ld[2])
-                    : r / b1;
-                need = avail;
-            }
+            float r = avail / DT_H;
+            p    = dis_solve(c, r);              /* 0: the rest only runs it */
+            need = avail;
+            if (p <= 0.0f) idle_grid = c->idle - r;
         }
         p_dis  = p;
         dc_dis = need;
         e -= need;
+    } else if (p_in <= 0.0f) {
+        /* Neither delivering nor taking -- a HOLD, a balanced slot, an
+         * empty battery: the inverter still runs, on the battery while it
+         * has energy. This is what a HOLD really costs besides the import. */
+        float d = c->idle * DT_H, avail = e > c->e_min ? e - c->e_min : 0.0f;
+        if (d > avail) { idle_grid = (d - avail) / DT_H; d = avail; }
+        dc_dis = d;
+        e -= d;
     }
 
-    float grid = load - pv + pv_used + g_used - p_dis;
+    float grid = load - pv + pv_used + g_used - p_dis + idle_grid;
     o->grid   = grid;
     float fi  = (c->feedin_neg0 && in->price_ct[i] < 0.0f) ? 0.0f : c->feedin;
     o->cost   = (grid > 0.0f ? grid * in->price_ct[i] : grid * fi) * DT_H
@@ -198,6 +276,71 @@ static float slot_step(const ctx_t *c, const em_plan_in_t *in, uint16_t i,
     o->p_dis  = p_dis;
     o->g_used = g_used;
     return e;
+}
+
+/* Units of work (a slot walked, simulated or not); yields now and then. */
+static inline void count_work(const ctx_t *c, uint32_t k)
+{
+    em_plan_work_t *w = c->w;
+    if (!w) return;
+    w->work += k;
+    if (w->yield && w->work >= w->next_yield) {
+        w->next_yield = w->work + EM_PLAN_YIELD_STEPS;
+        w->yield();
+    }
+}
+
+/* One simulated quarter hour: a step of the budget and a unit of work. */
+static inline void count_step(const ctx_t *c)
+{
+    if (!c->w) return;
+    c->w->steps++;
+    count_work(c, 1);
+}
+
+static inline bool over_budget(const ctx_t *c)
+{
+    if (!c->w) return false;
+    uint32_t max = c->w->max_steps ? c->w->max_steps : EM_PLAN_DEF_STEPS;
+    if (c->w->steps < max) return false;
+    c->w->budget_hit = true;
+    return true;
+}
+
+/* Is slot i, started at energy e, free of every limit -- no floor, no
+ * ceiling, no taper? Then its grid power and cost do not depend on e, and the
+ * energy it ends at is e plus a fixed change. delta() uses that: where both
+ * the base and the candidate are free, the candidate's slot is the base's
+ * shifted, costs the same, and needs no simulation. Over six days most of a
+ * comparison is such slots (the battery somewhere in the middle), and this is
+ * what keeps a pass affordable on the P4. Exact, not an estimate: the bounds
+ * are what slot_step could change at most (AC in or out, before losses). */
+static inline void lin_margins(const ctx_t *c, const em_plan_in_t *in, uint16_t i,
+                               uint8_t act, float g_req, float e, float *lo, float *hi)
+{
+    float pv   = in->pv_kw[i] > 0.0f ? in->pv_kw[i] * c->pv_scale : 0.0f;
+    float load = in->load_kw[i] > 0.0f ? in->load_kw[i] : 0.0f;
+    float net  = pv - load;
+    float up   = (net > 0.0f ? net : 0.0f) + (act == EM_ACT_CHARGE && g_req > 0.0f ? g_req : 0.0f);
+    /* Not discharging: at most the idle draw, or what a trickle below the
+     * inverter's own draw leaves to the battery (a bound, not the value). */
+    float down = c->idle > c->lc_knee ? c->idle : c->lc_knee;
+    if (act == EM_ACT_NORMAL && net < 0.0f && c->dis_max > 0.0f) {
+        float p = -net < c->dis_max ? -net : c->dis_max;
+        down = p + loss_dis(c, p);
+    }
+    *lo = e - down * DT_H - c->e_min - MIN_MOVE_KWH;        /* > 0: clear of the floor   */
+    *hi = c->lin_top - MIN_MOVE_KWH - e - up * DT_H;        /* > 0: clear of the ceiling */
+}
+
+/* The same for the base and a trajectory shifted by dx, from the margins
+ * run() stored with the plan: the comparisons walk most slots of six days
+ * this way, so it has to be two compares, not two evaluations of the loss
+ * model (profile of 2026-12-04: 7 M of 10 M slot visits). */
+static inline bool linear_both(const em_plan_work_t *w, uint16_t i, float dx)
+{
+    float lo = w->lo[i], hi = w->hi[i];
+    return lo > 0.0f && hi > 0.0f && lo + dx > 0.0f && hi - dx > 0.0f;
 }
 
 static inline float term_value(const ctx_t *c, float e)
@@ -229,10 +372,13 @@ static float run(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
                  uint16_t n, float *e)
 {
     float sum = 0.0f;
+    if (c->w) c->w->steps += n;
+    count_work(c, n);
     e[0] = c->e0;
     for (uint16_t i = 0; i < n; i++) {
         step_t st;
         e[i + 1] = slot_step(c, in, i, e[i], s[i].act, s[i].charge_kw, &st);
+        if (c->w) lin_margins(c, in, i, s[i].act, s[i].charge_kw, e[i], &c->w->lo[i], &c->w->hi[i]);
         s[i].grid_kw = st.grid;
         s[i].cost_ct = st.cost;
         sum += st.cost;
@@ -240,13 +386,15 @@ static float run(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
     return sum - term_value(c, e[n]);
 }
 
-/* One candidate change: slot j becomes (act, g); with `br` set, every slot i
- * in (j, k) with br[i] becomes HOLD as well (the bridge, see greedy()). */
+/* One candidate change: slots j..j2 become (act, g); with `br` set, every
+ * slot i in (j2, k) with br[i] becomes HOLD as well (the bridge, see
+ * greedy()). j2 > j only for a block charge. */
 typedef struct {
     uint16_t    j, k;
     uint8_t     act;
     float       g;
     const bool *br;           /* NULL: no bridge                           */
+    uint16_t    j2;           /* last slot of the block, >= j              */
 } move_t;
 
 /* Saving (base cost - candidate cost) of a move.
@@ -259,29 +407,54 @@ typedef struct {
  * fake a 0.01 ct gain. *sj receives the candidate's slot j, *held the AC
  * energy the bridge keeps in the battery that the base discharged. */
 static float delta(const ctx_t *c, const em_plan_in_t *in, const em_slot_plan_t *s,
-                   uint16_t n, const float *e, const move_t *m, step_t *sj, float *held)
+                   uint16_t n, const float *e, const move_t *m, step_t *sj, float *held,
+                   float *gblk)
 {
     float d = 0.0f;
     float x = slot_step(c, in, m->j, e[m->j], m->act, m->g, sj);
-    uint16_t bend = m->br ? m->k : (uint16_t)(m->j + 1);
+    uint16_t j2 = m->j2 > m->j ? m->j2 : m->j;
+    uint16_t bend = m->br ? m->k : (uint16_t)(j2 + 1);
     d += s[m->j].cost_ct - sj->cost;
     *held = 0.0f;
+    *gblk = 0.0f;
     for (uint16_t i = m->j + 1; i < n; i++) {
         uint8_t act = s[i].act;
-        if (i < bend) {
-            if (m->br[i]) {
-                act = EM_ACT_HOLD;
-                /* NORMAL with a deficit: what the base took from the battery
-                 * is the deficit minus what it imported. */
-                float def = in->load_kw[i] - in->pv_kw[i] * c->pv_scale;
-                if (def > s[i].grid_kw) *held += (def - s[i].grid_kw) * DT_H;
-            }
+        float   g   = s[i].charge_kw;
+        if (i <= j2) {
+            /* The rest of a block charge: what the base discharged there
+             * is kept as well. */
+            act = m->act; g = m->g;
+            float def = in->load_kw[i] - in->pv_kw[i] * c->pv_scale;
+            if (def > s[i].grid_kw) *held += (def - s[i].grid_kw) * DT_H;
+            step_t st;
+            x = slot_step(c, in, i, x, act, g, &st);
+            d += s[i].cost_ct - st.cost;
+            *gblk += st.g_used * DT_H;
+            count_step(c);
+            continue;
+        }
+        if (i < bend && m->br[i]) {
+            act = EM_ACT_HOLD;
+            /* NORMAL with a deficit: what the base took from the battery
+             * is the deficit minus what it imported. */
+            float def = in->load_kw[i] - in->pv_kw[i] * c->pv_scale;
+            if (def > s[i].grid_kw) *held += (def - s[i].grid_kw) * DT_H;
         } else if (fabsf(x - e[i]) < SAME_E_KWH) {
-            return d;
+            /* The base's trajectory again: past the bridge the rest of the
+             * horizon is the base's; inside it, this slot is. */
+            if (i >= bend) return d;
+            x = e[i + 1];
+            count_work(c, 1);
+            continue;
+        } else if (linear_both(c->w, i, x - e[i])) {
+            x += e[i + 1] - e[i];       /* same slot, shifted: no cost change */
+            count_work(c, 1);
+            continue;
         }
         step_t st;
-        x = slot_step(c, in, i, x, act, s[i].charge_kw, &st);
+        x = slot_step(c, in, i, x, act, g, &st);
         d += s[i].cost_ct - st.cost;
+        count_step(c);
     }
     if (fabsf(x - e[n]) < SAME_E_KWH) return d;
     return d + term_value(c, x) - term_value(c, e[n]);
@@ -328,16 +501,23 @@ static float delta(const ctx_t *c, const em_plan_in_t *in, const em_slot_plan_t 
  * A slot k for which nothing pays is set aside; when a round over all
  * importing slots ends with moves accepted, the set-aside slots get another
  * chance, because a later move can open a path to them. */
-static void greedy(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
-                   uint16_t n, float *e, uint16_t *it)
+/* The spread a move for slot k must beat: more when k's price -- or, for the
+ * end of the horizon, the horizon's tail -- is only a forecast. */
+static inline float spread_for(const ctx_t *c, int k)
 {
-    bool     done[EM_MAX_SLOTS + 1];    /* [n] is the end of the horizon    */
-    bool     br[EM_MAX_SLOTS];
-    uint16_t nbr[EM_MAX_SLOTS + 1];     /* nbr[i] = bridge slots in [0, i)  */
-    bool     progress = false;
-    memset(done, 0, sizeof(done));
+    return c->spread + (c->fc_from > 0 && k >= c->fc_from ? c->fc_margin : 0.0f);
+}
 
-    while (*it < EM_PLAN_MAX_ITER) {
+static void greedy(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
+                   uint16_t n, float *e, uint16_t *it, em_plan_work_t *w)
+{
+    bool     *done = w->done;           /* [n] is the end of the horizon    */
+    bool     *br   = w->br;
+    uint16_t *nbr  = w->nbr;            /* nbr[i] = bridge slots in [0, i)  */
+    bool     progress = false;
+    memset(done, 0, sizeof(w->done));
+
+    while (*it < EM_PLAN_MAX_ITER && !over_budget(c)) {
         int   k  = -1;
         float pk = 0.0f;
         /* Only NORMAL slots: a HOLD or CHARGE slot imports because the
@@ -356,13 +536,14 @@ static void greedy(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
         }
         if (k < 0) {
             if (!progress) break;
-            memset(done, 0, sizeof(done));
+            memset(done, 0, sizeof(w->done));
             progress = false;
             continue;
         }
         (*it)++;
 
-        float lim = pk - c->spread;     /* j and the bridge must be below   */
+        float spread = spread_for(c, k);
+        float lim = pk - spread;        /* j and the bridge must be below   */
         nbr[0] = 0;
         for (uint16_t i = 0; i < (uint16_t)k; i++) {
             /* Empty in the base: NORMAL, importing, and not because the
@@ -377,7 +558,7 @@ static void greedy(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
         }
 
         float  best = 0.0f;             /* best net saving per kWh moved    */
-        move_t bm   = { 0, 0, EM_ACT_NORMAL, 0.0f, NULL };
+        move_t bm   = { 0, 0, EM_ACT_NORMAL, 0.0f, NULL, 0 };
         bool   found = false;
 
         for (uint16_t j = 0; j < (uint16_t)k; j++) {
@@ -389,12 +570,12 @@ static void greedy(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
             float kept = s[j].act == EM_ACT_NORMAL ? b.p_dis * DT_H : 0.0f;
             bool  can_bridge = nbr[k] - nbr[j + 1] > 0;
 
-            move_t cand[6];
+            move_t cand[8];
             int    nc = 0;
-            if (kept > MIN_MOVE_KWH) {
-                cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_HOLD, 0.0f, NULL };
+            if (kept >= MIN_ACT_KWH) {
+                cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_HOLD, 0.0f, NULL, j };
                 if (can_bridge)
-                    cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_HOLD, 0.0f, br };
+                    cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_HOLD, 0.0f, br, j };
             }
             /* Even at the model's best round trip, a kWh bought at pj comes
              * back worth pk * rt_max minus wear (the end's value has both
@@ -402,14 +583,14 @@ static void greedy(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
              * pj, no simulation is needed to say no. */
             float worth = k == n ? pk : pk * c->rt_max - c->cycle;
             if (c->chg_max > 0.0f && e[j] < c->e_gmax - MIN_MOVE_KWH &&
-                pj + c->spread < worth) {
+                (c->max_chg <= 0.0f || pj <= c->max_chg) && pj + spread < worth) {
                 float g0 = s[j].act == EM_ACT_CHARGE ? s[j].charge_kw : 0.0f;
                 if (g0 < c->chg_max - 1e-4f) {
                     float g = g0 + CHG_Q_KW;
                     if (g > c->chg_max) g = c->chg_max;
-                    cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, g, NULL };
+                    cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, g, NULL, j };
                     if (can_bridge)
-                        cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, g, br };
+                        cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, g, br, j };
                     /* The whole slot at once. The inverter's own draw while
                      * charging (~0.1 kW) eats half of a first 0.25 kW step,
                      * so on a slot not yet charging that step never pays --
@@ -417,40 +598,71 @@ static void greedy(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
                      * full cheap slot would have covered (operator,
                      * 2026-10-25). release() trims what is too much. */
                     if (g < c->chg_max - 1e-4f) {
-                        cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, c->chg_max, NULL };
+                        cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, c->chg_max, NULL, j };
                         if (can_bridge)
-                            cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, c->chg_max, br };
+                            cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, c->chg_max, br, j };
+                    }
+                }
+                /* A whole cheap run at once. Keeping energy across a bridge
+                 * costs the inverter's idle draw for every bridged slot
+                 * (em_planner.h), a fixed price that one slot's charge may
+                 * not carry alone while the run does -- without this the
+                 * plan bought dearer right before the evening instead of in
+                 * the cheap night. Only from the start of a run of untouched
+                 * slots below the limit, at 1 h and 4 h; release() trims. */
+                bool run_start = j == 0 || s[j - 1].act != EM_ACT_NORMAL || !(in->price_ct[j - 1] < lim);
+                if (can_bridge && run_start && s[j].act == EM_ACT_NORMAL) {
+                    static const uint16_t BLK[2] = { 4, 16 };
+                    for (int q = 0; q < 2; q++) {
+                        uint16_t j2 = (uint16_t)(j + BLK[q] - 1);
+                        if (j2 >= (uint16_t)k) break;
+                        bool ok = true;
+                        for (uint16_t i = j + 1; i <= j2 && ok; i++)
+                            ok = s[i].act == EM_ACT_NORMAL && in->price_ct[i] < lim &&
+                                 (c->max_chg <= 0.0f || in->price_ct[i] <= c->max_chg);
+                        if (!ok) break;
+                        cand[nc++] = (move_t){ j, (uint16_t)k, EM_ACT_CHARGE, c->chg_max, br, j2 };
                     }
                 }
             }
 
             for (int q = 0; q < nc; q++) {
                 step_t cs;
-                float  held;
-                float  d = delta(c, in, s, n, e, &cand[q], &cs, &held);
+                float  held, gblk;
+                float  d = delta(c, in, s, n, e, &cand[q], &cs, &held, &gblk);
                 float  moved = kept + held;
                 if (cand[q].act == EM_ACT_CHARGE) {
-                    float gm = (cs.g_used - b.g_used) * DT_H;
-                    if (gm <= MIN_MOVE_KWH) continue;   /* soc_max: nothing to add */
+                    float gm = (cs.g_used - b.g_used) * DT_H + gblk;
+                    /* At least most of a quantum: a battery kept at soc_max
+                     * by a HOLD loses its idle draw, and topping that up
+                     * every few slots switched the inverter back and forth
+                     * for a few Wh each time. */
+                    if (gm < 0.8f * EM_PLAN_CHG_QUANTUM_KWH) continue;
                     moved += gm;
                 }
-                float net = d - c->spread * moved;
+                float net = d - spread * moved;
                 if (net > MIN_GAIN_CT && net / moved > best) {
                     best = net / moved; bm = cand[q]; found = true;
                 }
             }
+            /* Out of budget mid-pass: the best move so far was judged
+             * exactly like any other, so it may still be taken. */
+            if (over_budget(c)) break;
         }
 
         if (!found) { done[k] = true; continue; }
 
         /* The first (= most expensive) slot a move was made for is the
          * explanation; later quanta on the same slot keep it. */
-        s[bm.j].act       = bm.act;
-        s[bm.j].charge_kw = bm.act == EM_ACT_CHARGE ? bm.g : 0.0f;
         int16_t why = k == n ? EM_FOR_END : (int16_t)k;
-        if (s[bm.j].for_slot == -1) s[bm.j].for_slot = why;
+        uint16_t j2 = bm.j2 > bm.j ? bm.j2 : bm.j;
+        for (uint16_t i = bm.j; i <= j2; i++) {
+            s[i].act       = bm.act;
+            s[i].charge_kw = bm.act == EM_ACT_CHARGE ? bm.g : 0.0f;
+            if (s[i].for_slot == -1) s[i].for_slot = why;
+        }
         if (bm.br) {
-            for (uint16_t i = bm.j + 1; i < bm.k; i++) {
+            for (uint16_t i = j2 + 1; i < bm.k; i++) {
                 if (!bm.br[i]) continue;
                 s[i].act = EM_ACT_HOLD;
                 if (s[i].for_slot == -1) s[i].for_slot = why;
@@ -476,23 +688,37 @@ static bool release(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
                     uint16_t n, float *e, uint16_t *it)
 {
     bool any = false;
-    while (*it < EM_PLAN_MAX_ITER) {
-        float   best = -MIN_GAIN_CT * 0.1f;   /* "no dearer", float-tolerant */
+    while (*it < EM_PLAN_MAX_ITER && !over_budget(c)) {
+        float   best = 0.0f;                  /* d + tolerance, >= 0 goes   */
         int     bj   = -1;
         uint8_t bact = EM_ACT_NORMAL;
         float   bg   = 0.0f;
         for (uint16_t j = 0; j < n; j++) {
             if (s[j].act == EM_ACT_NORMAL) continue;
-            move_t m = { j, j, EM_ACT_NORMAL, 0.0f, NULL };
+            move_t m = { j, j, EM_ACT_NORMAL, 0.0f, NULL, j };
+            /* "No dearer", float-tolerant -- or, for a charge slot that
+             * takes under most of a quantum, worth less than MIN_KEEP_CT:
+             * then the whole slot becomes a HOLD at once (still keeping
+             * what it kept; the next round may release that in turn). */
+            float tol = 1e-3f;
+            bool small = false;
             if (s[j].act == EM_ACT_CHARGE) {
+                step_t cur;
+                (void)slot_step(c, in, j, e[j], s[j].act, s[j].charge_kw, &cur);
+                small = cur.g_used * DT_H < 0.8f * EM_PLAN_CHG_QUANTUM_KWH;
+            }
+            if (small) {
+                tol   = MIN_KEEP_CT;
+                m.act = EM_ACT_HOLD;
+            } else if (s[j].act == EM_ACT_CHARGE) {
                 m.g   = s[j].charge_kw - CHG_Q_KW;
                 m.act = m.g > 1e-4f ? EM_ACT_CHARGE : EM_ACT_HOLD;
                 if (m.act == EM_ACT_HOLD) m.g = 0.0f;
             }
             step_t cs;
-            float  held;
-            float  d = delta(c, in, s, n, e, &m, &cs, &held);
-            if (d >= best) { best = d; bj = j; bact = m.act; bg = m.g; }
+            float  held, gblk;
+            float  d = delta(c, in, s, n, e, &m, &cs, &held, &gblk);
+            if (d + tol >= best) { best = d + tol; bj = j; bact = m.act; bg = m.g; }
         }
         if (bj < 0) break;
         (*it)++;
@@ -506,10 +732,9 @@ static bool release(const ctx_t *c, const em_plan_in_t *in, em_slot_plan_t *s,
 }
 
 /* Median and lower quartile of the known prices. */
-static void price_stats(const em_plan_in_t *in, uint16_t n, float *med, float *p25)
+static void price_stats(const em_plan_in_t *in, uint16_t n, float *med, float *p25, float *a)
 {
-    float a[EM_MAX_SLOTS];
-    for (uint16_t i = 0; i < n; i++) {        /* insertion sort, n <= 192 */
+    for (uint16_t i = 0; i < n; i++) {        /* insertion sort: n <= 576, once per plan */
         float v = in->price_ct[i];
         int   j = (int)i - 1;
         while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
@@ -521,7 +746,7 @@ static void price_stats(const em_plan_in_t *in, uint16_t n, float *med, float *p
     *p25 = k + 1 < n ? a[k] + (q - (float)k) * (a[k + 1] - a[k]) : a[k];
 }
 
-static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n)
+static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n, em_plan_work_t *w)
 {
     memset(c, 0, sizeof(*c));
 
@@ -536,6 +761,16 @@ static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n)
     } else {
         for (int i = 0; i < 3; i++) c->lc[i] = sane(lc[i], 0.0f);
     }
+    /* The idle draw never above the loss at the knee: converting a little
+     * cannot cost less than converting nothing. */
+    c->ld_knee = loss_kw(c->ld, EM_LOSS_KNEE_KW);
+    c->lc_knee = loss_kw(c->lc, EM_LOSS_KNEE_KW);
+    float idle = isfinite(in->idle_kw) && in->idle_kw > 0.0f ? in->idle_kw : EM_LOSS_IDLE;
+    if (idle > c->ld_knee) idle = c->ld_knee;
+    if (idle > c->lc_knee) idle = c->lc_knee;
+    c->idle = idle > 0.0f ? idle : 0.0f;
+    c->sd   = (c->ld_knee - c->idle) / EM_LOSS_KNEE_KW;
+    c->sc   = (c->lc_knee - c->idle) / EM_LOSS_KNEE_KW;
 
     float conf = in->pv_confidence;
     c->pv_scale = (isfinite(conf) && conf > 0.0f) ? (conf > 1.0f ? 1.0f : conf) : 1.0f;
@@ -543,6 +778,9 @@ static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n)
     c->cycle    = sane(in->cycle_cost_ct, 0.0f);
     c->feedin   = isfinite(in->feedin_ct) ? in->feedin_ct : 0.0f;
     c->feedin_neg0 = in->feedin_neg0 != 0;
+    c->fc_from   = in->fc_from < n ? in->fc_from : 0;
+    c->fc_margin = sane(in->fc_margin_ct, 0.0f);
+    c->max_chg   = isfinite(in->max_chg_ct) && in->max_chg_ct > 0.0f ? in->max_chg_ct : 0.0f;
     c->dis_max  = sane(in->dis_kw_max, 0.0f);
     c->chg_max  = sane(in->charge_kw, 0.0f);
 
@@ -552,6 +790,7 @@ static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n)
         /* No battery to speak of: zero-sized, so the same simulator yields
          * plain PV + load and every move finds nothing to move. */
         c->dis_max = c->chg_max = 0.0f;
+        c->idle = 0.0f;
         return;
     }
 
@@ -566,6 +805,9 @@ static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n)
     c->e_min  = cap * smin / 100.0f;
     c->e_gmax = cap * smax / 100.0f;
     c->e0     = cap * soc / 100.0f;
+    c->lin_top = c->e_gmax;
+    if (c->chg_max > 0.0f && cap * EM_TAPER_FROM_PCT / 100.0f < c->lin_top)
+        c->lin_top = cap * EM_TAPER_FROM_PCT / 100.0f;
 
     /* Value of a stored DC kWh after the horizon: delivered at 1 kW (a
      * typical evening load) at the horizon's median price, minus the wear it
@@ -576,7 +818,7 @@ static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n)
      * alike; without it, ending full would look cheaper than discharging. */
     float eta_d1 = 1.0f / (1.0f + loss_kw(c->ld, 1.0f));
     float pmed, p25;
-    price_stats(in, n, &pmed, &p25);
+    price_stats(in, n, &pmed, &p25, w->sorted);
     float v = eta_d1 * pmed - c->cycle;
     c->term_per_kwh = v > 0.0f ? v : 0.0f;
 
@@ -637,12 +879,12 @@ static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n)
     c->rt_max = bc * bd;
 }
 
-void em_plan_compute(const em_plan_in_t *in, em_plan_t *out)
+void em_plan_compute(const em_plan_in_t *in, em_plan_t *out, em_plan_work_t *w)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     for (int i = 0; i < EM_MAX_SLOTS; i++) out->s[i].for_slot = -1;
-    if (!in) return;
+    if (!in || !w) return;
     out->t0 = in->t0;
 
     /* The horizon: up to the first slot anything is unknown. A plan across a
@@ -659,9 +901,14 @@ void em_plan_compute(const em_plan_in_t *in, em_plan_t *out)
     if (n == 0) return;
 
     ctx_t c;
-    ctx_init(&c, in, n);
+    ctx_init(&c, in, n, w);
+    c.w = w;
+    w->steps = 0;
+    w->budget_hit = false;
+    w->work = 0;
+    w->next_yield = EM_PLAN_YIELD_STEPS;
 
-    float e[EM_MAX_SLOTS + 1];
+    float *e = w->e;
     out->cost_base_ct = run(&c, in, out->s, n, e);   /* all NORMAL */
 
     if (c.battery) {
@@ -671,7 +918,7 @@ void em_plan_compute(const em_plan_in_t *in, em_plan_t *out)
          * the whole thing. */
         uint16_t it = 0;
         for (int round = 0; round < 4; round++) {
-            greedy(&c, in, out->s, n, e, &it);
+            greedy(&c, in, out->s, n, e, &it, w);
             if (!release(&c, in, out->s, n, e, &it)) break;
         }
         out->iterations = it;

@@ -13,6 +13,9 @@
 #include "bat_cost.h"
 #include "em_savings.h"
 #include "deye_ctrl.h"
+#include "mb_trace.h"
+#include "sock_census.h"
+#include "wifi_mgr.h"
 
 #include <stdlib.h>
 #include <math.h>
@@ -23,6 +26,8 @@
 #include <stdio.h>
 
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "mqtt_client.h"
@@ -529,19 +534,20 @@ static void publish_em_state(void)
     esp_mqtt_client_publish(s_client, s_t_em, j, 0, 0, s_cfg.retain);
 
     /* The price curve, only when it changed. */
-    static int64_t sent_fetched = -1;
+    static int64_t sent_fetched = -1, sent_fc = -1;
     static EXT_RAM_BSS_ATTR price_set_t ps;
     price_feed_get(&ps);
-    if (ps.fetched != sent_fetched && ps.total.n) {
-        static EXT_RAM_BSS_ATTR char pj[4096];
-        int p = snprintf(pj, sizeof(pj), "{\"src\":\"%s\",\"t0\":%lld,\"step\":%d,\"total\":[",
-                         ps.src, (long long)ps.total.t0, EM_SLOT_S);
+    if ((ps.fetched != sent_fetched || ps.fc_fetched != sent_fc) && ps.total.n) {
+        static EXT_RAM_BSS_ATTR char pj[8192];      /* six days: 576 x "45.36," */
+        int p = snprintf(pj, sizeof(pj), "{\"src\":\"%s\",\"t0\":%lld,\"step\":%d,\"known\":%u,\"total\":[",
+                         ps.src, (long long)ps.total.t0, EM_SLOT_S, ps.known);
         for (int i = 0; i < ps.total.n && p < (int)sizeof(pj) - 16; i++)
             p += isnan(ps.total.v[i]) ? snprintf(pj + p, sizeof(pj) - p, "%snull", i ? "," : "")
                                       : snprintf(pj + p, sizeof(pj) - p, "%s%.2f", i ? "," : "", ps.total.v[i]);
         snprintf(pj + p, sizeof(pj) - p, "]}");
         esp_mqtt_client_publish(s_client, s_t_em_prices, pj, 0, 1, true);
         sent_fetched = ps.fetched;
+        sent_fc      = ps.fc_fetched;
     }
 }
 
@@ -797,6 +803,141 @@ static void publish_battery_energy(void)
     }
 }
 
+/* ---------------- Modbus-TCP trace (mb_trace.h) -----------------------
+ * Every Modbus-TCP request, connect and close the poll workers record goes
+ * out as one message on <base>/mbtrace/dev<N> -- filtered by the level and
+ * device mask (<base>/mbtrace/set, "all 0" / "errors *" / "off"). Once a
+ * minute each traced device gets a summary on <base>/mbtrace/stats/dev<N>.
+ * Drained here, on the MQTT task, every 200 ms: a slow broker delays the
+ * messages, never a poll. Not retained -- it is a log, not a state. */
+static char     s_t_trace[64], s_t_trace_cmd[80];
+static uint32_t s_trace_seq;           /* last record looked at                */
+static uint32_t s_trace_lost;          /* overwritten before they could be sent */
+static EXT_RAM_BSS_ATTR mbt_rec_t s_trace_buf[24];
+
+/* Device labels come from the settings screen: keep them JSON-safe. */
+static void json_safe(char *dst, size_t cap, const char *src)
+{
+    size_t o = 0;
+    for (; src && *src && o + 1 < cap; src++)
+        if (*src != '"' && *src != '\\' && (unsigned char)*src >= 0x20) dst[o++] = *src;
+    dst[o] = '\0';
+}
+
+static void publish_trace_cfg(void)
+{
+    uint8_t lvl, mask;
+    mbt_get_cfg(&lvl, &mask);
+    char t[96], j[64];
+    snprintf(t, sizeof(t), "%s/cfg", s_t_trace);
+    snprintf(j, sizeof(j), "{\"level\":\"%s\",\"mask\":%u}", mbt_level_name(lvl), mask);
+    esp_mqtt_client_publish(s_client, t, j, 0, 1, true);
+}
+
+/* "<level>[ <devices>]", e.g. "all 0", "errors *", "off". */
+static void handle_trace_cmd(const char *d)
+{
+    char lv[12] = "", dv[16] = "";
+    if (sscanf(d, "%11s %15s", lv, dv) < 1) return;
+    int level = mbt_level_parse(lv);
+    uint8_t cur_lvl, mask;
+    mbt_get_cfg(&cur_lvl, &mask);
+    int m = dv[0] ? mbt_mask_parse(dv) : mask;
+    if (level < 0 || m < 0) {
+        ESP_LOGW(TAG, "trace cmd '%s' not understood (e.g. \"all 0\", \"errors *\", \"off\")", d);
+        publish_trace_cfg();
+        return;
+    }
+    mbt_set_cfg((uint8_t)level, (uint8_t)m);
+    nvs_store_set_mbt((uint8_t)level, (uint8_t)m);
+    ESP_LOGI(TAG, "Modbus trace -> %s, devices 0x%02x", mbt_level_name(level), m);
+    publish_trace_cfg();
+}
+
+static void drain_trace(void)
+{
+    if (!s_client || !s_st.connected) return;     /* keep the place, send later */
+    uint8_t lvl, mask;
+    mbt_get_cfg(&lvl, &mask);
+    if (lvl == MBT_LVL_OFF) { s_trace_seq = mbt_last_seq(); return; }
+
+    mb_dev_live_t dl[MB_MAX_DEVICES];
+    int nd = -1;
+    int8_t rssi = 0; bool have_rssi = false;
+    for (int round = 0; round < 4; round++) {        /* at most 96 per call */
+        uint32_t lost = 0;
+        int n = mbt_since(s_trace_seq, s_trace_buf, 24, &lost);
+        s_trace_lost += lost;
+        for (int i = 0; i < n; i++) {
+            const mbt_rec_t *r = &s_trace_buf[i];
+            s_trace_seq = r->seq;
+            if (!mbt_wanted(r, lvl, mask)) continue;
+            if (nd < 0) nd = modbus_tcp_get_device_live(dl, MB_MAX_DEVICES);
+            char nm[28] = "", ip[34] = "";
+            if (r->dev < nd) {
+                json_safe(nm, sizeof(nm), dl[r->dev].name[0] ? dl[r->dev].name
+                                                            : modbus_tcp_mfr_name(dl[r->dev].mfr));
+                json_safe(ip, sizeof(ip), dl[r->dev].ip);
+            }
+            char j[360];
+            int len = mbt_rec_json(r, nm, ip, j, sizeof(j) - 16);
+            if (len < 2) continue;
+            /* Anything that went wrong carries the WiFi signal of the moment:
+             * the first suspect for a gateway that "does not answer". */
+            if (!(r->kind == MBT_READ && r->res == MBT_OK)) {
+                if (!have_rssi) {
+                    wifi_mgr_status_t ws;
+                    wifi_mgr_get_status(&ws);
+                    rssi = ws.rssi; have_rssi = true;
+                }
+                len = len - 1 + snprintf(j + len - 1, sizeof(j) - (size_t)len + 1,
+                                         ",\"rssi\":%d}", rssi);
+            }
+            char t[96];
+            snprintf(t, sizeof(t), "%s/dev%u", s_t_trace, r->dev);
+            esp_mqtt_client_publish(s_client, t, j, len, 0, 0);
+        }
+        if (n < 24) break;
+    }
+}
+
+/* Once a minute: the window of every traced device that saw traffic. */
+static void publish_trace_stats(void)
+{
+    uint8_t lvl, mask;
+    mbt_get_cfg(&lvl, &mask);
+    bool send = s_client && s_st.connected && lvl != MBT_LVL_OFF;
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    mb_dev_live_t dl[MB_MAX_DEVICES];
+    int nd = send ? modbus_tcp_get_device_live(dl, MB_MAX_DEVICES) : 0;
+    wifi_mgr_status_t ws;
+    if (send) wifi_mgr_get_status(&ws);
+    for (int d = 0; d < MBT_DEVS; d++) {
+        mbt_stats_t st;
+        mbt_stats(d, true, true, now, &st);          /* windows restart either way */
+        if (!send || !(mask & (1u << d))) continue;
+        if (!st.req && !st.conn_ok && !st.conn_fail && !st.closes) continue;
+        char nm[28] = "", extra[96], j[640], t[96];
+        if (d < nd) json_safe(nm, sizeof(nm), dl[d].name[0] ? dl[d].name : modbus_tcp_mfr_name(dl[d].mfr));
+        snprintf(extra, sizeof(extra), "\"rssi\":%d,\"heap_int\":%u,\"lost\":%lu",
+                 ws.rssi, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned long)s_trace_lost);
+        int len = mbt_stats_json(d, &st, now, nm, extra, j, sizeof(j));
+        if (len < 0) continue;
+        snprintf(t, sizeof(t), "%s/stats/dev%d", s_t_trace, d);
+        esp_mqtt_client_publish(s_client, t, j, len, 0, 0);
+    }
+    if (!send) return;
+    /* Who holds the 16 lwIP sockets: the cause behind most "no answer". */
+    static EXT_RAM_BSS_ATTR char sj[2048];
+    int len = sock_census_json(sj, sizeof(sj));
+    if (len > 0) {
+        char t[96];
+        snprintf(t, sizeof(t), "%s/sockets", s_t_trace);
+        esp_mqtt_client_publish(s_client, t, sj, len, 0, 0);
+    }
+}
+
 static void mqtt_event_handler(void *args, esp_event_base_t base,
                                int32_t event_id, void *event_data)
 {
@@ -806,6 +947,9 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
         ESP_LOGI(TAG, "connected");
         portENTER_CRITICAL(&s_mux); s_st.connected = true; portEXIT_CRITICAL(&s_mux);
         esp_mqtt_client_publish(s_client, s_t_avail, "online", 0, 1, true);
+        /* Diagnostics, not control: offered even when MQTT may not steer. */
+        esp_mqtt_client_subscribe(s_client, s_t_trace_cmd, 1);
+        publish_trace_cfg();
         if (!s_cfg.deny_ctrl) {
             esp_mqtt_client_subscribe(s_client, s_t_mode_cmd, 1);
             esp_mqtt_client_subscribe(s_client, s_t_pwr_cmd, 1);
@@ -832,6 +976,12 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
         char d[24];
         int n = ev->data_len < (int)sizeof(d) - 1 ? ev->data_len : (int)sizeof(d) - 1;
         memcpy(d, ev->data, n); d[n] = '\0';
+
+        if (ev->topic_len == (int)strlen(s_t_trace_cmd) &&
+            !strncmp(ev->topic, s_t_trace_cmd, ev->topic_len)) {
+            if (!ev->retain) handle_trace_cmd(d);     /* no replay of an old order */
+            break;
+        }
 
         bool is_mode = (ev->topic_len == (int)strlen(s_t_mode_cmd) &&
                         !strncmp(ev->topic, s_t_mode_cmd, ev->topic_len));
@@ -929,6 +1079,8 @@ static void mqtt_apply(void)
     snprintf(s_t_em,        sizeof(s_t_em),        "%s/energy", s_cfg.base);
     snprintf(s_t_em_prices, sizeof(s_t_em_prices), "%s/energy/prices", s_cfg.base);
     snprintf(s_t_em_cmd,    sizeof(s_t_em_cmd),    "%s/em", s_cfg.base);
+    snprintf(s_t_trace,     sizeof(s_t_trace),     "%s/mbtrace", s_cfg.base);
+    snprintf(s_t_trace_cmd, sizeof(s_t_trace_cmd), "%s/mbtrace/set", s_cfg.base);
 
     esp_mqtt_client_config_t mc = {
         .broker.address.hostname  = s_cfg.host,
@@ -961,9 +1113,15 @@ static void mqtt_task(void *arg)
     load_cfg();
     mqtt_apply();
 
-    int tick = 0;
+    int tick = 0, sub = 0, tr_tick = 0;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        /* 200 ms for the Modbus trace, everything else on the 1-s tick. */
+        vTaskDelay(pdMS_TO_TICKS(200));
+        drain_trace();
+        sock_census_poll();                 /* a line the pool-dry sites asked for */
+        if (++sub < 5) continue;
+        sub = 0;
+        if (++tr_tick >= 60) { tr_tick = 0; publish_trace_stats(); }
         if (s_restart) {                  /* settings saved -> re-create here */
             s_restart = false;
             mqtt_apply();

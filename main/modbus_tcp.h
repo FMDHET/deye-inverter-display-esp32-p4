@@ -55,7 +55,10 @@ typedef struct {
     char     name[24];    /* user label shown in the UI (APPENDED -> devs5) */
     uint8_t  invert;      /* 0/1: meter wired the other way round -- negate its
                              power (total + phases) on read (APPENDED -> devs6) */
-    uint8_t  _rsv;        /* keeps the record size even                       */
+    uint8_t  ctrl;        /* 0/1, grid meters only: THIS one steers the Deye.
+                             Was the reserved pad byte of devs6, stored as 0
+                             everywhere -> no layout change, no migration. See
+                             modbus_tcp_grid_slot(). */
 } mb_dev_cfg_t;
 
 /* Roles whose reading reaches the inverter rather than just the screen: the
@@ -74,16 +77,29 @@ static inline bool is_ctrl_role(uint8_t role)
  * in which the household load can change dangerously. */
 #define MB_GRID_MAX_AGE_MS  12000
 
+/* The meter emulation has a tighter bound than that. The Deye corrects once a
+ * second against what we tell it: a reading served unchanged for 12 s is, to
+ * its control loop, an error that will not go away, and it integrates on it.
+ * 2026-12-16: two answers of the Eltako gateway went missing in a row, the
+ * Deye was shown the same 3 kW export for ~10 s, wound the charge up to
+ * 7.5 kW (138 A at the battery) and then stopped charging altogether for
+ * minutes. Past this age the emulation bridges with 0 W ("hold") instead --
+ * it can do nothing useful with an older number. Sized for a gateway that
+ * answers in 0.5..2 s at a 1-s poll: one missed answer still fits. */
+#define MB_CTRL_MAX_AGE_MS  4000
+
 #define MB_DEFAULT_POLL_MS    2000
 #define MB_MIN_POLL_MS        200
 #define MB_MAX_POLL_MS        60000
 /* A device whose reading STEERS the inverter may not be polled slower than the
- * age at which that reading stops counting (MB_GRID_MAX_AGE_MS, above). At
- * 60 s the grid meter would be stale for 48 s out of every 60 and the meter
- * emulation would spend most of its life in the bridge and then silent -- an
- * interval the settings page happily accepted. A third of the window leaves
- * room for two missed polls before the value ages out. */
-#define MB_CRIT_MAX_POLL_MS   (MB_GRID_MAX_AGE_MS / 3)
+ * age at which that reading stops counting for the emulation
+ * (MB_CTRL_MAX_AGE_MS, above). At 60 s the grid meter would be stale nearly
+ * all the time and the meter emulation would spend its life in the bridge and
+ * then silent -- an interval the settings page happily accepted. One second:
+ * the Deye corrects once a second, and both meters deliver a new value about
+ * that often (Eltako via ZGW 0.5-1 s, Fronius Smart Meter via the Symo ~1 s
+ * per answer), so a slower poll only adds age. */
+#define MB_CRIT_MAX_POLL_MS   1000   /* <= MB_CTRL_MAX_AGE_MS / 2; the Deye corrects once a second */
 #define MB_DEFAULT_TIMEOUT_MS 500
 #define MB_MIN_TIMEOUT_MS     100
 #define MB_MAX_TIMEOUT_MS     10000
@@ -120,16 +136,69 @@ void      modbus_tcp_get_status(modbus_tcp_status_t *out);
  * frozen value (that caused a 15 kW export runaway). */
 bool      modbus_tcp_grid_w_fresh(float *out_w, uint32_t max_age_ms);
 
+/* ---------------- which grid meter steers -------------------------------
+ * Several devices may carry role GRID (an Eltako DSZ16 and the Fronius Smart
+ * Meter behind the Symo Hybrid, say). Exactly ONE of them is the ACTIVE grid
+ * meter: its reading is the grid value everywhere -- the SDM630 emulation the
+ * Deye regulates on, the SLS guard, the energy flow, the energy manager. The
+ * others are polled and shown (/deye, meter table) but feed nothing, so two
+ * meters can never take turns in the control loop.
+ *
+ * Active = the enabled grid meter flagged `ctrl`; without such a flag the first
+ * enabled grid meter in the list (the behaviour before the choice existed). */
+int       modbus_tcp_grid_slot(void);        /* device slot, -1 = no grid meter */
+
+/* The rule itself, on a device list (the settings page marks the active meter
+ * from its own copy before the poll has reconfigured). */
+static inline int mb_active_grid(const mb_dev_cfg_t *d, int n)
+{
+    int first = -1;
+    for (int i = 0; i < n; i++) {
+        if (!d[i].enabled || d[i].role != MB_ROLE_GRID) continue;
+        if (d[i].ctrl) return i;
+        if (first < 0) first = i;
+    }
+    return first;
+}
+
+/* Make slot `idx` the active grid meter: sets its `ctrl` flag, clears it on
+ * every other device, saves the list and reconfigures. The emulation bridges
+ * the switch-over like any reconfiguration (0 W until the first fresh read of
+ * the new meter, normally within one poll interval). ESP_ERR_INVALID_ARG for
+ * a slot that is not an enabled grid meter. */
+esp_err_t modbus_tcp_set_grid_meter(int idx);
+
+/* ---------------- damping for a meter that reports late ------------------
+ * The Deye steps its power once a second by what the meter shows as the
+ * error. That is tuned for a meter that shows the effect of the last step
+ * within about a second (the Eltako does). The Fronius Smart Meter, read
+ * through the Symo, shows it ~2.5 s later still (cross-correlated against
+ * the Eltako, 2026-12-16) -- over 4 s in all -- and with the full error the
+ * Deye overshoots and swings: 13 kW between phases within 17 s.
+ * So for such a meter the emulation serves only a FRACTION of the deviation
+ * from the setpoint. Zero stays zero, the Deye ends up at the same point; it
+ * just takes several smaller steps to get there. An integrating loop with a
+ * dead time of d steps is stable below a gain of 2*sin(pi / (2*(2d+1))):
+ * 0.35 at d = 4, 0.24 at d = 6.
+ * Returns 1.0 for a prompt meter (Eltako). */
+#define MB_SLOW_GAIN_DEFAULT_PCT  20
+float     modbus_tcp_grid_ctrl_gain(void);
+/* Tuning only, RAM: 5..100 %, applies to a Fronius grid meter. */
+void      modbus_tcp_set_slow_gain_pct(int pct);
+int       modbus_tcp_get_slow_gain_pct(void);
+
 /* Deye values supplied by the RTU master (modbus_rtu.c) instead of TCP. They
  * feed the Deye node + house balance; SoC also comes from here. */
 void      modbus_tcp_set_rtu_deye(float w, float soc, bool valid);
 
-/* ---------------- per-phase meter snapshot (Eltako only) ----------------
+/* ---------------- per-phase meter snapshot ------------------------------
  * Eltako DSZ15/DSZ16 expose L1..L3 voltage/current/power in the SDM630-style
- * input-register block at address 0..17 (FC04). Reading it alongside the total
- * gives the /meter page real per-phase values and lets the SDM630 emulation
- * forward the REAL phase split to the Deye instead of total/3. Other
- * manufacturers leave `valid` false. */
+ * input-register block at address 0..17 (FC04); a Fronius Smart Meter carries
+ * them in its SunSpec meter model (201-204 / 211-214: WphA..C, AphA..C,
+ * PhVphA..C). Reading them alongside the total gives the /meter page real
+ * per-phase values and lets the SDM630 emulation forward the REAL phase split
+ * to the Deye instead of total/3. A Fronius INVERTER fills it with U x I
+ * (apparent power, its models have no active power per phase). */
 typedef struct {
     bool     valid;        /* per-phase block read OK at least once        */
     uint32_t age_ms;       /* ms since that read (0 when !valid)           */

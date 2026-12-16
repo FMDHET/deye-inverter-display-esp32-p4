@@ -5,6 +5,7 @@
 #include "deye_web.h"
 #include "meter_web.h"
 #include "applog.h"
+#include "settings_web.h"
 #include "config_web.h"
 #include "dns_hijack.h"
 
@@ -360,7 +361,12 @@ esp_err_t captive_start(void)
     }
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.stack_size       = 6144;
+    /* 7 kB, was 6. Build 410 overflowed 6144 twice (2026-12-02/03) on
+     * POST /api/em/mode -> em_mgr_set_mode -> em_cfg_set -> NVS write ->
+     * ESP_LOGI with %f (newlib float printf ~1.8 kB, then the log ring formats
+     * it again). The big handler buffers went to PSRAM; this is the margin on
+     * top. Internal RAM, so not more: HTTPS needs 45 kB internal free. */
+    cfg.stack_size       = 7168;
     cfg.lru_purge_enable = true;
     cfg.max_uri_handlers = 48;   /* mirror + ota + deye + meter + log/coredump/config + captive */
     cfg.recv_wait_timeout = 12;  /* grace for a large OTA upload under load */
@@ -386,6 +392,7 @@ esp_err_t captive_start(void)
     meter_web_register(s_httpd);
     applog_register(s_httpd);        /* GET /log */
     config_web_register(s_httpd);    /* GET/POST /config */
+    settings_web_register(s_httpd);  /* GET /api/cfg, POST /api/cfg/<section> */
 
     const httpd_uri_t scan = { .uri = "/scan",    .method = HTTP_GET,  .handler = h_scan };
     const httpd_uri_t conn = { .uri = "/connect", .method = HTTP_POST, .handler = h_connect };

@@ -82,6 +82,7 @@ static lv_obj_t       *s_mb_mfr_dd;
 static lv_obj_t       *s_mb_role_dd;
 static lv_obj_t       *s_mb_en;
 static lv_obj_t       *s_mb_inv;
+static lv_obj_t       *s_mb_ctrl;     /* grid meter: "Regelt den Deye" */
 static lv_obj_t       *s_mb_name;
 static lv_obj_t       *s_mb_ip;
 static lv_obj_t       *s_mb_port;
@@ -778,10 +779,14 @@ static void mb_rebuild_list(void)
     if (!s_mb_list) return;
     lv_obj_clean(s_mb_list);
     s_mb_devn = modbus_tcp_get_devices(s_mb_devs, MB_MAX_DEVICES);
+    int act = mb_active_grid(s_mb_devs, s_mb_devn);
     for (int i = 0; i < s_mb_devn; i++) {
-        char line[144];
+        char line[160];
         const char *nm = s_mb_devs[i].name[0] ? s_mb_devs[i].name : NULL;
-        const char *inv = s_mb_devs[i].invert ? "  [umgekehrt]" : "";
+        /* Tags: the grid meter the Deye regulates on, a flipped sign. */
+        char inv[32];
+        snprintf(inv, sizeof(inv), "%s%s", i == act ? "  [regelt]" : "",
+                 s_mb_devs[i].invert ? "  [umgekehrt]" : "");
         if (nm) {
             snprintf(line, sizeof(line), "%.23s%s%s\n%.24s - %.24s  %.31s",
                      nm, s_mb_devs[i].enabled ? "" : "  [aus]", inv,
@@ -862,6 +867,12 @@ static void dev_save_cb(lv_event_t *e)
     c.mfr     = (uint8_t)lv_dropdown_get_selected(s_mb_mfr_dd);   /* role: above */
     c.enabled = lv_obj_has_state(s_mb_en, LV_STATE_CHECKED) ? 1 : 0;
     c.invert  = lv_obj_has_state(s_mb_inv, LV_STATE_CHECKED) ? 1 : 0;
+    /* Only a grid meter can steer, and only one: switching it on here takes
+     * it away from every other device. Off on all of them = the first grid
+     * meter in the list steers (mb_active_grid). */
+    c.ctrl    = (c.role == MB_ROLE_GRID && lv_obj_has_state(s_mb_ctrl, LV_STATE_CHECKED)) ? 1 : 0;
+    if (c.ctrl)
+        for (int i = 0; i < s_mb_devn; i++) s_mb_devs[i].ctrl = 0;
 
     if (s_mb_edit_idx >= 0 && s_mb_edit_idx < s_mb_devn) {
         s_mb_devs[s_mb_edit_idx] = c;
@@ -1068,6 +1079,18 @@ static void open_dev_dialog(int idx)
     s_mb_inv = lv_switch_create(s_mb_dialog);
     lv_obj_align(s_mb_inv, LV_ALIGN_TOP_LEFT, 600, 288);
     if (c.invert) lv_obj_add_state(s_mb_inv, LV_STATE_CHECKED);
+
+    /* Which grid meter the Deye regulates on -- same row, between the delete
+     * button and the sign switch. Shown as ON for the meter that steers now
+     * (also when that is only by being the first one). Meaningless for other
+     * roles; saving ignores it there. */
+    lv_obj_t *cl = lv_label_create(s_mb_dialog);
+    lv_label_set_text(cl, "Regelt Deye"); lv_obj_set_style_text_color(cl, COL_SUB, 0);
+    lv_obj_align(cl, LV_ALIGN_TOP_LEFT, 200, 292);
+    s_mb_ctrl = lv_switch_create(s_mb_dialog);
+    lv_obj_align(s_mb_ctrl, LV_ALIGN_TOP_LEFT, 316, 288);
+    if (idx >= 0 && idx == mb_active_grid(s_mb_devs, s_mb_devn))
+        lv_obj_add_state(s_mb_ctrl, LV_STATE_CHECKED);
 
     /* Delete (only when editing): placed below the IP row (y=280, clear of y≈274). */
     if (idx >= 0) {

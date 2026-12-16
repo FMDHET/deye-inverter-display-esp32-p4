@@ -1,7 +1,8 @@
 #pragma once
 
-/* PV production forecast per PV plane, in quarter hours, for today and
- * tomorrow (local days), calibrated against what the plane really produced.
+/* PV production forecast per PV plane, in quarter hours, for today and the
+ * next five days (local days, EM_MAX_SLOTS), calibrated against what the
+ * plane really produced.
  *
  * Source: Open-Meteo (no key), global tilted irradiance and air temperature
  * for each plane's tilt and orientation. A simple PV model turns that into
@@ -73,5 +74,5 @@ void pv_forecast_tick(int64_t now);
 void pv_forecast_request(void);
 
 /* Copy of the current forecast, taken under a spinlock; callable from any
- * task. pv_fc_t is ~8.9 kB: pass a static buffer, never one on the stack. */
+ * task. pv_fc_t is ~18 kB: pass a static PSRAM buffer, never one on the stack. */
 void pv_forecast_get(pv_fc_t *out);

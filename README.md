@@ -21,7 +21,7 @@ Firmware for a **GUITION JC4880P443C** (ESP32-P4 + ESP32-C6, 4.3″ 480×800 MIP
 * **Emulates** an Eastron SDM630 energy meter on the Deye's meter port and reports *(real grid power − setpoint)*, so the inverter regulates the real grid connection point to a setpoint you pick on screen. Emulation is gated on a **fresh** meter reading — a frozen value once caused a 15 kW export runaway.
 * **Controls** the Deye battery: Normal / forced charge / forced discharge, from the touch UI or from Home Assistant, with an SLS (main-fuse) export guard that throttles discharge power.
 * **Measures** the Deye's own conversion efficiency (battery→AC and AC→battery) from its registers: a live value, short-term averages with kWh, and a long-term average kept in NVS.
-* **Plans the battery against the dynamic tariff**: Tibber quarter-hour prices (Energy-Charts as fallback, plus the grid's renewable share), a self-calibrating PV forecast per plane (Open-Meteo), a learned household load profile and a planner that charges cheap, holds for expensive peaks and can block the Fronius/BYD discharge meanwhile — off by default, "plan only" or automatic, with REST API and Home Assistant discovery.
+* **Plans the battery against the dynamic tariff**: Tibber quarter-hour prices (Energy-Charts as fallback, plus the grid's renewable share) continued by the EPEX Predictor's price forecast to six days, a self-calibrating PV forecast per plane (Open-Meteo), a learned household load profile and a planner that charges cheap, holds for expensive peaks and can block the Fronius/BYD discharge meanwhile — off by default, "plan only" or automatic, with REST API and Home Assistant discovery.
 * **Maps efficiency against power**: every counted round also lands in one of 29 power bins (250 W wide from 1 to 5 kW), a fitted loss model finds the best operating point, and an optional power sweep drives the battery through fixed steps (30 s each, about 11 minutes in total), cross-checking the Deye's AC reading against the grid meter.
 * **Publishes** all values over MQTT with Home Assistant auto-discovery (7 sensors + a mode select + a power slider).
 * **Mirrors itself** into a browser: the ESP32-P4 hardware JPEG encoder streams the actual framebuffer as MJPEG (~8 fps) and injects mouse/keyboard back into LVGL — the web page *is* the display.
@@ -244,6 +244,9 @@ Zwei HTTP-Server: `:80` für Seiten und Steuerung, `:81` nur für den MJPEG-Stro
 | `GET /api/devices` | Pro-Gerät-Livewerte als JSON |
 | `GET /api/meter` | Zählerkette in einem Poll: gemessene und gesendete Phasenwerte, Sollwert, Manipulation, alle Modbus-TCP-Geräte |
 | `GET /api/meter/manip` | Phasenmanipulation und Netz-Sollwert setzen |
+| `GET /api/meter/src?idx=N` | Netz-Zähler wählen, auf den der Deye regelt (Geräteplatz N, nur Rolle Netz-Zähler) |
+| `GET /api/mbtrace` | Modbus-TCP-Mitschnitt: Zähler je Gerät seit dem Start, letzte Anfragen (`n=`), Belegung der Netzwerk-Sockets; `level=off\|errors\|all` und `dev=0,4\|*` schalten die MQTT-Ausgabe (`<Basis>/mbtrace/…`) |
+| `GET /api/cfg` · `POST /api/cfg/<bereich>` | Geräte-Einstellungen wie am Display lesen bzw. setzen (JSON); Bereiche `dev`, `rtu`, `mqtt`, `ntp`, `disp`, `wg`, `wifi`. Kennwörter und Schlüssel werden nie ausgegeben |
 | `GET /api/deye/live` | Was der Wechselrichter selbst misst: PV, AC-Ausgang, Last, Netz und Batterie, dazu die Energiesummen für den Wirkungsgrad (`eff`) — fertig skaliert aus dem Poll-Cache, ohne RS485-Verkehr pro Anfrage |
 | `GET /api/frm` · `GET /api/frm/set` | Fronius-Simulator: Status bzw. ein/aus, Unit-ID und Seriennummer ([Wiki → Fronius-Zähler](../../wiki/Fronius-Zaehler)) |
 | `POST /api/deye/eff/reset` | Wirkungsgrad-Statistik (Entladen und Laden) zurücksetzen; der Langzeitwert bleibt |

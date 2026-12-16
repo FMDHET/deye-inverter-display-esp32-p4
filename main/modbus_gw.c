@@ -1,4 +1,5 @@
 #include "modbus_gw.h"
+#include "sock_census.h"
 #include "modbus_rtu.h"
 #include "fronius_meter.h"
 
@@ -257,6 +258,7 @@ static void gw_accept(int lsock, int maxcl, uint32_t now)
         portEXIT_CRITICAL(&s_mux);
         ESP_LOGW(TAG, "accept failed (errno %d%s) -- LAN client refused", e,
                  e == ENFILE || e == EMFILE ? ": lwIP socket pool exhausted" : "");
+        if (e == ENFILE || e == EMFILE) sock_census_log("bridge accept failed");
         /* Do not spin: with the pool empty the next accept() fails just as
          * fast, and a client retrying every 1.5 s would flood the log. */
         vTaskDelay(pdMS_TO_TICKS(200));

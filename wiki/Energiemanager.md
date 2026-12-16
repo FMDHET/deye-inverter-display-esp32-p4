@@ -23,9 +23,12 @@ Preise, Prognose und Lastprofil laufen in jeder Betriebsart: Die Seite zeigt sie
 | --- | --- | --- |
 | Strompreis (Endpreis inkl. Netzentgelt, Abgaben, Steuer) | Tibber, `priceInfo(resolution: QUARTER_HOURLY)` | nach dem Start, um 00:05, ab 13:00 halbstündlich bis die Preise für morgen da sind, sonst alle 6 h |
 | Ersatz, wenn Tibber nicht antwortet | Energy-Charts (Börsenpreis DE-LU); Endpreis = Börse × 1,19 + Aufschlag, den die Firmware aus dem letzten Tibber-Abruf lernt (sonst 20 ct) | höchstens alle 2 h |
+| Preis**prognose** für die Tage danach | [EPEX Predictor](https://epexpredictor.batzill.com/docs) (`/prices?region=DE`), sechs Tage ab heute 00:00; bis `knownUntil` die echten Day-Ahead-Preise, danach Vorhersage. Endpreis wie bei Energy-Charts. Schließt an die Tibber-Preise an, überschreibt sie nie. Abschaltbar | alle 3 h, neuer Tag um 00:05 |
 | Strommix (Anteil Erneuerbare, Sonne, Wind an Land/auf See) | Energy-Charts `ren_share_forecast` | alle 3 h |
-| Wetter für die PV-Prognose | Open-Meteo, je Viertelstunde: Globalstrahlung, Diffusstrahlung, Direktnormalstrahlung, Temperatur, Wind; stündlich Schneehöhe. Eine Abfrage für alle Felder | stündlich |
+| Wetter für die PV-Prognose | Open-Meteo, je Viertelstunde: Globalstrahlung, Diffusstrahlung, Direktnormalstrahlung, Temperatur, Wind; stündlich Schneehöhe. Eine Abfrage für alle Felder, sechs Tage (ab dem dritten von Open-Meteo aus Stundenwerten interpoliert) | stündlich |
 | Hausverbrauch | eigener Messwert, je Viertelstunde in den Langzeitspeicher; Profil = Durchschnitt der letzten ~6 Wochen | laufend |
+
+**Rangfolge der Preise, je Viertelstunde:** Tibber vor Energy-Charts vor EPEX Predictor. Energy-Charts wird geholt, wenn Tibber fehlt oder ausfällt, und ab 13:00 auch dann, wenn Tibber die Preise für morgen noch nicht hat — die Auktionsergebnisse können dort früher stehen. Ein Tibber-Preis wird nie durch einen anderen ersetzt.
 
 **Datenquellen** (aufklappbar unter dem Diagramm „Preise & Plan“): je Quelle der Zustand („✓ erreichbar“, „✕ nicht erreichbar“ mit Fehlertext, „⏸ gebremst“ bei HTTP 429, „… wird geholt“), die letzte gute Antwort, der nächste Abruf und was die Antwort abdeckt (nur heute / heute + morgen). Die Kopfzeile sagt auch zugeklappt, ob alle erreichbar sind. „Nur heute“ bei Energy-Charts ist am Nachmittag normal: Morgen veröffentlicht Energy-Charts meist erst am Abend, für heute nur 00–24 Uhr UTC (also ab 01:00 bzw. 02:00 Ortszeit).
 
@@ -75,7 +78,7 @@ Die Firmware hält für den laufenden Tag je PV-Feld und Viertelstunde fest, wie
 
 ## Der Plan
 
-Alle 15 Minuten (und sobald neue Preise oder eine neue Prognose da sind) plant die Firmware vom aktuellen Viertel bis zum Ende der bekannten Preise — bis zu 48 Stunden. Je Viertelstunde gibt es drei Aktionen:
+Alle 15 Minuten (und sobald neue Preise oder eine neue Prognose da sind) plant die Firmware vom aktuellen Viertel bis zum Ende der bekannten Preise — mit der Preisprognose bis zu sechs Tage ab heute 00:00 (bis Build 402: 48 Stunden). Je Viertelstunde gibt es drei Aktionen:
 
 | Aktion | Deye | wie |
 | --- | --- | --- |
@@ -83,13 +86,19 @@ Alle 15 Minuten (und sobald neue Preise oder eine neue Prognose da sind) plant d
 | Halten | entlädt nicht, nimmt aber Überschuss auf | über die Zähler-Emulation, ohne Registerschreiben |
 | Laden | lädt zusätzlich mit der eingestellten Leistung aus dem Netz | Zwangsladung mit Ziel-SoC |
 
-**Halten wird immer vor Laden versucht:** Es kostet keine Umwandlung. Laden lohnt sich nur, wenn
+**Halten wird immer vor Laden versucht:** Es kostet keine Umwandlung, nur den Eigenverbrauch des Deye, der ohnehin anfällt. Laden lohnt sich nur, wenn
 
 ```text
 billig ÷ (η_Laden × η_Entladen) + Verschleiß + Mindestvorteil < teuer
 ```
 
-Die Wirkungsgrade stammen aus der Messung dieses Wechselrichters (fester Verlust ~0,1 kW plus ein quadratischer Anteil). Die PV-Prognose geht vorsichtig mit 80 % ein, damit nicht aus dem Netz geladen wird, was die Sonne ohnehin bringt. **Nach dem Ende der Preise** rechnet der Plan mit PV-Prognose und Verbrauchsprofil weiter, bis die Wetterprognose endet (morgen 24 Uhr), und danach bis 48 h ab jetzt mit „morgen wie heute“ (PV derselben Viertelstunde einen Tag vorher). Entscheidungen fallen dort keine, aber daraus ergibt sich, was Energie am Ende der Preise wert ist: nur so viel, wie sie danach an Netzbezug spart, zum Median-Preis. Was selbst danach noch im Akku steckt, zählt nur zum **unteren Quartil** der bekannten Preise. So weit voraus ersetzt eine kWh eher eine billige als eine durchschnittliche. Zum Median hat das an einem Tag mit flachen Preisen nächtliches Halten eines vollen Akkus lohnend aussehen lassen.
+**Prognosepreise.** Ein Schritt, der sich nur durch einen *vorhergesagten* Preis lohnt (Energie für eine Viertelstunde nach `knownUntil` kaufen oder halten), muss zusätzlich den **Aufschlag für Prognosepreise** bringen (Vorgabe 3 ct/kWh). Wird die Prognose zum echten Preis, plant die nächste Viertelstunde ohne Aufschlag neu. Im Diagramm sind Prognosepreise blass gezeichnet und mit „Prognose“ abgegrenzt; die Ansicht „6 Tage“ zeigt alles.
+
+**Höchstpreis Netzladen.** Über diesem Endpreis wird nie aus dem Netz geladen, weder Deye noch BYD (0 = keine Grenze). Halten bleibt erlaubt.
+
+**Rechenaufwand.** Über sechs Tage braucht ein Plan auf dem Gerät gut eine Sekunde (Dezember 2026: 553 Viertelstunden, 1,4 Mio. simulierte Viertelstunden, 1,4 s). Der Planer gibt zwischendurch die CPU ab und hat ein festes Budget (4 Mio. simulierte Viertelstunden); reicht es nicht, gilt der bis dahin beste Plan — gültig und nie teurer als „nichts tun“, nur weniger verfeinert. Die Infozeile sagt es dann. Eine Begrenzung der Suche auf 48 h vor einer teuren Stunde wurde verworfen: Auf echten Preisen mit großen Tagesschwankungen spart gerade das Volltanken in der billigsten Nacht der Woche am meisten.
+
+Die Wirkungsgrade stammen aus der Messung dieses Wechselrichters (fester Verlust ~0,13 kW plus ein quadratischer Anteil). **Eigenverbrauch:** Der Deye läuft immer und braucht rund 60 W, auch beim Halten, denn dann regelt er nur seine Abgabe auf 0 W. Den Wert misst die Firmware selbst (Wirkungsgradkurve, Abgabe unter 50 W). Im Plan kommt er aus dem Akku, solange der Energie hat, bei leerem Akku aus dem Netz und beim Laden aus der Ladeleistung. Unter 0,15 kW Abgabe steigt der Verlust von diesem Eigenverbrauch bis zur Messkurve an. Bis Build 414 zählte der Plan beim Halten keinen Eigenverbrauch, beim Entladen aber schon ab dem ersten Watt die vollen ~0,13 kW. Dadurch sah Halten genau dort billig aus, wo die Sonne den Verbrauch fast deckt, etwa am 2026-12-04 um 09:00 bei 98 ct. **Mindestmenge:** Halten muss mindestens 50 Wh im Akku behalten, Laden mindestens 0,2 kWh aufnehmen. Ladeslots, die weniger aufnehmen, entfallen, wenn sie weniger als 0,5 ct bringen. Vorher hielt der Plan einzelne Viertelstunden um Bruchteile eines Cents oder lud bei vollem Akku alle paar Viertelstunden ein paar Wh nach. Für langes Halten über eine Brücke probiert der Planer auch einen ganzen billigen Block (1 h, 4 h) am Stück zu laden, weil der Eigenverbrauch über die Brücke feste Kosten sind, die ein einzelner Ladeslot allein nicht trägt. Die PV-Prognose geht vorsichtig mit 80 % ein, damit nicht aus dem Netz geladen wird, was die Sonne ohnehin bringt. **Nach dem Ende der Preise** rechnet der Plan mit PV-Prognose und Verbrauchsprofil weiter, bis die Wetterprognose endet (morgen 24 Uhr), und danach bis 48 h ab jetzt mit „morgen wie heute“ (PV derselben Viertelstunde einen Tag vorher). Entscheidungen fallen dort keine, aber daraus ergibt sich, was Energie am Ende der Preise wert ist: nur so viel, wie sie danach an Netzbezug spart, zum Median-Preis. Was selbst danach noch im Akku steckt, zählt nur zum **unteren Quartil** der bekannten Preise. So weit voraus ersetzt eine kWh eher eine billige als eine durchschnittliche. Zum Median hat das an einem Tag mit flachen Preisen nächtliches Halten eines vollen Akkus lohnend aussehen lassen.
 
 * **Sonniger nächster Tag:** Die Sonne füllt den Akku am Morgen ohnehin. Übrige Energie ist dann nur die Nacht bis Sonnenaufgang wert, also wird nur dafür geladen.
 * **Trüber nächster Tag:** Der ganze Tag zählt, und günstig zu laden lohnt sich.
@@ -202,6 +211,12 @@ In der Statuskarte des Tabs „Energie“ steht unter **„Zwangsbetrieb“** je
 | Mindestvorteil | 3 ct/kWh | 0…100 |
 | Verschleiß | 2 ct/kWh | 0…100 |
 | SoC min / max | 15 / 95 % | max mindestens 10 Punkte über min |
+| Preisprognose (EPEX Predictor) | an | an/aus |
+| Aufschlag für Prognosepreise | 3 ct/kWh | 0…50 |
+| Höchstpreis Netzladen | 0 (keiner) | 0…200 ct/kWh |
+| BYD zuerst aus dem Netz laden | aus | an/aus; braucht „BYD-Entladung sperren erlaubt“ und die Automatik |
+| Ladeleistung BYD aus dem Netz | 2000 W | 100…10000 W |
+| Preis / Zyklen je Akku | nicht gesetzt | 0…1 000 000 € / 0…50 000. Verschleiß je kWh = Preis ÷ (Kapazität × Zyklen); beim Deye ersetzt er den Verschleiß im Planer, beim BYD nur Anzeige |
 
 Gespeichert im NVS (Namensraum `em`, Schlüssel `cfg`) und in der Einstellungssicherung. Lastprofil (`em/load`) und PV-Korrekturfaktoren (`em/pvcal`) sind gelernter Zustand und nicht Teil der Sicherung; das Lastprofil wird nicht geschrieben, solange das NVS fast voll ist.
 
@@ -209,17 +224,18 @@ Gespeichert im NVS (Namensraum `em`, Schlüssel `cfg`) und in der Einstellungssi
 
 | Methode | Adresse | Inhalt |
 | --- | --- | --- |
-| `GET` | `/api/em/cfg` | Einstellungen, PV-Felder als `planes[]{name,kwp,tilt,az,meter,ac}` (`ac` in kW, 0 = keine Grenze); Token nur als `"tok":0/1` |
+| `GET` | `/api/em/cfg` | Einstellungen, PV-Felder als `planes[]{name,kwp,tilt,az,meter,ac}` (`ac` in kW, 0 = keine Grenze); Token nur als `"tok":0/1`; dazu `epex` (0/1), `fc_margin` (ct), `max_chg` (ct, 0 = keine Grenze), `byd_grid` (0/1), `byd_grid_w` (W) |
 | `POST` | `/api/em/cfg` | JSON mit denselben Feldern; `"token"` fehlt = behalten, `""` = löschen |
-| `GET` | `/api/em/prices` | `src`, `fetched`, `err`, `tomorrow`, `t0`, `step`, `total[]`, `energy[]` (ct/kWh), `mix{t0,step,ren[],solar[],wind_on[],wind_off[],wind_gw[],solar_gw[]}`, `sources[]` je Quelle: `name`, `host`, `used`, `last_try`, `last_ok`, `next`, `fails`, `r429`, `tomorrow`, `stage`, `err` |
+| `GET` | `/api/em/prices` | `src` (`tibber`, `energy-charts`, `epex`), `fetched`, `err`, `tomorrow`, `t0`, `step`, `known` (Slots ab `t0` mit echten Preisen, danach Prognose), `fc_fetched`, `total[]`, `energy[]` (ct/kWh), `mix{t0,step,ren[],solar[],wind_on[],wind_off[],wind_gw[],solar_gw[]}`, `sources[]` je Quelle: `name`, `host`, `used`, `last_try`, `last_ok`, `next`, `fails`, `r429`, `tomorrow`, `stage`, `err` |
 | `GET` | `/api/em/forecast` | `total[]` kW, `meas_t0`, `planes[]{name,cal,kwh_today,kwh_tomorrow,meas_kwh_today,kw[],mkwh[],mcov[]}` — `mkwh` gemessene kWh je Viertelstunde ab `meas_t0` (null = keine Messung), `mcov` Abdeckung in % |
 | `GET` | `/api/em/load` | `wd[96]`, `we[96]` kW (das Profil, mit dem geplant wird), `src[2]` (1 = Durchschnitt aus dem Langzeitspeicher), `avg_days[2]`, `hist_ok`, `hist_days`, `hist_from`, `today[96]` (heute gemessen), `days_wd`, `days_we` (gleitendes Mittel) |
-| `GET` | `/api/em/hist?from=<unix>&n=<slots>` | Verlauf je Viertelstunde ab `from` (ohne: ab Mitternacht, bis jetzt; höchstens 192): `t0`, `step`, `found`, `total`, `oldest`, `act[]` (0 Normal, 1 Halten, 2 Laden), `flags[]` (Bit 0 ausgeführt, Bit 1 pausiert, ab Bit 4 Betriebsart), `soc[]`, `byd[]` in %, `bat[]`, `grid[]`, `pv[]`, `house[]` in W, `price[]` in ct; `null` = nicht aufgezeichnet |
+| `GET` | `/api/em/hist?from=<unix>&n=<slots>` | Verlauf je Viertelstunde ab `from` (ohne: ab Mitternacht, bis jetzt; höchstens 576): `t0`, `step`, `found`, `total`, `oldest`, `act[]` (0 Normal, 1 Halten, 2 Laden), `flags[]` (Bit 0 ausgeführt, Bit 1 pausiert, ab Bit 4 Betriebsart), `soc[]`, `byd[]` in %, `bat[]`, `grid[]`, `pv[]`, `house[]` in W, `price[]` in ct; `null` = nicht aufgezeichnet |
 | `GET` | `/api/em/loadhist?off=0&n=14` | gespeicherte Tage, neueste zuerst (höchstens 31 je Abruf): `total`, `days[]{date,wd,kwh,w[96]}` mit `w` in W je Viertelstunde, `null` = nicht gemessen |
-| `GET` | `/api/em/plan` | `mode`, `act[]` (0 Normal, 1 Halten, 2 Laden), `kw[]`, `soc[]`, `grid[]`, `price[]`, `for[]`, `cost_plan`, `cost_base` (ct), `now{act,why,price,ren,solar,wind}`, `saving`, `pv_today`, `pv_tomorrow`, `deye_soc`, `next_charge[from,to]`, `byd{ok,soc,blocked,no_revert,forcing,force,cap,cap_on,err}` |
+| `GET` | `/api/em/plan` | `mode`, `act[]` (0 Normal, 1 Halten, 2 Laden), `kw[]`, `soc[]`, `grid[]`, `price[]`, `for[]`, `cost_plan`, `cost_base` (ct), `now{act,why,price,ren,solar,wind}`, `saving`, `pv_today`, `pv_tomorrow`, `deye_soc`, `next_charge[from,to]`, `bydc[]` (1 = BYD lädt aus dem Netz), `fc_from` (erste Viertelstunde mit Prognosepreis, unix, 0 = keine), `steps`, `cut` (Rechenbudget erreicht), `byd_grid{on,now,ours,from,to,need}`, `byd{ok,soc,blocked,no_revert,forcing,force,cap,cap_on,err}` |
 | `GET` | `/api/em/fronius` | Model-124-Werte des Fronius, `blocked`, `no_revert`, `owed`, Zwangsbetrieb: `forcing` (übernommen), `force` (0 aus, 1 laden, 2 entladen), `force_w`, `force_until`, `force_soc`, `force_end`, obere Ladegrenze `cap` (100 = aus), `cap_on`, Grundwerte `base_known`, `base_out`, `base_in` (%) |
 | `POST` | `/api/em/mode?m=0\|1\|2` | Aus / Nur planen / Automatik |
 | `POST` | `/api/em/deye?cmd=charge\|discharge&w=…&min=…&soc=…` · `cmd=stop` | Zwangsbetrieb Deye: `w` 250–20000 W, `min` 1–720 (Vorgabe 60), `soc` 10–100 (Ende bei ≥ beim Laden, ≤ beim Entladen); Zustand in `/api/em/plan` unter `deye_force{mode,w,until,soc,active,end}` |
+| `POST` | `/api/em/thr?bat=deye\|byd&on=0\|1&ct=…&w=…&soc=…` | Laden unter Preis: `ct` Endpreis (−100…200, Komma oder Punkt), `w` Deye 250–20000 / BYD 100–10000 W, `soc` 10–100; fehlende Werte bleiben. Einstellungen in `/api/em/cfg` unter `thr{deye,byd}{on,ct,w,soc}`, Zustand in `/api/em/plan` unter `thr{deye,byd}{active,full}` |
 | `POST` | `/api/em/lock?bat=deye\|byd&on=1&min=…` · `on=0` | Akku sperren (`min` 0 oder fehlend = bis aufgehoben, sonst 1–1440) bzw. freigeben; Zustand in `/api/em/plan` unter `lock{deye{on,until,held},byd{on,until,held,allowed}}` |
 | `POST` | `/api/em/refresh?what=prices\|forecast\|plan\|all` | neu holen bzw. neu planen |
 | `POST` | `/api/em/fronius?cmd=block&on=0\|1&min=…` · `cmd=reserve&pct=…` | BYD-Sperre wie `/api/em/lock?bat=byd`, Reserve setzen (nur mit „BYD-Steuerung erlaubt“) |
@@ -234,6 +250,26 @@ Zusätzlich zu den bisherigen Werten veröffentlicht das Gerät unter `<basis>/e
 
 * **Sensoren:** Strompreis (mit dem Preisverlauf als Attribut aus `<basis>/energy/prices`, für Diagrammkarten), Anteil Erneuerbare / Sonne / Wind, PV-Prognose heute / morgen, Plan jetzt (Normal/Halten/Laden), Plan-Begründung, Ersparnis laut Plan (€), nächstes Laden ab / bis, BYD-SoC, BYD-Entladung gesperrt, BYD-Zwangsbetrieb bis / zuletzt beendet.
 * **Steuerung** (entfällt, wenn „Steuerung per MQTT“ aus ist): Energiemanager-Betriebsart, Netzladen-Leistung, Netzladen bis SoC, Mindestvorteil, BYD-Steuerung erlaubt, Knöpfe „Preise neu holen“ und „Neu planen“. Dazu Deye- und BYD-Zwangsbetrieb je als Auswahl (Aus/Laden/Entladen) mit den Zahlen Leistung, Dauer und „bis SoC“. Die Zahlen sind nur die Parameter, gestartet wird über die Auswahl. Ein *retained* Startbefehl wird ignoriert, sonst würde ihn der Broker bei jeder Neuverbindung erneut auslösen. Befehle gehen an `<basis>/em/<feld>/set`.
+
+## BYD zuerst aus dem Netz laden
+
+Der BYD ist die Reserve. Mit dem Schalter bekommt er vor dem Deye die **billigsten Viertelstunden der nächsten 24 h**, die er braucht, um seine obere Ladegrenze zu erreichen (ohne Grenze 100 %):
+
+* Bedarf = (Ziel − SoC) × Kapazität ÷ √Wirkungsgrad, abzüglich des PV-Überschusses, den die Prognose in denselben 24 h erwartet;
+* Viertelstunden = Bedarf ÷ (Ladeleistung × ¼ h), aufgerundet; nie eine über dem Höchstpreis;
+* er beginnt erst, wenn der SoC 5 Punkte unter dem Ziel liegt, und lädt dann bis zum Ziel.
+
+Ausgeführt wird das als Zwangsladung am Fronius (wie „Zwangsbetrieb“ unten) für den jeweiligen Block; der Fronius beendet sie selbst bei Ziel-SoC oder Blockende. Läuft ein Zwangsbetrieb von Hand, hält sich der Manager heraus. Der Deye plant unabhängig davon: Beide dürfen in derselben billigen Stunde laden. Im Diagramm zeigt ein magentafarbener Streifen die BYD-Ladezeiten.
+
+## Laden unter Preis (je Akku)
+
+In beiden Akku-Karten im Reiter „Energie“: **Laden unter … ct** mit eigener Leistung und eigenem Ziel-Ladestand, „An“/„Aus“. Solange der **Endpreis** der laufenden Viertelstunde unter der Schwelle liegt, lädt der Akku aus dem Netz, bis das Ziel erreicht ist. Das gilt **in jeder Betriebsart** (auch „Aus“ und „Nur planen“) und egal, was der Plan sagt. Beispiel Sommer: Der Plan braucht nichts, aber unter 0 ct (Geld fürs Beziehen) soll trotzdem geladen werden. Die Schwelle darf negativ sein.
+
+* Am Ziel stoppt das Laden; es beginnt erst wieder, wenn der Ladestand 3 Punkte darunter liegt.
+* Deye: über die Deye-Steuerung (Zielladestand im Wechselrichter), alle 30 min erneuert, endet ohne Erneuerung nach 1 h von selbst. Solange er lädt, lässt der Plan den Deye in Ruhe und, falls erlaubt, wird die Entladung des BYD gesperrt (sonst speiste der BYD in den Deye).
+* BYD: als Zwangsladung am Fronius; braucht „BYD-Entladung sperren erlaubt“. Geht dem BYD-Netzladen des Plans vor.
+* Ein Zwangsbetrieb von Hand (Karte, Display, MQTT) geht der Schwelle vor; ändert jemand den Deye, wartet die Schwelle bis zur nächsten Viertelstunde.
+* Der Höchstpreis fürs Netzladen gilt hier nicht — die Schwelle ist die Grenze.
 
 ## Grenzen
 

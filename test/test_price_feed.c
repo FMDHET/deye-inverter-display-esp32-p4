@@ -167,6 +167,10 @@ static void reset(bool token)
     f_qn = f_qi = f_calls = 0;
     f_url[0] = '\0';
     memset(&f_cfg, 0, sizeof(f_cfg));
+    f_cfg.epex_off = 1;         /* the EPEX Predictor has its own tests */
+    memset(&s_epexj, 0, sizeof(s_epexj));
+    s_force_epex = false;
+    s_epex_seen  = -1;
     if (token) snprintf(f_cfg.tibber_token, sizeof(f_cfg.tibber_token), "tok123");
 }
 
@@ -377,7 +381,8 @@ static void test_energy_charts(void)
     CHECK(isnan(ps.energy.v[3]) && isnan(ps.total.v[3])); /* null stays unknown */
     CHECK_F(ps.energy.v[100], 20.0, 1e-3);
 
-    /* fees learned from Tibber carry over to the fallback */
+    /* fees learned from Tibber carry over to the fallback; Tibber's prices
+     * already fetched stay first where they exist (operator's order) */
     reset(true);
     f_push(200, tibber_body(b2, sizeof(b2), t0, 96, 0, 0, 900, false));
     price_feed_tick(lt(2026, 10, 21, 10, 0));
@@ -387,8 +392,11 @@ static void test_energy_charts(void)
     price_feed_tick(lt(2026, 10, 21, 10, 1));
     CHECK(url_has("energy-charts.info/price"));
     price_feed_get(&ps);
-    CHECK(strcmp(ps.src, "energy-charts") == 0);
-    CHECK_F(ps.total.v[1], 10.1 * 1.19 + off, 1e-3);
+    CHECK(strcmp(ps.src, "tibber") == 0);
+    CHECK_F(ps.total.v[1], 25.1, 1e-3);                  /* Tibber's */
+    CHECK_F(ps.total.v[102], 20.2 * 1.19 + off, 1e-3);   /* Energy-Charts' tomorrow */
+    CHECK_I(ps.total.n, 192);
+    CHECK(ps.tomorrow);
 
     /* hourly Energy-Charts data is spread like Tibber's */
     reset(false);
@@ -449,24 +457,38 @@ static void test_fallback(void)
 
 /* With Tibber's real prices for today at hand, a failing tomorrow-retry
  * must not let the Energy-Charts estimate overwrite them. */
-static void test_no_fallback_over_tibber(void)
+/* Tibber has today, its tomorrow is late (here: failing) after 13:00:
+ * Energy-Charts is second in line and fills tomorrow -- never today, where
+ * Tibber's prices stay (operator, 2026-12-02). */
+static void test_ec_fills_a_late_tomorrow(void)
 {
     reset(true);
     int64_t t0 = lt(2026, 10, 21, 0, 0);
     s_mixj.day = t0; s_mixj.last_ok = s_mixj.last_try = lt(2026, 10, 21, 23, 0);  /* mix quiet */
     f_push(200, tibber_body(b1, sizeof(b1), t0, 96, 0, 0, 900, false));
     price_feed_tick(lt(2026, 10, 21, 10, 0));
+    price_feed_tick(lt(2026, 10, 21, 12, 59));            /* before 13:00: nothing */
+    CHECK_I(f_calls, 1);
     f_push(503, "");
     f_push(200, ec_body(b2, sizeof(b2), t0, 192, 900));
     price_feed_tick(lt(2026, 10, 21, 13, 0));
     CHECK(url_has("tibber"));
+    price_feed_tick(lt(2026, 10, 21, 13, 0) + 10);
+    CHECK(url_has("energy-charts.info/price"));
     int c = f_calls;
-    for (int64_t t = lt(2026, 10, 21, 13, 0) + 10; t < lt(2026, 10, 21, 13, 5); t += 10)
+    for (int64_t t = lt(2026, 10, 21, 13, 0) + 20; t < lt(2026, 10, 21, 13, 5); t += 10)
         price_feed_tick(t);
-    CHECK_I(f_calls, c);
+    CHECK_I(f_calls, c);                                  /* EC has tomorrow: not again */
     price_feed_get(&ps);
     CHECK(strcmp(ps.src, "tibber") == 0);
     CHECK(strcmp(ps.err, "Tibber: HTTP 503") == 0);
+    CHECK(ps.tomorrow);
+    CHECK_I(ps.total.n, 192);
+    CHECK_I(ps.known, 192);
+    CHECK_F(ps.total.v[5], 25.5, 1e-3);                   /* Tibber's today */
+    float off = price_feed_offset_ct(NULL);
+    CHECK_F(ps.total.v[100], 20.0 * 1.19 + off, 1e-3);    /* Energy-Charts' tomorrow */
+    CHECK(isnan(ps.total.v[101 + 3]) == (((101 + 3) % 7) == 3));   /* its null stays a gap */
 }
 
 static void test_mix(void)
@@ -584,6 +606,7 @@ static void test_schedule_tick(void)
     reset(true);
     int64_t t0 = lt(2026, 10, 21, 0, 0), t1 = lt(2026, 10, 22, 0, 0);
     s_mixj.day = t0; s_mixj.last_ok = s_mixj.last_try = lt(2026, 10, 21, 23, 0);  /* keep the mix quiet */
+    s_ec.day = t0; s_ec.tomorrow = true;                 /* Energy-Charts has tomorrow: only Tibber's schedule */
     tibber_body(b1, sizeof(b1), t0, 96, 0, 0, 900, false);
     tibber_body(b2, sizeof(b2), t0, 96, t1, 96, 900, false);
     for (int i = 0; i < 4; i++) f_push(200, b1);
@@ -791,14 +814,14 @@ static void test_dst(void)
     price_feed_get(&ps);
     CHECK(ps.err[0] == '\0');
     CHECK(ps.tomorrow);
-    CHECK_I(ps.total.n, 192);
+    CHECK_I(ps.total.n, 196);                 /* 100 + 96: the long day fits whole */
     CHECK_F(ps.total.v[99], 25.0 + 9.9, 1e-3);
     CHECK_F(ps.total.v[100], 30.0, 1e-3);
-    CHECK_F(ps.total.v[191], 30.0 + 9.1, 1e-3);
-    /* nothing ran past the end of total.v into its neighbour */
+    CHECK_F(ps.total.v[195], 30.0 + 9.5, 1e-3);
+    CHECK(isnan(ps.total.v[196]));
     CHECK_I(ps.energy.t0, t0);
-    CHECK_I(ps.energy.n, 192);
-    CHECK_F(ps.energy.v[191], 15.0 + 9.1, 1e-3);
+    CHECK_I(ps.energy.n, 196);
+    CHECK_F(ps.energy.v[195], 15.0 + 9.5, 1e-3);
 
     /* today only: 100 slots */
     reset(true);
@@ -827,6 +850,115 @@ static void test_dst(void)
     price_feed_get(&ps);
     CHECK_I(ps.total.n, 92);
     CHECK_F(ps.total.v[91], 25.0 + 9.1, 1e-3);
+}
+
+
+/* ----------------------------------------------------------- EPEX Predictor */
+/* /prices: n entries from t0, 15 min apart, net exchange price 10 + i/100
+ * ct/kWh; knownUntil = the start of the last real quarter hour. */
+static char *epex_body(char *o, size_t cap, int64_t t0, int n, int64_t known_until)
+{
+    size_t p = snprintf(o, cap, "{\"prices\":[");
+    char ts[40];
+    for (int i = 0; i < n; i++) {
+        iso(t0 + (int64_t)i * 900, ts, sizeof(ts));
+        ts[19] = '\0';                               /* the API writes no milliseconds */
+        time_t tt = (time_t)(t0 + (int64_t)i * 900);
+        struct tm tm;
+        localtime_r(&tt, &tm);
+        p += snprintf(o + p, cap - p, "%s{\"startsAt\":\"%s%+03ld:00\",\"total\":%.4f}",
+                      i ? "," : "", ts, tm.tm_gmtoff / 3600, 10.0 + i / 100.0);
+    }
+    iso(known_until, ts, sizeof(ts));
+    snprintf(o + p, cap - p, "],\"knownUntil\":\"%s\"}", ts);
+    return o;
+}
+
+/* Tibber's two days, then the forecast continues them to six days: real
+ * prices stay as they are, the rest is exchange * 1.19 + the fees learnt from
+ * Tibber, and `known` marks where the forecast starts. */
+static void test_epex_extends_tibber(void)
+{
+    reset(true);
+    f_cfg.epex_off = 0;
+    int64_t t0 = lt(2026, 11, 10, 0, 0), t1 = lt(2026, 11, 11, 0, 0);
+    f_push(200, tibber_body(b1, sizeof(b1), t0, 96, t1, 96, 900, false));
+    price_feed_tick(lt(2026, 11, 10, 14, 0));
+    CHECK(url_has("tibber"));
+    f_push(200, epex_body(b2, sizeof(b2), t0, 577, lt(2026, 11, 11, 23, 45)));
+    price_feed_tick(lt(2026, 11, 10, 14, 1));
+    CHECK(url_has("https://epexpredictor.batzill.com/prices?region=DE&startTs=2026-11-09T23:00:00Z&hours=144"));
+    price_feed_get(&ps);
+    CHECK(strcmp(ps.src, "tibber") == 0);
+    CHECK_I(ps.total.t0, t0);
+    CHECK_I(ps.total.n, EM_MAX_SLOTS);
+    CHECK_I(ps.known, 192);
+    CHECK_I(ps.fc_fetched, lt(2026, 11, 10, 14, 1));
+    CHECK_F(ps.total.v[5], 25.5, 1e-3);                  /* Tibber's, untouched */
+    CHECK_F(ps.total.v[191], 30.0 + 9.5, 1e-3);
+    float off = price_feed_offset_ct(NULL);
+    CHECK_F(ps.energy.v[200], 12.0, 1e-3);
+    CHECK_F(ps.total.v[200], 12.0f * 1.19f + off, 1e-3);
+    CHECK_F(ps.total.v[575], (10.0f + 5.75f) * 1.19f + off, 1e-3);
+    CHECK(isnan(ps.total.v[EM_MAX_SLOTS - 1]) == false);
+
+    /* switched off: back to Tibber's two days, without a fetch */
+    f_cfg.epex_off = 1;
+    int calls = f_calls;
+    price_feed_tick(lt(2026, 11, 10, 14, 2));
+    price_feed_get(&ps);
+    CHECK_I(ps.total.n, 192);
+    CHECK_I(ps.known, 192);
+    CHECK(!url_has("epexpredictor") || f_calls > calls);
+    f_cfg.epex_off = 0;
+    price_feed_tick(lt(2026, 11, 10, 14, 3));
+    price_feed_get(&ps);
+    CHECK_I(ps.total.n, EM_MAX_SLOTS);
+
+    /* the next day, nothing reachable: everything moves along a day */
+    price_feed_tick(lt(2026, 11, 11, 0, 10));
+    price_feed_get(&ps);
+    CHECK_I(ps.total.t0, t1);
+    CHECK_I(ps.known, 96);
+    CHECK_I(ps.total.n, EM_MAX_SLOTS - 96);
+    CHECK_F(ps.total.v[0], 30.0, 1e-3);
+    CHECK_F(ps.energy.v[104], 12.0, 1e-3);
+}
+
+/* No Tibber and Energy-Charts down: the EPEX series alone, its real part as
+ * known prices. An unusable answer is an error of its own source. */
+static void test_epex_alone(void)
+{
+    reset(false);
+    f_cfg.epex_off = 0;
+    int64_t t0 = lt(2026, 11, 10, 0, 0);
+    f_push(500, "oops");                                 /* Energy-Charts */
+    price_feed_tick(lt(2026, 11, 10, 9, 0));
+    CHECK(url_has("energy-charts"));
+    f_push(200, "{\"detail\":[]}");
+    price_feed_tick(lt(2026, 11, 10, 9, 1));
+    CHECK(url_has("epexpredictor"));
+    pf_src_t src[PF_SRC_N];
+    price_feed_sources(lt(2026, 11, 10, 9, 1), src);
+    CHECK(src[PF_SRC_EPEX].used);
+    CHECK_I(src[PF_SRC_EPEX].fails, 1);
+    CHECK(strcmp(src[PF_SRC_EPEX].err, "EPEX Predictor: unerwartete Antwort") == 0);
+    price_feed_get(&ps);
+    CHECK_I(ps.total.n, 0);
+
+    s_epexj.fails = 0; s_epexj.last_try = 0;             /* skip the backoff */
+    f_push(200, epex_body(b2, sizeof(b2), t0, 577, lt(2026, 11, 10, 23, 45)));
+    price_feed_tick(lt(2026, 11, 10, 9, 2));
+    CHECK(url_has("epexpredictor"));
+    price_feed_get(&ps);
+    CHECK(strcmp(ps.src, "epex") == 0);
+    CHECK_I(ps.total.t0, t0);
+    CHECK_I(ps.total.n, EM_MAX_SLOTS);
+    CHECK_I(ps.known, 96);
+    CHECK_F(ps.total.v[0], 10.0f * 1.19f + PF_OFFSET_DEF, 1e-3);
+    price_feed_sources(lt(2026, 11, 10, 9, 2), src);
+    CHECK_I(src[PF_SRC_EPEX].fails, 0);
+    CHECK_I(src[PF_SRC_EPEX].next, lt(2026, 11, 10, 12, 2));   /* every 3 h */
 }
 
 static void test_no_clock(void)
@@ -871,7 +1003,7 @@ int main(void)
     RUN(test_tibber_errors);
     RUN(test_energy_charts);
     RUN(test_fallback);
-    RUN(test_no_fallback_over_tibber);
+    RUN(test_ec_fills_a_late_tomorrow);
     RUN(test_mix);
     RUN(test_schedule_price);
     RUN(test_schedule_mix);
@@ -882,5 +1014,7 @@ int main(void)
     RUN(test_dst);
     RUN(test_no_clock);
     RUN(test_too_big);
+    RUN(test_epex_extends_tibber);
+    RUN(test_epex_alone);
     return t_report("price_feed");
 }

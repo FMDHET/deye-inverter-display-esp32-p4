@@ -357,6 +357,11 @@
   .bt-force input { -moz-appearance:textfield; appearance:textfield; }
   .bt-force select, .bt-lock select, .bt-cap select { width:100%; min-width:0; }
   .em-force-state { margin:4px 0 0; font-size:11px; }
+  /* Laden unter Preis: drei Felder, zwei Knoepfe in einer Zeile */
+  .bt-force.bt-thr { grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) minmax(0,.9fr) auto auto; }
+  .bt-force.bt-thr > label:nth-of-type(1) { grid-column:auto; }
+  .bt-force.bt-thr label input { padding-right:22px; }
+  .bt-force.bt-thr label i { right:5px; }
   .bt-sec .em-lock-msg { font-size:11px; }
   .bt-sec .em-lock-msg:empty { display:none; }
   /* Ladegrenze: Titel und Auswahl in einer Zeile */
@@ -377,6 +382,10 @@
   .src-off { color:var(--mut); }
   @media (max-width:640px) { .em-src-t .host { display:none; } }
   .em-bat text { font-size:15px; font-weight:600; fill:var(--fg); }
+  .gc-head { margin:28px 0 4px; font-size:18px; }
+  #gcWrap button.mini { font-size:12px; padding:3px 10px; }
+  #gcWrap tr.off > td { color:var(--mut); }
+  #gcWrap td input[type=number] { text-align:right; }
   .cfg-save { position:sticky; bottom:0; z-index:5; display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px;
               padding:12px 0; background:var(--bg); border-top:1px solid var(--bd); }
   .em-prob { margin:10px 0 0; padding:8px 12px; border-radius:8px; background:var(--warnbg); color:var(--warnfg); font-size:13px; }
@@ -732,7 +741,7 @@
 </nav>
 
 <section class="tab" id="tab-meter">
-  <p class="lead">Was der Eltako-Z&auml;hler misst &mdash; und was die SDM630-Emulation dem Deye davon erz&auml;hlt.</p>
+  <p class="lead">Was der Netz-Z&auml;hler misst &mdash; und was die SDM630-Emulation dem Deye davon erz&auml;hlt.</p>
 <div class="card" data-sec="live">
   <h2>Was der Deye daraus macht &mdash; seine eigenen Messwerte</h2>
   <div class="formrow" style="margin:0 0 12px;">
@@ -849,6 +858,11 @@
     <span id="pManip" class="pill">Manipulation …</span>
     <span class="hint" id="pInfo" style="margin-left:auto;"></span>
   </div>
+  <div class="formrow" style="margin:10px 0 0;">
+    <label for="gSrc">Der Deye regelt auf</label>
+    <select id="gSrc" disabled><option>&hellip;</option></select>
+    <span class="hint" id="gSrcMsg"></span>
+  </div>
 </div>
 
 <div class="card" data-sec="phase">
@@ -928,15 +942,50 @@
   </table>
   </div>
   <p class="hint expl" style="margin:10px 0 0;">
-    Eltako-Zähler liefern L1…L3 direkt (Eingangsregister 0…17). Beim Fronius
-    kennt SunSpec <b>keine</b> Wirkleistung je Phase &ndash; nur Strom und
-    Spannung (AphA…C, PhVphA…C); die Spalten sind daher U&nbsp;×&nbsp;I, also
+    Eltako-Zähler liefern L1…L3 direkt (Eingangsregister 0…17), der Fronius
+    Smart Meter ebenso (SunSpec-Zählermodell, WphA…C). Ein Fronius-<i>Wechselrichter</i>
+    kennt <b>keine</b> Wirkleistung je Phase &ndash; nur Strom und
+    Spannung (AphA…C, PhVphA…C); die Spalten sind dort U&nbsp;×&nbsp;I, also
     Scheinleistung. Bei cos&nbsp;φ&nbsp;≈&nbsp;1 liegt das ein bis zwei Prozent
     neben der Wirkleistung und reicht, um Phasenschieflast zu sehen. Die
     Deye-Zeile kommt vom RTU-Bus, nicht über Modbus-TCP. Nur die Emulation
     braucht echte Phasenwerte &ndash; fehlen sie, teilt sie die Summe zu
     gleichen Teilen auf.
   </p>
+</div>
+
+<div class="card" data-sec="trace" id="cardTrace">
+<details class="fold" id="trFold">
+  <summary><h2>Modbus-Mitschnitt</h2><span class="hint" id="trSum"></span></summary>
+  <div class="formrow" style="margin:0 0 6px;">
+    <label for="trLevel">Ausgabe über MQTT</label>
+    <select id="trLevel">
+      <option value="off">aus</option>
+      <option value="errors">nur Auffälliges (Fehler, langsame Antworten, Verbindungen)</option>
+      <option value="all">jede Anfrage</option>
+    </select>
+    <span class="hint" id="trMsg"></span>
+  </div>
+  <div class="formrow" id="trDevs" style="margin:0 0 10px;"></div>
+  <div class="xscroll">
+  <table class="cpt" id="trTbl">
+    <thead><tr>
+      <th style="text-align:left;">Gerät</th><th>Anfragen</th><th>Timeouts</th><th>Exceptions</th>
+      <th>langsam (&ge;&nbsp;0,5&nbsp;s)</th><th>Antwort &Oslash; [ms]</th><th>max [ms]</th>
+      <th>längste Lücke [s]</th><th>Verbindungen neu / gescheitert</th>
+    </tr></thead>
+    <tbody id="trBody"></tbody>
+  </table>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">
+    Gezählt wird seit dem Start, auch wenn die MQTT-Ausgabe aus ist. Über MQTT geht
+    jede Anfrage als eigene Nachricht auf <code>&lt;Basis&gt;/mbtrace/dev&lt;N&gt;</code>
+    (Sendezeit, Antwortzeit, Ergebnis, Abstand zur vorigen Anfrage), jede Minute eine
+    Zusammenfassung auf <code>&hellip;/mbtrace/stats/dev&lt;N&gt;</code> und die Belegung der
+    Netzwerk-Sockets auf <code>&hellip;/mbtrace/sockets</code>. N ist der Platz in der Geräteliste.
+    Die Einstellung bleibt über einen Neustart erhalten. <span id="trSock"></span>
+  </p>
+</details>
 </div>
 
 <div class="card" data-sec="lvphase" id="cardLvPhase">
@@ -1030,6 +1079,17 @@
         </div>
         <p class="hint em-force-state">–</p>
       </div>
+      <div class="bt-sec em-thr" data-bat="deye">
+        <h4>Laden unter Preis <b class="em-thr-state">&ndash;</b></h4>
+        <div class="bt-force bt-thr">
+          <label title="Preisschwelle: Endpreis je kWh, darf negativ sein"><input type="number" data-f="ct" aria-label="Preisschwelle Deye in Cent je kWh" min="-100" max="200" step="0.1"><i>ct</i></label>
+          <label title="Leistung"><input type="number" data-f="w" aria-label="Ladeleistung Deye in Watt" min="250" max="20000" step="250"><i>W</i></label>
+          <label title="Ziel-Ladestand"><input type="number" data-f="soc" aria-label="Ziel-Ladestand Deye in Prozent" min="10" max="100" step="1"><i>%</i></label>
+          <button type="button" class="danger" data-on="1">An</button>
+          <button type="button" data-on="0">Aus</button>
+        </div>
+        <p class="hint em-force-state em-thr-msg"></p>
+      </div>
     </div>
     </div>
     <div class="em-slot em-big"><div class="tile em-battile" id="emTByd" data-k="byd">
@@ -1054,6 +1114,17 @@
           <button type="button" data-go="0">Stopp</button>
         </div>
         <p class="hint em-force-state">–</p>
+      </div>
+      <div class="bt-sec em-thr" data-bat="byd">
+        <h4>Laden unter Preis <b class="em-thr-state">&ndash;</b></h4>
+        <div class="bt-force bt-thr">
+          <label title="Preisschwelle: Endpreis je kWh, darf negativ sein"><input type="number" data-f="ct" aria-label="Preisschwelle BYD in Cent je kWh" min="-100" max="200" step="0.1"><i>ct</i></label>
+          <label title="Leistung"><input type="number" data-f="w" aria-label="Ladeleistung BYD in Watt" min="100" max="10000" step="100"><i>W</i></label>
+          <label title="Ziel-Ladestand"><input type="number" data-f="soc" aria-label="Ziel-Ladestand BYD in Prozent" min="10" max="100" step="1"><i>%</i></label>
+          <button type="button" class="danger" data-on="1">An</button>
+          <button type="button" data-on="0">Aus</button>
+        </div>
+        <p class="hint em-force-state em-thr-msg"></p>
       </div>
       <div class="bt-sec em-lock em-cap" id="emCapRow">
         <h4>Ladegrenze <b class="em-lock-state">–</b></h4>
@@ -1091,6 +1162,7 @@
       <button type="button" data-d="0" class="on">Heute</button>
       <button type="button" data-d="1">Morgen</button>
       <button type="button" data-d="2">48 h</button>
+      <button type="button" data-d="3">6 Tage</button>
     </span>
     <span class="hint" id="emDayHint"></span>
     <span class="em-sp"></span>
@@ -1106,6 +1178,8 @@
     <span class="cv-key"><i class="sq" style="background:var(--sun)"></i>Sonnenenergie (GW)</span>
     <span class="cv-key"><i class="sq" style="background:var(--s1)"></i>Laden</span>
     <span class="cv-key"><i class="sq" style="background:var(--s2)"></i>Halten</span>
+    <span class="cv-key"><i class="sq" style="background:var(--s5)"></i>BYD l&auml;dt aus dem Netz</span>
+    <span class="cv-key"><i class="sq" style="background:var(--price);opacity:.45"></i>Preis-Prognose</span>
     <span class="cv-key"><i style="background:var(--fg)"></i>SoC gemessen</span>
     <span class="cv-key"><i style="background:var(--s3)"></i>SoC erwartet</span>
   </div>
@@ -1246,6 +1320,17 @@
     <label>Wirkungsgrad BYD [%]<input type="number" id="emBydEff" min="50" max="100" step="1"></label>
   </div>
   <p class="hint nomob" style="margin:0;">Nutzbare Kapazit&auml;t. Den Wirkungsgrad des Deye misst das Display selbst, den der BYD nicht &ndash; er steht hier als Hin und Zur&uuml;ck.</p>
+  <h3>Anschaffung &amp; Lebensdauer</h3>
+  <div class="em-grid">
+    <label>Deye-Akku Preis [&euro;]<input type="number" id="emInvDeye" min="0" max="1000000" step="1" placeholder="nicht gesetzt"></label>
+    <label>Deye-Akku Zyklen<input type="number" id="emCycDeye" min="0" max="50000" step="1" placeholder="nicht gesetzt"></label>
+    <label>BYD-Akku Preis [&euro;]<input type="number" id="emInvByd" min="0" max="1000000" step="1" placeholder="nicht gesetzt"></label>
+    <label>BYD-Akku Zyklen<input type="number" id="emCycByd" min="0" max="50000" step="1" placeholder="nicht gesetzt"></label>
+  </div>
+  <p class="hint" id="emWearInfo" style="margin:0;"></p>
+  <p class="hint nomob" style="margin:0;">Verschlei&szlig; je kWh = Preis &divide; (Kapazit&auml;t &times; Zyklen) &ndash; was der Akku in seinem Leben mindestens umsetzen sollte.
+    Beim Deye ersetzt er den Verschlei&szlig; im Planer; beim BYD steht er nur zur Information (den BYD plant der Planer nicht selbst).
+    Alterung &uuml;ber die Jahre ist nicht eingerechnet: Erreicht ein Akku seine Zyklen nie, ist er je kWh billiger als hier angegeben.</p>
 </div>
 
 <div class="card" data-sec="tariff">
@@ -1256,6 +1341,16 @@
   <div class="formrow">
     <span class="sw"><input type="checkbox" id="emNeg0"> <label for="emNeg0" style="font-size:13px;color:var(--fg);">Keine Verg&uuml;tung bei negativem Preis (&sect;&nbsp;51 EEG)</label></span>
   </div>
+  <h3>Preisprognose</h3>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="emEpex"> <label for="emEpex" style="font-size:13px;color:var(--fg);">B&ouml;rsenpreis-Prognose f&uuml;r die n&auml;chsten Tage nutzen (EPEX Predictor)</label></span>
+  </div>
+  <div class="em-grid">
+    <label>Aufschlag f&uuml;r Prognosepreise [ct/kWh]<input type="number" id="emFcMargin" min="0" max="50" step="1"></label>
+  </div>
+  <p class="hint nomob" style="margin:0;">Nach den Tibber-Preisen (heute, ab ~13&nbsp;Uhr auch morgen) plant der Manager mit der Prognose von
+    <a href="https://epexpredictor.batzill.com/docs" target="_blank" rel="noopener">epexpredictor.batzill.com</a> bis zu f&uuml;nf Tage weiter.
+    Was sich nur durch einen vorhergesagten Preis lohnt, muss den Aufschlag zus&auml;tzlich zum Mindestvorteil bringen &ndash; eine Prognose kann danebenliegen.</p>
   <h3>Tibber</h3>
   <div class="em-grid">
     <label class="em-span2">API-Token<input type="password" id="emTok" autocomplete="off" placeholder="leer lassen = unver&auml;ndert"></label>
@@ -1275,6 +1370,7 @@
     <label>SoC min [%]<input type="number" id="emSocMin" min="0" max="100" step="1"></label>
     <label>SoC max [%]<input type="number" id="emSocMax" min="0" max="100" step="1"></label>
     <label>G&uuml;nstiges Fenster [h]<input type="number" id="emWinH" min="1" max="12" step="1"></label>
+    <label>H&ouml;chstpreis Netzladen [ct/kWh]<input type="number" id="emMaxChg" min="0" max="200" step="0.1" title="0 = keine Grenze"></label>
   </div>
   <div class="formrow">
     <span class="sw"><input type="checkbox" id="emBydCtrl"> <label for="emBydCtrl" style="font-size:13px;color:var(--fg);">BYD-Entladung sperren erlaubt</label></span>
@@ -1282,6 +1378,15 @@
   <div class="formrow">
     <span class="sw"><input type="checkbox" id="emBydPlan"> <label for="emBydPlan" style="font-size:13px;color:var(--fg);">BYD f&uuml;r die teuersten Stunden aufsparen</label></span>
   </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="emBydGrid"> <label for="emBydGrid" style="font-size:13px;color:var(--fg);">BYD zuerst aus dem Netz laden (billigste Viertelstunden der n&auml;chsten 24&nbsp;h)</label></span>
+  </div>
+  <div class="em-grid">
+    <label>Ladeleistung BYD aus dem Netz [W]<input type="number" id="emBydGridW" min="100" max="10000" step="100"></label>
+  </div>
+  <p class="hint nomob" style="margin:0;">Der BYD ist die Reserve: Er bekommt die billigsten Viertelstunden zuerst, bis zur oberen Ladegrenze (Reiter &bdquo;Energie&ldquo;),
+    der Deye plant unabh&auml;ngig davon. Nie &uuml;ber dem H&ouml;chstpreis (0 = keine Grenze); scheint in den 24&nbsp;h genug Sonne, l&auml;dt er nicht aus dem Netz.
+    Braucht &bdquo;BYD-Entladung sperren erlaubt&ldquo; und die Automatik.</p>
   <p class="hint nomob" style="margin:0;">Das &bdquo;g&uuml;nstige Fenster&ldquo; ist die L&auml;nge des Signals f&uuml;r Home Assistant (z.&nbsp;B. Wallbox oder Sp&uuml;lmaschine).
     Betriebsart, Sperren und Zwangsbetrieb stehen im Reiter &bdquo;Energie&ldquo;.</p>
 </div>
@@ -1298,6 +1403,152 @@
   <span class="hint" id="emSaveMsg"></span>
   <span class="hint nomob" id="emCfgSum"></span>
 </div>
+</div>
+
+<h2 class="gc-head">Ger&auml;t</h2>
+<p class="lead">Dieselben Einstellungen wie am Display unter &bdquo;Einstellungen&ldquo;. Jede Karte speichert f&uuml;r sich und wirkt sofort.</p>
+<div id="gcWrap">
+
+<div class="card"><details class="fold" id="gcFoldDev" open>
+  <summary><h2>Modbus-TCP-Ger&auml;te</h2><span class="hint" id="gcDevSum"></span></summary>
+  <div class="xscroll"><table class="cpt" id="gcDevTbl">
+    <thead><tr><th style="text-align:left;">Name</th><th style="text-align:left;">Hersteller</th><th style="text-align:left;">Ger&auml;te-Typ</th>
+      <th style="text-align:left;">Adresse</th><th>Slave-ID</th><th>Poll [ms]</th><th style="text-align:left;">Hinweise</th><th></th></tr></thead>
+    <tbody id="gcDevBody"></tbody>
+  </table></div>
+  <div class="formrow" style="margin:10px 0 0;">
+    <button type="button" id="gcDevAdd">+ Ger&auml;t</button>
+    <span class="hint" id="gcDevMsg"></span>
+  </div>
+  <div id="gcDevForm" hidden style="margin-top:12px;">
+    <h3 id="gcDevTitle">Ger&auml;t</h3>
+    <div class="em-grid">
+      <label>Name (Anzeige)<input type="text" id="gcDName" maxlength="23" autocomplete="off"></label>
+      <label>Hersteller<select id="gcDMfr"></select></label>
+      <label>Ger&auml;te-Typ<select id="gcDRole"></select></label>
+      <label>IP-Adresse<input type="text" id="gcDIp" maxlength="15" placeholder="192.168.1.50" autocomplete="off"></label>
+      <label>Port<input type="number" id="gcDPort" min="1" max="65535" step="1"></label>
+      <label>Slave-ID<input type="number" id="gcDSlave" min="1" max="247" step="1"></label>
+      <label>Poll [ms]<input type="number" id="gcDPoll" min="200" max="60000" step="100"></label>
+      <label>Timeout [ms]<input type="number" id="gcDTmo" min="100" max="10000" step="100"></label>
+    </div>
+    <div class="formrow">
+      <span class="sw"><input type="checkbox" id="gcDEn"> <label for="gcDEn" style="font-size:13px;color:var(--fg);">aktiv</label></span>
+      <span class="sw"><input type="checkbox" id="gcDInv"> <label for="gcDInv" style="font-size:13px;color:var(--fg);">Vorzeichen umkehren</label></span>
+      <span class="sw" id="gcDCtrlWrap"><input type="checkbox" id="gcDCtrl"> <label for="gcDCtrl" style="font-size:13px;color:var(--fg);">Regelt Deye</label></span>
+    </div>
+    <p class="hint" id="gcDHint" style="margin:0 0 8px;"></p>
+    <div class="formrow">
+      <button type="button" class="primary" id="gcDSave">Speichern</button>
+      <button type="button" id="gcDCancel">Abbrechen</button>
+      <button type="button" class="danger" id="gcDDel">L&ouml;schen</button>
+    </div>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">Nach dem Speichern wird die Ger&auml;teliste neu geladen; der Deye bekommt
+    f&uuml;r einen Moment 0&nbsp;W, bis der Netz-Z&auml;hler wieder gelesen ist. Ger&auml;te, die in die Regelung gehen
+    (Netz-Z&auml;hler, Z&auml;hler vor dem Deye), werden h&ouml;chstens im Sekundentakt abgefragt.</p>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldRtu">
+  <summary><h2>Modbus RTU (RS485)</h2><span class="hint" id="gcRtuSum"></span></summary>
+  <div class="xscroll"><table class="cpt">
+    <thead><tr><th style="text-align:left;">Bus</th><th>aktiv</th><th style="text-align:left;">Rolle</th><th>Slave-ID</th><th>Baud</th></tr></thead>
+    <tbody id="gcRtuBody"></tbody>
+  </table></div>
+  <div class="em-grid" style="margin-top:10px;">
+    <label>Bei Z&auml;hlerausfall 0&nbsp;W liefern f&uuml;r
+      <select id="gcRtuHold"><option value="30">30 s</option><option value="60">60 s</option><option value="120">120 s</option><option value="255">unbegrenzt</option></select></label>
+  </div>
+  <p class="warn"><b>&#9888; Achtung:</b> Das ist die Verbindung zum Deye. Eine falsche Rolle, Slave-ID oder Baudrate
+    trennt sie &ndash; der Deye bekommt dann keinen Z&auml;hlerwert mehr und regelt mit seinem eigenen Wandler.</p>
+  <div class="formrow"><button type="button" class="primary" id="gcRtuSave">Speichern</button><span class="hint" id="gcRtuMsg"></span></div>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldMqtt">
+  <summary><h2>MQTT</h2><span class="hint" id="gcMqttSum"></span></summary>
+  <div class="em-grid">
+    <label>Broker (Host oder IP)<input type="text" id="gcMHost" maxlength="63" autocomplete="off"></label>
+    <label>Port<input type="number" id="gcMPort" min="1" max="65535" step="1"></label>
+    <label>Benutzer<input type="text" id="gcMUser" maxlength="39" autocomplete="off"></label>
+    <label>Passwort<input type="password" id="gcMPass" maxlength="39" autocomplete="new-password"></label>
+    <label>Basis-Topic<input type="text" id="gcMBase" maxlength="31" autocomplete="off"></label>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="gcMEn"> <label for="gcMEn" style="font-size:13px;color:var(--fg);">MQTT aktiv</label></span>
+    <span class="sw"><input type="checkbox" id="gcMRetain"> <label for="gcMRetain" style="font-size:13px;color:var(--fg);">Retain</label></span>
+    <span class="sw"><input type="checkbox" id="gcMDisc"> <label for="gcMDisc" style="font-size:13px;color:var(--fg);">Home-Assistant-Discovery</label></span>
+    <span class="sw"><input type="checkbox" id="gcMLwt"> <label for="gcMLwt" style="font-size:13px;color:var(--fg);">Last Will</label></span>
+    <span class="sw"><input type="checkbox" id="gcMCtrl"> <label for="gcMCtrl" style="font-size:13px;color:var(--fg);">MQTT darf steuern</label></span>
+  </div>
+  <p class="hint" style="margin:0 0 8px;">Passwort leer lassen = unver&auml;ndert; ein einzelnes &bdquo;-&ldquo; l&ouml;scht es.
+    Ohne &bdquo;MQTT darf steuern&ldquo; werden Befehle ignoriert und die Steuer-Entit&auml;ten in Home Assistant nicht angeboten.</p>
+  <div class="formrow"><button type="button" class="primary" id="gcMSave">Speichern</button><span class="hint" id="gcMMsg"></span></div>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldDisp">
+  <summary><h2>Display</h2><span class="hint" id="gcDispSum"></span></summary>
+  <div class="em-grid">
+    <label>Helligkeit <span id="gcBrightV"></span><input type="range" id="gcBright" min="0" max="100" step="5"></label>
+    <label>Kontrast <span id="gcContrastV"></span><input type="range" id="gcContrast" min="0" max="100" step="5"></label>
+    <label>Standby nach
+      <select id="gcSleep"><option value="0">aus</option><option value="30">30 s</option><option value="60">1 min</option>
+        <option value="120">2 min</option><option value="300">5 min</option><option value="600">10 min</option></select></label>
+    <label>Ausrichtung
+      <select id="gcOrient"><option value="0">normal</option><option value="180">180&deg; gedreht</option></select></label>
+  </div>
+  <p class="hint" style="margin:0;">Wirkt sofort und wird gespeichert. <span id="gcDispMsg"></span></p>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldNtp">
+  <summary><h2>Zeit</h2><span class="hint" id="gcNtpSum"></span></summary>
+  <div class="em-grid">
+    <label>NTP-Server<input type="text" id="gcNServer" maxlength="63" autocomplete="off"></label>
+    <label>Zeitzone<select id="gcNTz"></select></label>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="gcNEn"> <label for="gcNEn" style="font-size:13px;color:var(--fg);">Zeit aus dem Netz holen</label></span>
+  </div>
+  <div class="formrow"><button type="button" class="primary" id="gcNSave">Speichern</button><span class="hint" id="gcNMsg"></span></div>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldWifi">
+  <summary><h2>WLAN</h2><span class="hint" id="gcWifiSum"></span></summary>
+  <div class="xscroll"><table class="cpt">
+    <thead><tr><th style="text-align:left;">Gespeichertes Netz</th><th style="text-align:left;">Zustand</th><th></th></tr></thead>
+    <tbody id="gcWifiBody"></tbody>
+  </table></div>
+  <h3>Netz hinzuf&uuml;gen</h3>
+  <div class="em-grid">
+    <label>Name (SSID)<input type="text" id="gcWSsid" maxlength="32" autocomplete="off"></label>
+    <label>Passwort<input type="password" id="gcWPsk" maxlength="64" autocomplete="new-password"></label>
+  </div>
+  <p class="warn"><b>&#9888; Achtung:</b> &bdquo;Hinzuf&uuml;gen&ldquo; und &bdquo;Verbinden&ldquo; wechseln sofort das Netz.
+    Ist das neue Netz nicht erreichbar oder das Passwort falsch, verbindet sich das Ger&auml;t wieder mit einem der
+    gespeicherten Netze; bis dahin ist diese Seite nicht erreichbar. Im neuen Netz hat das Ger&auml;t meist eine andere Adresse.</p>
+  <div class="formrow"><button type="button" class="primary" id="gcWAdd">Hinzuf&uuml;gen und verbinden</button><span class="hint" id="gcWMsg"></span></div>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldWg">
+  <summary><h2>VPN (WireGuard)</h2><span class="hint" id="gcWgSum"></span></summary>
+  <div class="em-grid">
+    <label>Privater Schl&uuml;ssel (dieses Ger&auml;t)<input type="password" id="gcGPriv" maxlength="47" autocomplete="new-password"></label>
+    <label>&Ouml;ffentlicher Schl&uuml;ssel (Gegenstelle)<input type="text" id="gcGPub" maxlength="47" autocomplete="off"></label>
+    <label>Preshared Key (optional)<input type="password" id="gcGPsk" maxlength="47" autocomplete="new-password"></label>
+    <label>Tunnel-Adresse<input type="text" id="gcGAddr" maxlength="19" placeholder="10.6.0.2" autocomplete="off"></label>
+    <label>Netzmaske<input type="text" id="gcGMask" maxlength="19" placeholder="255.255.255.0" autocomplete="off"></label>
+    <label>Gegenstelle (Host oder IP)<input type="text" id="gcGEnd" maxlength="63" autocomplete="off"></label>
+    <label>Port<input type="number" id="gcGPort" min="1" max="65535" step="1"></label>
+    <label>Keepalive [s]<input type="number" id="gcGKa" min="0" max="65535" step="1"></label>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="gcGEn"> <label for="gcGEn" style="font-size:13px;color:var(--fg);">VPN aktiv</label></span>
+  </div>
+  <p class="hint" style="margin:0 0 8px;">Schl&uuml;ssel werden nie angezeigt. Leer lassen = unver&auml;ndert; ein einzelnes &bdquo;-&ldquo; l&ouml;scht den Preshared Key.</p>
+  <div class="formrow"><button type="button" class="primary" id="gcGSave">Speichern</button><span class="hint" id="gcGMsg"></span></div>
+</details></div>
+
+<p class="hint expl">Nicht hier: das Web-Passwort. Es l&auml;sst sich nur am Display setzen (Einstellungen &rarr; System) &ndash;
+  wer vor dem Ger&auml;t steht, darf es.</p>
 </div>
 </section>
 
@@ -1813,7 +2064,113 @@ function buildManipRows() {
   }
   $("mEn").addEventListener("change", () => { dirty = true; });
   $("sp").addEventListener("input",   () => { dirty = true; });
+  $("gSrc").addEventListener("change", switchSrc);
+  $("trLevel").addEventListener("change", setTrace);
   syncHints();
+}
+
+/* Auswahl des Regelzaehlers: jedes Geraet mit der Rolle Netz-Zaehler (grid),
+ * markiert ist das, auf das der Deye gerade regelt (act). Die Liste wird nur
+ * neu gebaut, wenn sich die Zaehler aendern -- sonst klappte sie dem Nutzer
+ * bei jedem Poll unter dem Finger zu. */
+let srcSig = "", srcBusy = false;
+function renderSrc(meters) {
+  const sel = $("gSrc"), grid = meters.filter(g => g.grid);
+  const sig = grid.map(g => g.idx + ":" + g.act + ":" + g.conn + ":" + (g.name || g.mfr)).join("|");
+  if (srcBusy || sig === srcSig || document.activeElement === sel) return;
+  srcSig = sig;
+  if (!grid.length) {
+    sel.innerHTML = "<option>kein Netz-Zähler eingerichtet</option>";
+    sel.disabled = true;
+    $("gSrcMsg").textContent = "";
+    return;
+  }
+  sel.innerHTML = grid.map(g => '<option value="' + g.idx + '"' + (g.act ? " selected" : "") + ">" +
+    esc(g.name || g.mfr) + " (" + esc(g.mfr) + ", " + esc(g.ip) + " Unit " + g.slave + ")" +
+    (g.conn ? "" : " – keine Verbindung") + "</option>").join("");
+  sel.disabled = grid.length < 2;
+  $("gSrcMsg").textContent = grid.length < 2
+    ? "Zweiten Zähler am Display unter Einstellungen → Mod TCP mit der Rolle „Netz-Zähler“ anlegen (Fronius Smart Meter: IP des Symo, Unit 240)."
+    : "";
+}
+async function switchSrc() {
+  const sel = $("gSrc"), g = (last ? last.meters : []).find(x => x.idx === +sel.value);
+  if (!g || g.act) return;
+  const name = g.name || g.mfr;
+  if (!confirm("Der Deye regelt dann auf \u201e" + name + "\u201c.\n\n" +
+               "Beim Umschalten bekommt er für einen Moment 0 W, bis der neue " +
+               "Zähler gelesen ist. Umschalten?")) { srcSig = ""; renderSrc(last.meters); return; }
+  srcBusy = true; sel.disabled = true;
+  $("gSrcMsg").textContent = "schalte um …";
+  try {
+    const r = await fetch("/api/meter/src?idx=" + g.idx, { cache: "no-store" });
+    const d = await r.json();
+    $("gSrcMsg").textContent = d.ok ? "Regelzähler: " + name : "Fehler: " + (d.err || "?");
+  } catch (e) {
+    $("gSrcMsg").textContent = "Fehler: keine Verbindung";
+  }
+  srcBusy = false; srcSig = "";
+  setTimeout(() => { $("gSrcMsg").textContent = ""; srcSig = ""; }, 5000);
+  poll();
+}
+
+/* ---------- Modbus-Mitschnitt (mb_trace) ---------- */
+let trSig = "", trBusy = false, trN = 0;
+function renderTrace(d) {
+  const lvl = $("trLevel");
+  if (!trBusy && document.activeElement !== lvl) lvl.value = d.level;
+  const names = {};
+  (last ? last.meters : []).forEach(g => { names[g.idx] = g.name || g.mfr; });
+  const ids = Object.keys(names).map(Number).sort((a, b) => a - b);
+  const sig = ids.map(i => i + ":" + names[i]).join("|") + "#" + d.mask;
+  if (!trBusy && sig !== trSig) {
+    trSig = sig;
+    $("trDevs").innerHTML = '<span class="hint">Geräte:</span> ' + ids.map(i =>
+      '<span class="sw"><input type="checkbox" class="trDev" id="trDev' + i + '" value="' + i + '"' +
+      ((d.mask >> i) & 1 ? " checked" : "") + '> <label for="trDev' + i + '" style="font-size:13px;color:var(--fg);">' +
+      esc(names[i]) + "</label></span>").join(" ");
+    document.querySelectorAll(".trDev").forEach(c => c.addEventListener("change", setTrace));
+  }
+  let h = "", bad = 0;
+  for (const s of d.since_boot) {
+    bad += s.timeout + s.exc + s.conn_fail;
+    h += "<tr><td style=\"text-align:left;\">" + esc(s.name || names[s.dev] || ("Gerät " + s.dev)) + "</td>" +
+      td(s.req, "", "Anfragen") +
+      td('<span class="' + (s.timeout ? "pos" : "") + '">' + s.timeout + "</span>", "", "Timeouts") +
+      td(s.exc, "", "Exceptions") + td(s.slow, "", "langsam") +
+      td(s.lat_avg, "", "Antwort Ø [ms]") + td(s.lat_max, "", "max [ms]") +
+      td((s.gap_ok_max / 1000).toFixed(1), "", "längste Lücke [s]") +
+      td(s.conn_ok + " / " + s.conn_fail, "", "Verbindungen") + "</tr>";
+  }
+  $("trBody").innerHTML = h || '<tr><td colspan="9" class="hint">noch keine Anfragen</td></tr>';
+  const lv = { off: "MQTT aus", errors: "MQTT: Auffälliges", all: "MQTT: jede Anfrage" }[d.level] || "";
+  $("trSum").textContent = lv + (d.sockets ? " · Sockets " + d.sockets.used + "/" + d.sockets.max : "");
+  $("trSock").textContent = d.sockets ? "Sockets belegt: " + d.sockets.used + " von " + d.sockets.max + "." : "";
+}
+async function pollTrace() {
+  try {
+    const r = await fetch("/api/mbtrace?n=0", { cache: "no-store", signal: sig(4000) });
+    renderTrace(await r.json());
+  } catch (e) { /* naechster Durchlauf */ }
+}
+async function setTrace() {
+  const devs = Array.from(document.querySelectorAll(".trDev")).filter(c => c.checked).map(c => c.value);
+  let level = $("trLevel").value;
+  if (!devs.length) level = "off";                 /* ohne Geraet gibt es nichts auszugeben */
+  trBusy = true;
+  $("trMsg").textContent = "…";
+  try {
+    const q = "level=" + level + (devs.length ? "&dev=" + devs.join(",") : "") + "&n=0";
+    const r = await fetch("/api/mbtrace?" + q, { cache: "no-store" });
+    const d = await r.json();
+    $("trMsg").textContent = d.ok === false ? "Fehler: " + (d.err || "?") : "gespeichert";
+    trBusy = false; trSig = "";
+    if (d.ok !== false) renderTrace(d);
+  } catch (e) {
+    $("trMsg").textContent = "Fehler: keine Verbindung";
+    trBusy = false;
+  }
+  setTimeout(() => { $("trMsg").textContent = ""; }, 4000);
 }
 
 function syncHints() {
@@ -1874,6 +2231,8 @@ function render(d, live) {
   const mp = $("pManip");
   mp.textContent = m.en ? "Manipulation AKTIV" : "Manipulation aus";
   mp.className   = "pill " + (m.en ? "hot" : "");
+
+  renderSrc(d.meters);
 
   $("pInfo").textContent =
     s.req + " Anfragen vom Deye" +
@@ -1946,7 +2305,9 @@ function render(d, live) {
   for (const g of d.meters) {
     const p = g.phases ? g.p : null;
     dh += "<tr" + (g.conn ? "" : ' class="off"') + ">" +
-      "<td>" + esc(g.name || g.mfr) + "</td>" +
+      "<td>" + esc(g.name || g.mfr) +
+        (g.act ? ' <span class="pill ok" title="Auf diesen Zähler regelt der Deye">regelt</span>' : "") +
+        "</td>" +
       td(esc(g.ip) + ":" + g.slave, "", "IP") +
       td(g.conn ? '<span class="pill ok">ok</span>' : '<span class="pill bad">weg</span>', "c-st") +
       td(p ? '<span class="' + cls(p[0]) + '">' + fmt(p[0]) + "</span>" : "–", "", "L1 [W]") +
@@ -2187,10 +2548,11 @@ async function poll() {
   try {
     const r = await fetch("/api/meter", { cache: "no-store", signal: sig(4000) });
     const d = await r.json();
-    /* U/I der Phasentabelle kommen vom Netz-Zähler selbst (Rolle "Netz"). */
-    d.gridPh = d.meters.find(g => g.phases && g.grid) || null;
+    /* U/I der Phasentabelle kommen vom Netz-Zähler, der gerade regelt. */
+    d.gridPh = d.meters.find(g => g.phases && g.act) || null;
     render(d, live);
     served = d.served.total;
+    if (trN++ % 3 === 0) pollTrace();          /* jede dritte Runde reicht */
   } catch (e) {
     $("pInfo").textContent = "keine Verbindung zum Gerät";
   }
@@ -3981,6 +4343,7 @@ function renderStatus() {
        ld_ && ld_.on ? "<b>Entladen gesperrt</b>" + (ld_.until ? " bis " + hm(ld_.until) : "") : "Ladestand jetzt");
   renderLock(lk_);
   renderForce(pl);
+  renderThr(pl);
   renderCap(pl);
 
   const b = pl && pl.byd;
@@ -4086,15 +4449,21 @@ function renderForce(pl) {
     const st = row.querySelector(".em-force-state");
     if (!pl) { st.textContent = "–"; return; }
     let html;
+    /* Wer laedt: von Hand (Zwangsbetrieb), die Preisschwelle oder der Plan --
+     * in beiden Karten gleich angezeigt. */
+    const run = pl.run || {}, BY = { 1: "nach Plan", 2: "Preisschwelle" };
     if (row.dataset.bat === "deye") {
-      const d = pl.deye_force || {};
-      html = forceTxt(d.mode, d.w, d.until, d.soc, d.active, d.end);
+      const d = pl.deye_force || {}, r = run.deye || {};
+      if (d.mode) html = forceTxt(d.mode, d.w, d.until, d.soc, d.active, d.end) + " · von Hand";
+      else if (r.by) html = forceTxt(1, r.w, r.until, r.soc, true, "") + " · " + BY[r.by];
+      else html = forceTxt(0, 0, 0, 0, false, d.end);
     } else {
-      const b = pl.byd || {};
+      const b = pl.byd || {}, r = run.byd || {};
       /* Die Ladegrenze gilt auch hier: das Ziel ist die kleinere Zahl. */
       const top = b.force === 1 && ok(b.cap) && b.cap < 100 && b.cap < b.force_soc ? b.cap : b.force_soc;
       html = forceTxt(b.force, b.force_w, b.force_until, top, b.forcing, b.force_end)
-           + (top !== b.force_soc ? " (Ladegrenze)" : "");
+           + (top !== b.force_soc ? " (Ladegrenze)" : "")
+           + (b.force ? " · " + (BY[r.by] || "von Hand") : "");
       const allowed = !!(pl.lock && pl.lock.byd && pl.lock.byd.allowed);
       row.querySelector('[data-go="1"]').disabled = !allowed;
       row.querySelector('[data-go="1"]').title = allowed ? "" : "Erst in den Einstellungen „BYD-Entladung sperren erlaubt“ setzen";
@@ -4128,13 +4497,74 @@ document.querySelectorAll(".em-force").forEach(row => {
   });
 });
 
+/* ---------- Laden unter Preis (je Akku) ----------
+ * Die eigene Regel des Betreibers: solange der Endpreis der laufenden
+ * Viertelstunde unter der Schwelle liegt, laedt der Akku mit seiner Leistung
+ * bis zu seinem Ziel -- in jeder Betriebsart, egal was der Plan sagt. */
+const thrEdit = { deye: false, byd: false };
+function renderThr(pl) {
+  const c = D.cfg;
+  document.querySelectorAll(".em-thr").forEach(row => {
+    const bat = row.dataset.bat, st = row.querySelector(".em-thr-state");
+    const q = (f) => row.querySelector('[data-f="' + f + '"]');
+    const t = c && c.thr && c.thr[bat];
+    if (!t) { st.textContent = "–"; return; }
+    /* Felder nur fuellen, solange niemand darin tippt */
+    if (!thrEdit[bat] && !row.contains(document.activeElement)) {
+      q("ct").value = t.on || t.ct ? String(t.ct) : "";
+      q("w").value = t.w;
+      q("soc").value = t.soc;
+    }
+    const s = pl && pl.thr && pl.thr[bat], p = priceNow(nowS());
+    let html = t.on ? "unter " + num(t.ct, 1) + " ct bis " + num(t.soc) + " %" : "aus";
+    if (t.on) {
+      if (s && s.active) html = "<b>lädt</b> · " + html;
+      else if (s && s.full) html += " · Ziel erreicht";
+      else if (p !== null) html += " · jetzt " + num(p, 1) + " ct";
+    }
+    st.innerHTML = html;
+    if (bat === "byd") {
+      const allowed = !!(pl && pl.lock && pl.lock.byd && pl.lock.byd.allowed);
+      row.querySelector('[data-on="1"]').disabled = !allowed;
+      row.querySelector('[data-on="1"]').title = allowed ? "" : "Erst in den Einstellungen „BYD-Entladung sperren erlaubt“ setzen";
+    }
+  });
+}
+document.querySelectorAll(".em-thr").forEach(row => {
+  const bat = row.dataset.bat, m = row.querySelector(".em-thr-msg");
+  const q = (f) => row.querySelector('[data-f="' + f + '"]');
+  row.addEventListener("input", () => { thrEdit[bat] = true; });
+  row.addEventListener("click", async (ev) => {
+    const b = ev.target.closest("button");
+    if (!b) return;
+    const on = b.dataset.on === "1", name = bat === "deye" ? "Deye" : "BYD";
+    let qs = "bat=" + bat + "&on=" + (on ? 1 : 0);
+    if (on) {
+      const ct = q("ct").value.trim().replace(",", "."), w = +q("w").value, soc = +q("soc").value;
+      if (ct === "" || isNaN(+ct)) { q("ct").focus(); m.textContent = "Preisschwelle eintragen (Endpreis in ct/kWh, darf negativ sein)"; return; }
+      if (!confirm(name + "-Akku automatisch aus dem Netz laden, solange der Endpreis unter " + num(+ct, 2) + " ct/kWh liegt?\n\n"
+                   + w + " W bis " + soc + " % Ladestand – in jeder Betriebsart, auch wenn der Plan nicht laden würde.")) return;
+      qs += "&ct=" + encodeURIComponent(ct) + "&w=" + w + "&soc=" + soc;
+    }
+    m.textContent = "…";
+    try {
+      const r = await fetch("/api/em/thr?" + qs, { method: "POST", signal: sig(8000) });
+      const d = await r.json();
+      m.textContent = d.ok ? (on ? "übernommen" : "ausgeschaltet") : "Fehler: " + (d.err || "?");
+      if (d.ok) { thrEdit[bat] = false; D.cfg = null; }
+    } catch (e) { m.textContent = "Fehler: keine Verbindung"; }
+    kick(true);
+    setTimeout(() => { if (m.textContent === "übernommen" || m.textContent === "ausgeschaltet") m.textContent = ""; }, 5000);
+  });
+});
+
 /* ---------- Preise & Plan ----------
  * Ein Tag (Heute/Morgen), je Stunde der Mittelwert der vier Viertelstunden:
  * oben die Erzeugungsprognose im Netz, von der Oberkante herabhaengend
  * (Wind zuerst, Sonne darunter weiter), darunter die Preissaeulen mit Wert,
  * darunter ein Streifen je Viertelstunde mit dem Plan (Laden/Halten) und
  * ganz unten der erwartete SoC. Jedes Feld hat seine eigene Achse. */
-let planDay = 0;   /* 0 = heute, 1 = morgen, 2 = beide Tage (48 h); nur fuer diese Seite */
+let planDay = 0;   /* 0 = heute, 1 = morgen, 2 = beide Tage (48 h), 3 = sechs Tage; nur fuer diese Seite */
 let basis = "energy";
 try { if (localStorage.getItem("emPriceBasis") === "total") basis = "total"; } catch (e) {}
 const BASIS_TXT = { energy: "Börsenpreis", total: "Endpreis" };
@@ -4186,14 +4616,19 @@ function renderPlanCtl() {
  * PV-Prognose, Verbrauchsprofil): folgt Heute | Morgen | 48 h, damit
  * "jetzt"-Strich und Stundenmarken untereinander auf einer Linie liegen. */
 function emWindow(now) {
-  const d0 = midnight(now, planDay === 2 ? 0 : planDay),
-        d1 = midnight(now, planDay === 2 ? 2 : planDay + 1);
+  const d0 = midnight(now, planDay >= 2 ? 0 : planDay),
+        d1 = midnight(now, planDay === 3 ? 6 : planDay === 2 ? 2 : planDay + 1);
   return { d0: d0, n: Math.round((d1 - d0) / STEP), now: planDay !== 1 ? (now - d0) / STEP : null };
 }
 function emXt(d0, n) {
   return (i, narrow) => {
     if (i % 4) return null;
     const hr = new Date((d0 + i * STEP) * 1000).getHours();
+    if (planDay === 3) {
+      /* sechs Tage: alle 12 h (Telefon nur Mitternacht), Mitternacht mit dem Wochentag */
+      if (hr % (narrow ? 24 : 12)) return null;
+      return { lab: i === n ? "24" : pad(hr), day: hr === 0 && i < n ? dayTxt(d0 + i * STEP) : null };
+    }
     if (planDay === 2) {
       /* 48 h: alle 6 h (Telefon 12 h), um Mitternacht mit dem Wochentag */
       if (hr % (narrow ? 12 : 6)) return null;
@@ -4216,7 +4651,10 @@ function drawPlan() {
   /* Vergangenheit aus dem Verlauf des Geraets (/api/em/hist): gemessener
    * SoC und was fuer die Viertelstunde geplant war. Der Plan selbst beginnt
    * immer bei der laufenden Viertelstunde. hflag: Bit 0 = ausgefuehrt. */
-  const q = { energy: [], total: [], act: [], soc: [], hsoc: [], hflag: [], wind: [], sun: [] };
+  const q = { energy: [], total: [], act: [], soc: [], hsoc: [], hflag: [], wind: [], sun: [], byd: [] };
+  /* Ab hier sind die Preise Prognose (EPEX Predictor), nicht Boersenergebnis */
+  const fcT = pr && ok(pr.known) && pr.known < (pr.total || []).length ? pr.t0 + pr.known * (pr.step || STEP) : null;
+  const isFc = (t) => fcT !== null && t >= fcT;
   for (let i = 0; i < n; i++) {
     const t = T(i);
     const past = !pl || t < pl.t0;
@@ -4228,6 +4666,7 @@ function drawPlan() {
     q.act.push(past ? (hs ? at(hs.act, hs.t0, hs.step, t) : null) : at(pl.act, pl.t0, pl.step, t));
     q.hflag.push(past && hs ? at(hs.flags, hs.t0, hs.step, t) : null);
     q.soc.push(pl ? at(pl.soc, pl.t0, pl.step, t) : null);
+    q.byd.push(pl && pl.bydc ? at(pl.bydc, pl.t0, pl.step, t) : null);
     q.hsoc.push(hs && t + STEP <= now ? at(hs.soc, hs.t0, hs.step, t) : null);
     q.wind.push(mx ? at(mx.wind_gw, gt0, mst, t) : null);
     q.sun.push(mx ? at(mx.solar_gw, gt0, mst, t) : null);
@@ -4244,13 +4683,13 @@ function drawPlan() {
   const hours = [];
   for (let i = 0; i < n; i += G) {
     const sl = (a) => a.slice(i, Math.min(n, i + G));
-    hours.push({ i: i, k: Math.min(G, n - i), p: mean(sl(q[basis])), wind: mean(sl(q.wind)), sun: mean(sl(q.sun)) });
+    hours.push({ i: i, k: Math.min(G, n - i), p: mean(sl(q[basis])), wind: mean(sl(q.wind)), sun: mean(sl(q.sun)), fc: isFc(T(i)) });
   }
   /* Skalen ueber BEIDE Tage: Heute und Morgen sollen beim Umschalten
    * vergleichbar bleiben, also dieselbe ct- und GW-Achse haben. */
   const ps = [], gen = [];
   {
-    const dA = midnight(now, 0), nA = Math.round((midnight(now, 2) - dA) / STEP);
+    const dA = midnight(now, 0), nA = Math.round((midnight(now, planDay === 3 ? 6 : 2) - dA) / STEP);
     for (let i = 0; i < nA; i++) {
       const t = dA + i * STEP;
       let v = basis === "energy" ? (pr ? at(pr.energy, pr.t0, pr.step, t) : null)
@@ -4288,7 +4727,7 @@ function drawPlan() {
             return;
           }
           if (planDay === 2 && !genTmrw) note(c.x(c.n * 0.75), box.clientWidth < 500 ? "morgen: folgt am Abend" : GEN_LATER);
-          const bw = c.sw * G, gap = bw >= 8 ? 2 : 1, w = bw - gap;
+          const bw = c.sw * G, gap = bw >= 8 ? 2 : bw >= 3 ? 1 : 0, w = bw - gap;
           hours.forEach(h => {
             const wv = ok(h.wind) ? h.wind : 0, sv = ok(h.sun) ? h.sun : 0;
             if (!ok(h.wind) && !ok(h.sun)) return;
@@ -4306,11 +4745,11 @@ function drawPlan() {
       { h: 170, hn: 150, min: Math.min(0, ps.length ? Math.min.apply(null, ps) : 0), max: Math.max(10, ps.length ? Math.max.apply(null, ps) : 10),
         unit: "ct", gap: 12, step: niceStep(Math.max(10, ps.length ? Math.max.apply(null, ps) : 10), 5),
         draw: (c) => {
-          const bw = c.sw * G, gap = bw >= 8 ? 2 : 1, w = bw - gap, base = c.y(Math.max(c.lo, 0)), r = w >= 8 ? 4 : 1;
+          const bw = c.sw * G, gap = bw >= 8 ? 2 : bw >= 3 ? 1 : 0, w = bw - gap, base = c.y(Math.max(c.lo, 0)), r = w >= 8 ? 4 : w >= 3 ? 1 : 0;
           if (!dayHasPrice) {
             svgEl("text", { x: c.x(c.n / 2), y: c.top + c.h / 2 + 4, "text-anchor": "middle" }, c.g)
               .textContent = planDay === 1 ? "Preise für morgen ab ~13 Uhr" : "keine Preise";
-          } else if (planDay === 2 && !(pr && pr.tomorrow)) {
+          } else if (planDay === 2 && !(pr && pr.tomorrow) && fcT === null) {
             /* 48 h ohne Preise fuer morgen: die rechte Haelfte bleibt leer */
             svgEl("text", { x: c.x(c.n * 0.75), y: c.top + c.h / 2 + 4, "text-anchor": "middle" }, c.g)
               .textContent = "Preise für morgen ab ~13 Uhr";
@@ -4318,7 +4757,8 @@ function drawPlan() {
           hours.forEach(h => {
             if (!ok(h.p)) return;
             const x0 = c.x(h.i) + gap / 2, Y = c.y(Math.max(c.lo, Math.min(c.hi, h.p)));
-            const g = svgEl("g", { opacity: pastH(h) ? 0.45 : null }, c.g);
+            /* Prognose blass: geplant wird damit, sicher ist sie nicht */
+            const g = svgEl("g", { opacity: pastH(h) ? 0.45 : h.fc ? 0.45 : null }, c.g);
             const up = h.p >= 0, bh = Math.abs(base - Y);
             if (bh >= 0.5) svgEl("path", { d: up ? rbar(x0, Y, w, bh, r, 0) : rbar(x0, base, w, bh, 0, r), fill: "var(--price)" }, g);
             if (!up) return;
@@ -4339,6 +4779,14 @@ function drawPlan() {
               if (bh < len + 7) t.remove();
             }
           });
+          /* Grenze Boersenergebnis | Prognose */
+          if (fcT !== null && fcT > T(0) && fcT < T(n)) {
+            const xf = c.x((fcT - T(0)) / STEP);
+            svgEl("line", { x1: xf, x2: xf, y1: c.top, y2: c.top + c.h, stroke: "var(--mut)", "stroke-width": 1,
+                            "stroke-dasharray": "3 3" }, c.g);
+            svgEl("text", { x: xf + 4, y: c.top + 11, class: "em-pl", style: "fill:var(--mut);font-size:11px" }, c.g)
+              .textContent = "Prognose";
+          }
         } },
       { h: 7, bare: true, min: 0, max: 1, gap: 2,
         draw: (c) => q.act.forEach((a, i) => {
@@ -4347,6 +4795,11 @@ function drawPlan() {
           const done = q.hflag[i] === null || (q.hflag[i] & 1);
           svgEl("rect", { x: c.x(i), y: c.top, width: c.sw + 0.3, height: c.h, fill: ACT[a].col,
                           opacity: done ? null : 0.35 }, c.g);
+        }) },
+      { h: 4, bare: true, min: 0, max: 1, gap: 1,
+        draw: (c) => q.byd.forEach((a, i) => {
+          if (a !== 1) return;
+          svgEl("rect", { x: c.x(i), y: c.top, width: c.sw + 0.3, height: c.h, fill: "var(--s5)" }, c.g);
         }) },
       { title: "Deye-SoC [%]", h: 90, hn: 70, min: 0, max: 100, step: 50,
         draw: (c) => {
@@ -4374,8 +4827,10 @@ function drawPlan() {
         if (ok(q.energy[k]) || ok(q.total[k])) any = true;
         const a = q.act[k];
         const shadow = q.hflag[k] !== null && !(q.hflag[k] & 1) && (a === 1 || a === 2) ? ' <span class="m">nur geplant</span>' : "";
-        rows.push("<tr><td>" + hm(T(k)) + "</td><td>" + num(q.energy[k], 2) + "</td><td>" + num(q.total[k], 2) + "</td><td>"
-          + (a === 1 || a === 2 ? sk(ACT[a].col) + ACT[a].name + shadow : (a === 0 ? '<span class="m">Normal</span>' : "")) + "</td></tr>");
+        rows.push("<tr><td>" + hm(T(k)) + "</td><td>" + num(q.energy[k], 2) + "</td><td>" + num(q.total[k], 2)
+          + (isFc(T(k)) ? ' <span class="m">Prognose</span>' : "") + "</td><td>"
+          + (a === 1 || a === 2 ? sk(ACT[a].col) + ACT[a].name + shadow : (a === 0 ? '<span class="m">Normal</span>' : ""))
+          + (q.byd[k] === 1 ? " " + sk("var(--s5)") + "BYD lädt" : "") + "</td></tr>");
       }
       if (!any && !ok(h.wind) && !ok(h.sun)) return null;
       let s = "<b>" + dayTxt(T(h.i)) + " " + hm(T(h.i)) + "–" + hm(T(h.i + h.k)).replace(/^00:00$/, "24:00") + "</b>";
@@ -4403,9 +4858,16 @@ function drawPlan() {
   const p = priceNow(now);
   $("emPlanSum").textContent = (p !== null ? "jetzt " + num(p, 1) + " ct" : "")
     + (first !== null ? " · Laden ab " + (first > midnight(now, 1) - 1 ? dayTxt(first) + " " : "") + hm(first) : "");
-  const parts = [planDay === 2 ? dayTxt(d0) + "–" + dayTxt(midnight(now, 1)) : dayTxt(d0)];
-  if (pr) parts.push("Preise " + (pr.src === "tibber" ? "Tibber" : esc(pr.src || "?"))
+  const parts = [planDay >= 2 ? dayTxt(d0) + "–" + dayTxt(midnight(now, planDay === 3 ? 5 : 1)) : dayTxt(d0)];
+  if (pr) parts.push("Preise " + (pr.src === "tibber" ? "Tibber" : pr.src === "epex" ? "EPEX Predictor" : esc(pr.src || "?"))
                      + (pr.fetched ? ", geholt " + hm(pr.fetched) : "") + (pr.err ? ' – <span class="pos">' + esc(pr.err) + "</span>" : ""));
+  if (fcT !== null) parts.push("Prognose ab " + dayTxt(fcT) + " " + hm(fcT)
+                               + (pr.fc_fetched ? " (EPEX Predictor, " + hm(pr.fc_fetched) + ")" : ""));
+  if (pl && pl.byd_grid && pl.byd_grid.on)
+    parts.push(pl.byd_grid.from ? "BYD lädt " + (pl.byd_grid.from > midnight(now, 1) - 1 ? dayTxt(pl.byd_grid.from) + " " : "")
+                                  + hm(pl.byd_grid.from) + "–" + hm(pl.byd_grid.to) + (ok(pl.byd_grid.need) ? " (" + num(pl.byd_grid.need, 1) + " kWh fehlen)" : "")
+                                : "BYD: kein Netzladen nötig");
+  if (pl && pl.cut) parts.push('<span class="pos">Planer: Rechenbudget erreicht, Plan vereinfacht</span>');
   else if (ERR.prices) parts.push('<span class="pos">Preise: ' + esc(ERR.prices) + "</span>");
   if (pl && pl.act) parts.push("geplant: " + num(nl / 4, 2) + " h Laden, " + num(nh / 4, 2) + " h Halten");
   $("emPlanInfo").innerHTML = parts.join(" · ");
@@ -4783,10 +5245,14 @@ function frForceTxt(f) {
 let formDirty = false, planes = [], maxPlanes = 6, cfgSeen = false;
 const F = { lat: "emLat", lon: "emLon", deye_kwh: "emDeyeKwh", byd_kwh: "emBydKwh", byd_res: "emBydRes",
             feedin: "emFeedin", byd_eff: "emBydEff", win_h: "emWinH",
-            charge_kw: "emChargeKw", spread: "emSpread", cycle: "emCycle", soc_min: "emSocMin", soc_max: "emSocMax" };
+            charge_kw: "emChargeKw", spread: "emSpread", cycle: "emCycle", soc_min: "emSocMin", soc_max: "emSocMax",
+            fc_margin: "emFcMargin", max_chg: "emMaxChg", byd_grid_w: "emBydGridW" };
+/* Leer erlaubt (= nicht gesetzt, 0): Preis und Zyklen der Akkus */
+const FOPT = { inv_deye: "emInvDeye", cyc_deye: "emCycDeye", inv_byd: "emInvByd", cyc_byd: "emCycByd" };
 const FNAME = { lat: "Breite", lon: "Länge", deye_kwh: "Deye-Akku", byd_kwh: "BYD-Akku", byd_res: "BYD-Reserve",
                 feedin: "Einspeisevergütung", byd_eff: "Wirkungsgrad BYD", win_h: "Günstiges Fenster",
-                charge_kw: "Ladeleistung", spread: "Mindestvorteil", cycle: "Verschleiß", soc_min: "SoC min", soc_max: "SoC max" };
+                charge_kw: "Ladeleistung", spread: "Mindestvorteil", cycle: "Verschleiß", soc_min: "SoC min", soc_max: "SoC max",
+                fc_margin: "Aufschlag für Prognosepreise", max_chg: "Höchstpreis Netzladen", byd_grid_w: "Ladeleistung BYD" };
 
 function meterOpts(sel) {
   const opts = [[-1, "—"]];
@@ -4865,9 +5331,15 @@ function fillForm() {
   const c = D.cfg;
   if (!c || formDirty) return;
   for (const k in F) $(F[k]).value = ok(c[k]) ? c[k] : "";
+  for (const k in FOPT) $(FOPT[k]).value = ok(c[k]) && c[k] > 0 ? c[k] : "";
+  delete $("emCycle").dataset.hand;          /* der Wert von Hand kam eben neu */
+  $("emCycle").disabled = false;
+  renderWear();
   $("emBydCtrl").checked = !!c.byd_ctrl;
   $("emNeg0").checked = !!c.neg0;
   $("emBydPlan").checked = !!c.byd_plan;
+  $("emEpex").checked = c.epex !== 0;
+  $("emBydGrid").checked = !!c.byd_grid;
   maxPlanes = ok(c.max) ? +c.max : 6;
   planes = (c.planes || []).map(p => ({ name: p.name, kwp: p.kwp, tilt: p.tilt, az: p.az, meter: ok(p.meter) ? +p.meter : -1 }));
   renderPlanes();
@@ -4877,8 +5349,35 @@ function fillForm() {
   cfgSeen = true;
   const kwp = planes.reduce((s, p) => s + (ok(p.kwp) ? +p.kwp : 0), 0);
   $("emCfgSum").textContent = num(c.lat, 3) + " / " + num(c.lon, 3) + " · " + planes.length + " Feld" + (planes.length === 1 ? "" : "er")
-    + (planes.length ? ", " + num(kwp, 1) + " kWp" : "") + " · Tibber " + (c.tok ? "gesetzt" : "nicht gesetzt");
+    + (planes.length ? ", " + num(kwp, 1) + " kWp" : "") + " · Tibber " + (c.tok ? "gesetzt" : "nicht gesetzt")
+    + " · Prognose " + (c.epex !== 0 ? "an" : "aus");
 }
+/* Verschleiss aus Preis und Zyklen, live beim Tippen; beim Deye sperrt er
+ * das Feld "Verschleiss" im Planer (der berechnete Wert gilt). */
+function renderWear() {
+  const v = (id) => { const x = $(id).value.trim(); return x === "" ? 0 : +x; };
+  const one = (name, inv, cyc, kwh) => {
+    if (!(inv > 0 && cyc > 0 && kwh > 0)) return null;
+    return { name: name, ct: inv * 100 / (kwh * cyc), mwh: kwh * cyc / 1000 };
+  };
+  const d = one("Deye", v("emInvDeye"), v("emCycDeye"), v("emDeyeKwh")),
+        b = one("BYD", v("emInvByd"), v("emCycByd"), v("emBydKwh"));
+  $("emWearInfo").innerHTML = [d, b].filter(Boolean).map(w => w.name + ": <b>" + num(w.ct, 2) + " ct/kWh</b> Verschleiß ("
+    + num(w.mwh, 1) + " MWh über die Lebensdauer)").join(" · ") || "Preis und Zyklen eintragen, dann rechnet das Gerät den Verschleiß je kWh aus.";
+  const cyc = $("emCycle");
+  if (d) {
+    if (cyc.dataset.hand === undefined) cyc.dataset.hand = cyc.value;
+    cyc.value = (Math.round(d.ct * 100) / 100).toString();
+    cyc.disabled = true;
+    cyc.title = "Aus Preis und Zyklen des Deye-Akkus berechnet (Speicher)";
+  } else {
+    if (cyc.disabled && cyc.dataset.hand !== undefined) cyc.value = cyc.dataset.hand;
+    delete cyc.dataset.hand;
+    cyc.disabled = false;
+    cyc.title = "";
+  }
+}
+["emInvDeye", "emCycDeye", "emInvByd", "emCycByd", "emDeyeKwh", "emBydKwh"].forEach(id => $(id).addEventListener("input", renderWear));
 function renderTok() {
   const t = D.cfg && D.cfg.tok;
   $("emTokState").textContent = t ? "Token gesetzt" : "Token nicht gesetzt";
@@ -4906,6 +5405,13 @@ function formBody() {
   b.byd_ctrl = $("emBydCtrl").checked ? 1 : 0;
   b.neg0 = $("emNeg0").checked ? 1 : 0;
   b.byd_plan = $("emBydPlan").checked ? 1 : 0;
+  b.epex = $("emEpex").checked ? 1 : 0;
+  for (const k in FOPT) {
+    const el = $(FOPT[k]);
+    b[k] = el.value.trim() === "" ? 0 : numOf(el, { inv_deye: "Preis Deye", cyc_deye: "Zyklen Deye", inv_byd: "Preis BYD", cyc_byd: "Zyklen BYD" }[k]);
+  }
+  if ($("emCycle").disabled && $("emCycle").dataset.hand !== undefined) b.cycle = +$("emCycle").dataset.hand;
+  b.byd_grid = $("emBydGrid").checked ? 1 : 0;
   const boxes = $("emPlanes").querySelectorAll(".em-plane");
   b.planes = planes.map((p, k) => {
     const q = (f) => boxes[k].querySelector('[data-f="' + f + '"]');
@@ -4956,7 +5462,8 @@ $("emTokDel").addEventListener("click", () => {
   const c = D.cfg;
   if (!c || !confirm("Tibber-Token löschen? Ohne Token holt der Manager keine Preise mehr.")) return;
   const b = {};
-  ["lat", "lon", "deye_kwh", "byd_kwh", "byd_res", "feedin", "byd_eff", "win_h", "neg0", "byd_plan", "charge_kw", "spread", "cycle", "soc_min", "soc_max", "mode", "byd_ctrl", "planes"]
+  ["lat", "lon", "deye_kwh", "byd_kwh", "byd_res", "feedin", "byd_eff", "win_h", "neg0", "byd_plan", "charge_kw", "spread", "cycle", "soc_min", "soc_max", "mode", "byd_ctrl",
+   "epex", "fc_margin", "max_chg", "byd_grid", "byd_grid_w", "inv_deye", "cyc_deye", "inv_byd", "cyc_byd", "planes"]
     .forEach(k => { b[k] = c[k]; });
   b.token = "";
   const keep = formDirty;
@@ -6079,6 +6586,253 @@ if (window.matchMedia && matchMedia("(max-width:640px)").matches) {
       msg("Werksreihenfolge");
     });
   });
+})();
+</script>
+<script>
+/* Geraete-Einstellungen (settings_web.c): GET /api/cfg, POST /api/cfg/<bereich>. */
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const ROLE = ["Zähler am Netzübergabepunkt", "Zähler vor dem Wechselrichter", "Wechselrichter",
+                "Batterie", "Zähler vor dem Deye-WR"];
+  const RTU_ROLE = ["Master – liest den Deye", "Slave – Zähler für den Deye"];
+  const BAUD = [4800, 9600, 19200, 38400];
+  let C = null, editIdx = -2;            /* -2 = Formular zu, -1 = neues Geraet */
+
+  function note(id, txt, keep) {
+    $(id).textContent = txt;
+    if (!keep) setTimeout(() => { if ($(id).textContent === txt) $(id).textContent = ""; }, 5000);
+  }
+  async function post(sec, body, msgId) {
+    note(msgId, "…", true);
+    try {
+      const r = await fetch("/api/cfg/" + sec, { method: "POST", cache: "no-store",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const d = await r.json();
+      note(msgId, d.ok ? "gespeichert" : "Fehler: " + (d.err || "?"), !d.ok);
+      return !!d.ok;
+    } catch (e) {
+      note(msgId, "Fehler: keine Verbindung", true);
+      return false;
+    }
+  }
+  const num = (id) => { const v = $(id).value.trim(); return v === "" ? NaN : Number(v); };
+  function okNum(id, lo, hi, what, msgId) {
+    const v = num(id);
+    if (!Number.isInteger(v) || v < lo || v > hi) { $(id).focus(); note(msgId, what + ": " + lo + " … " + hi, true); return false; }
+    return true;
+  }
+
+  /* ---------- Modbus-TCP-Geraete ---------- */
+  function renderDevs() {
+    const d = C.dev;
+    $("gcDevSum").textContent = d.length + " von " + C.dev_lim.max;
+    $("gcDevAdd").disabled = d.length >= C.dev_lim.max;
+    $("gcDevBody").innerHTML = d.map(x => {
+      const tags = [];
+      if (!x.en) tags.push("aus");
+      if (x.ctrl) tags.push('<span class="pill ok">regelt</span>');
+      if (x.inv) tags.push("Vorzeichen umgekehrt");
+      return "<tr" + (x.en ? "" : ' class="off"') + "><td style=\"text-align:left;\">" + esc(x.name || "–") + "</td>" +
+        "<td style=\"text-align:left;\">" + esc(C.mfrs[x.mfr] || "?") + "</td>" +
+        "<td style=\"text-align:left;\">" + esc(ROLE[x.role] || "?") + "</td>" +
+        "<td style=\"text-align:left;\">" + esc(x.ip) + ":" + x.port + "</td><td>" + x.slave + "</td><td>" + x.poll + "</td>" +
+        "<td style=\"text-align:left;\">" + tags.join(" · ") + "</td>" +
+        '<td><button type="button" class="mini gcDevEdit" data-i="' + x.idx + '">Bearbeiten</button></td></tr>';
+    }).join("") || '<tr><td colspan="8" class="hint">Noch keine Geräte.</td></tr>';
+    document.querySelectorAll(".gcDevEdit").forEach(b => b.addEventListener("click", () => openDev(+b.dataset.i)));
+  }
+  function syncDevForm() {
+    const role = +$("gcDRole").value, ctrlRole = role === 0 || role === 4;
+    $("gcDCtrlWrap").hidden = role !== 0;
+    $("gcDPoll").max = ctrlRole ? C.dev_lim.poll_ctrl_max : C.dev_lim.poll_max;
+    $("gcDHint").textContent = ctrlRole
+      ? "Dieses Gerät geht in die Regelung: Abfrage höchstens alle " + C.dev_lim.poll_ctrl_max + " ms."
+      : "";
+    if (ctrlRole && num("gcDPoll") > C.dev_lim.poll_ctrl_max) $("gcDPoll").value = C.dev_lim.poll_ctrl_max;
+  }
+  function openDev(i) {
+    editIdx = i;
+    const x = i >= 0 ? C.dev[i] : { name: "", ip: "", port: 502, slave: 1, mfr: 0, role: 2, en: 1, poll: 2000, tmo: 500, inv: 0, ctrl: 0 };
+    $("gcDevTitle").textContent = i >= 0 ? "Gerät bearbeiten: " + (x.name || x.ip) : "Neues Gerät";
+    $("gcDMfr").innerHTML = C.mfrs.map((n, k) => '<option value="' + k + '">' + esc(n) + "</option>").join("");
+    $("gcDRole").innerHTML = ROLE.map((n, k) => '<option value="' + k + '">' + esc(n) + "</option>").join("");
+    $("gcDName").value = x.name; $("gcDIp").value = x.ip; $("gcDPort").value = x.port; $("gcDSlave").value = x.slave;
+    $("gcDMfr").value = x.mfr; $("gcDRole").value = x.role; $("gcDPoll").value = x.poll; $("gcDTmo").value = x.tmo;
+    $("gcDEn").checked = !!x.en; $("gcDInv").checked = !!x.inv; $("gcDCtrl").checked = !!x.ctrl;
+    $("gcDDel").hidden = i < 0;
+    $("gcDevForm").hidden = false;
+    syncDevForm();
+    $("gcDName").focus();
+  }
+  function closeDev() { editIdx = -2; $("gcDevForm").hidden = true; }
+  async function saveDev() {
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test($("gcDIp").value.trim())) { $("gcDIp").focus(); note("gcDevMsg", "IP-Adresse prüfen", true); return; }
+    if (!okNum("gcDPort", 1, 65535, "Port", "gcDevMsg") || !okNum("gcDSlave", 1, 247, "Slave-ID", "gcDevMsg") ||
+        !okNum("gcDPoll", C.dev_lim.poll_min, C.dev_lim.poll_max, "Poll", "gcDevMsg") ||
+        !okNum("gcDTmo", C.dev_lim.tmo_min, C.dev_lim.tmo_max, "Timeout", "gcDevMsg")) return;
+    const role = +$("gcDRole").value;
+    const wasCtrl = editIdx >= 0 && C.dev[editIdx].ctrl, nowCtrl = role === 0 && $("gcDCtrl").checked;
+    if (nowCtrl && !wasCtrl && !confirm("Der Deye regelt dann auf dieses Gerät. Speichern?")) return;
+    const body = { idx: editIdx, name: $("gcDName").value.trim(), ip: $("gcDIp").value.trim(),
+      port: num("gcDPort"), slave: num("gcDSlave"), mfr: +$("gcDMfr").value, role: role,
+      poll: num("gcDPoll"), tmo: num("gcDTmo"), en: $("gcDEn").checked ? 1 : 0,
+      inv: $("gcDInv").checked ? 1 : 0, ctrl: nowCtrl ? 1 : 0 };
+    if (await post("dev", body, "gcDevMsg")) { closeDev(); load(); }
+  }
+  async function delDev() {
+    const x = C.dev[editIdx];
+    if (!x) return;
+    let q = "Gerät „" + (x.name || x.ip) + "“ löschen?";
+    if (x.ctrl) q += "\n\nAuf dieses Gerät regelt der Deye gerade.";
+    if (!confirm(q)) return;
+    if (await post("dev", { idx: editIdx, del: 1 }, "gcDevMsg")) { closeDev(); load(); }
+  }
+
+  /* ---------- Modbus RTU ---------- */
+  function renderRtu() {
+    const r = C.rtu;
+    $("gcRtuBody").innerHTML = r.bus.map((b, i) =>
+      "<tr><td style=\"text-align:left;\">Bus " + (i + 1) + " (Klemmen " + "AB"[i] + ")</td>" +
+      '<td><input type="checkbox" id="gcRtuEn' + i + '"' + (b.en ? " checked" : "") + "></td>" +
+      '<td style="text-align:left;"><select id="gcRtuRole' + i + '">' + RTU_ROLE.map((n, k) =>
+        '<option value="' + k + '"' + (k === b.role ? " selected" : "") + ">" + esc(n) + "</option>").join("") + "</select></td>" +
+      '<td><input type="number" id="gcRtuId' + i + '" min="1" max="247" step="1" value="' + b.id + '" style="width:80px;"></td>' +
+      '<td><select id="gcRtuBaud' + i + '">' + BAUD.map(v =>
+        '<option value="' + v + '"' + (v === b.baud ? " selected" : "") + ">" + v + "</option>").join("") + "</select></td></tr>").join("");
+    $("gcRtuHold").value = String(r.hold === 0 ? r.hold_default : r.hold);
+    if (!$("gcRtuHold").value) $("gcRtuHold").value = "60";
+    $("gcRtuSum").textContent = r.bus.map((b, i) => "Bus " + (i + 1) + ": " + (b.en ? (b.role ? "Slave" : "Master") : "aus")).join(" · ");
+  }
+  async function saveRtu() {
+    const bus = [];
+    for (let i = 0; i < C.rtu.bus.length; i++) {
+      if (!okNum("gcRtuId" + i, 1, 247, "Slave-ID Bus " + (i + 1), "gcRtuMsg")) return;
+      bus.push({ en: $("gcRtuEn" + i).checked ? 1 : 0, role: +$("gcRtuRole" + i).value, id: num("gcRtuId" + i), baud: +$("gcRtuBaud" + i).value });
+    }
+    const changed = bus.some((b, i) => { const o = C.rtu.bus[i]; return b.en !== o.en || b.role !== o.role || b.id !== o.id || b.baud !== o.baud; });
+    if (changed && !confirm("Das ändert die Verbindung zum Deye. Bei einem falschen Wert bekommt er keinen Zählerwert mehr. Speichern?")) return;
+    if (await post("rtu", { bus: bus, hold: +$("gcRtuHold").value }, "gcRtuMsg")) load();
+  }
+
+  /* ---------- MQTT ---------- */
+  function renderMqtt() {
+    const m = C.mqtt;
+    $("gcMHost").value = m.host; $("gcMPort").value = m.port; $("gcMUser").value = m.user; $("gcMBase").value = m.base;
+    $("gcMPass").value = ""; $("gcMPass").placeholder = m.pass_set ? "gesetzt – leer = unverändert" : "nicht gesetzt";
+    $("gcMEn").checked = !!m.en; $("gcMRetain").checked = !!m.retain; $("gcMDisc").checked = !!m.disc;
+    $("gcMLwt").checked = !!m.lwt; $("gcMCtrl").checked = !m.deny;
+    $("gcMqttSum").textContent = !m.en ? "aus" : (m.connected ? "verbunden mit " : "nicht verbunden – ") + m.host;
+  }
+  async function saveMqtt() {
+    if (!okNum("gcMPort", 1, 65535, "Port", "gcMMsg")) return;
+    if ($("gcMEn").checked && !$("gcMHost").value.trim()) { $("gcMHost").focus(); note("gcMMsg", "Broker fehlt", true); return; }
+    const body = { en: $("gcMEn").checked ? 1 : 0, host: $("gcMHost").value.trim(), port: num("gcMPort"),
+      user: $("gcMUser").value, base: $("gcMBase").value.trim(), retain: $("gcMRetain").checked ? 1 : 0,
+      disc: $("gcMDisc").checked ? 1 : 0, lwt: $("gcMLwt").checked ? 1 : 0, deny: $("gcMCtrl").checked ? 0 : 1 };
+    if ($("gcMPass").value) body.pass = $("gcMPass").value;
+    if (await post("mqtt", body, "gcMMsg")) setTimeout(load, 2500);     /* Verbindung braucht einen Moment */
+  }
+
+  /* ---------- Display ---------- */
+  function renderDisp() {
+    const d = C.disp;
+    $("gcBright").min = d.bright_min; $("gcBright").value = d.bright; $("gcBrightV").textContent = d.bright + " %";
+    $("gcContrast").value = d.contrast; $("gcContrastV").textContent = d.contrast + " %";
+    $("gcSleep").value = String(d.sleep); $("gcOrient").value = String(d.orient);
+    $("gcDispSum").textContent = "Helligkeit " + d.bright + " %";
+  }
+  async function setDisp(key, val) { if (await post("disp", { [key]: val }, "gcDispMsg")) C.disp[key] = val; }
+
+  /* ---------- Zeit ---------- */
+  function renderNtp() {
+    const n = C.ntp;
+    $("gcNTz").innerHTML = n.tzs.map((t, k) => '<option value="' + k + '">' + esc(t) + "</option>").join("");
+    $("gcNTz").value = String(n.tz); $("gcNServer").value = n.server; $("gcNEn").checked = !!n.en;
+    $("gcNtpSum").textContent = (n.en ? n.server : "aus") + " · " + (n.tzs[n.tz] || "");
+  }
+  async function saveNtp() {
+    if ($("gcNEn").checked && !$("gcNServer").value.trim()) { $("gcNServer").focus(); note("gcNMsg", "Server fehlt", true); return; }
+    if (await post("ntp", { en: $("gcNEn").checked ? 1 : 0, tz: +$("gcNTz").value, server: $("gcNServer").value.trim() }, "gcNMsg")) load();
+  }
+
+  /* ---------- WLAN ---------- */
+  function renderWifi() {
+    const w = C.wifi;
+    $("gcWifiSum").textContent = w.connected ? w.ssid + " · " + w.ip + " · " + w.rssi + " dBm" : "nicht verbunden";
+    $("gcWifiBody").innerHTML = w.saved.map((s, i) => {
+      const cur = w.connected && s === w.ssid;
+      return "<tr><td style=\"text-align:left;\">" + esc(s) + "</td><td style=\"text-align:left;\">" +
+        (cur ? '<span class="pill ok">verbunden</span> ' + esc(w.ip) + " · " + w.rssi + " dBm" : "gespeichert") + "</td><td>" +
+        (cur ? "" : '<button type="button" class="mini gcWCon" data-i="' + i + '">Verbinden</button> ' +
+                    '<button type="button" class="mini gcWDel" data-i="' + i + '">Vergessen</button>') + "</td></tr>";
+    }).join("") || '<tr><td colspan="3" class="hint">Kein Netz gespeichert.</td></tr>';
+    document.querySelectorAll(".gcWCon").forEach(b => b.addEventListener("click", async () => {
+      const s = C.wifi.saved[+b.dataset.i];
+      if (!confirm("Mit „" + s + "“ verbinden? Die Seite ist danach unter der Adresse erreichbar, die das Gerät in diesem Netz bekommt.")) return;
+      if (await post("wifi", { connect: s }, "gcWMsg")) setTimeout(load, 8000);
+    }));
+    document.querySelectorAll(".gcWDel").forEach(b => b.addEventListener("click", async () => {
+      const s = C.wifi.saved[+b.dataset.i];
+      if (!confirm("Netz „" + s + "“ vergessen?")) return;
+      if (await post("wifi", { del: s }, "gcWMsg")) load();
+    }));
+  }
+  async function addWifi() {
+    const ssid = $("gcWSsid").value, psk = $("gcWPsk").value;
+    if (!ssid) { $("gcWSsid").focus(); note("gcWMsg", "Name fehlt", true); return; }
+    if (psk && psk.length < 8) { $("gcWPsk").focus(); note("gcWMsg", "Passwort: mindestens 8 Zeichen", true); return; }
+    if (!confirm("Netz „" + ssid + "“ speichern und sofort dorthin wechseln?")) return;
+    if (await post("wifi", { add: { ssid: ssid, psk: psk } }, "gcWMsg")) { $("gcWSsid").value = ""; $("gcWPsk").value = ""; setTimeout(load, 8000); }
+  }
+
+  /* ---------- VPN ---------- */
+  function renderWg() {
+    const g = C.wg;
+    $("gcGPriv").value = ""; $("gcGPriv").placeholder = g.priv_set ? "gesetzt – leer = unverändert" : "nicht gesetzt";
+    $("gcGPsk").value = "";  $("gcGPsk").placeholder  = g.psk_set ? "gesetzt – leer = unverändert" : "nicht gesetzt";
+    $("gcGPub").value = g.pub; $("gcGAddr").value = g.addr; $("gcGMask").value = g.mask; $("gcGEnd").value = g.endpoint;
+    $("gcGPort").value = g.port; $("gcGKa").value = g.keepalive; $("gcGEn").checked = !!g.en;
+    $("gcWgSum").textContent = !g.en ? "aus" : (g.up ? "Tunnel steht" : "kein Handshake");
+  }
+  async function saveWg() {
+    if (!okNum("gcGPort", 1, 65535, "Port", "gcGMsg") || !okNum("gcGKa", 0, 65535, "Keepalive", "gcGMsg")) return;
+    const body = { en: $("gcGEn").checked ? 1 : 0, pub: $("gcGPub").value.trim(), addr: $("gcGAddr").value.trim(),
+      mask: $("gcGMask").value.trim(), endpoint: $("gcGEnd").value.trim(), port: num("gcGPort"), keepalive: num("gcGKa") };
+    if ($("gcGPriv").value) body.priv = $("gcGPriv").value.trim();
+    if ($("gcGPsk").value)  body.psk  = $("gcGPsk").value.trim();
+    if (await post("wg", body, "gcGMsg")) setTimeout(load, 2500);
+  }
+
+  async function load() {
+    try {
+      const r = await fetch("/api/cfg", { cache: "no-store" });
+      C = await r.json();
+    } catch (e) { return; }
+    renderDevs(); renderRtu(); renderMqtt(); renderDisp(); renderNtp(); renderWifi(); renderWg();
+  }
+
+  $("gcDevAdd").addEventListener("click", () => openDev(-1));
+  $("gcDCancel").addEventListener("click", closeDev);
+  $("gcDSave").addEventListener("click", saveDev);
+  $("gcDDel").addEventListener("click", delDev);
+  $("gcDRole").addEventListener("change", syncDevForm);
+  $("gcRtuSave").addEventListener("click", saveRtu);
+  $("gcMSave").addEventListener("click", saveMqtt);
+  $("gcNSave").addEventListener("click", saveNtp);
+  $("gcWAdd").addEventListener("click", addWifi);
+  $("gcGSave").addEventListener("click", saveWg);
+  $("gcBright").addEventListener("input", () => { $("gcBrightV").textContent = $("gcBright").value + " %"; });
+  $("gcBright").addEventListener("change", () => setDisp("bright", +$("gcBright").value));
+  $("gcContrast").addEventListener("input", () => { $("gcContrastV").textContent = $("gcContrast").value + " %"; });
+  $("gcContrast").addEventListener("change", () => setDisp("contrast", +$("gcContrast").value));
+  $("gcSleep").addEventListener("change", () => setDisp("sleep", +$("gcSleep").value));
+  $("gcOrient").addEventListener("change", () => setDisp("orient", +$("gcOrient").value));
+  /* Beim Oeffnen des Reiters neu laden, solange kein Formular offen ist. */
+  document.querySelectorAll('.tabs button[data-tab="cfg"]').forEach(b =>
+    b.addEventListener("click", () => { if (editIdx === -2) load(); }));
+  load();
 })();
 </script>
 </body></html>

@@ -348,6 +348,13 @@ esp_err_t nvs_store_get_mb_ip(char *buf, size_t sz)
 }
 esp_err_t nvs_store_set_mb_ip(const char *ip)     { return set_str(NS_MB, "ip", ip ? ip : ""); }
 uint16_t  nvs_store_get_mb_port(void)             { return get_u16(NS_MB, "port", 502); }
+uint8_t   nvs_store_get_mbt_level(void)           { return get_u8(NS_MB, "mbt_lvl", 0); }
+uint8_t   nvs_store_get_mbt_mask(void)            { return get_u8(NS_MB, "mbt_mask", 0xFF); }
+esp_err_t nvs_store_set_mbt(uint8_t level, uint8_t mask)
+{
+    esp_err_t e = set_u8(NS_MB, "mbt_lvl", level);
+    return e == ESP_OK ? set_u8(NS_MB, "mbt_mask", mask) : e;
+}
 esp_err_t nvs_store_set_mb_port(uint16_t p)       { return set_u16(NS_MB, "port", p); }
 uint8_t   nvs_store_get_mb_unit(void)             { return get_u8(NS_MB, "unit", 1); }
 esp_err_t nvs_store_set_mb_unit(uint8_t u)        { return set_u8(NS_MB, "unit", u); }

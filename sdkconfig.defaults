@@ -149,7 +149,17 @@ CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 # attached, because a boot failure here happens before WiFi and therefore before
 # OTA can rescue it. The bridge is sized to not need it: off by default, capped
 # at MB_GW_MAX_CLIENTS (4) sockets.
-CONFIG_LWIP_MAX_SOCKETS=16
+#
+# 2026-12-16: raised to 24, flashed over USB with the serial log attached. The
+# socket census (sock_census.c) showed the pool full 50 s after boot from normal
+# operation alone: 2 HTTP listeners + their 2 control sockets, 2 more UDP, the
+# bridge listener, 3 Modbus poll sockets, MQTT, 2 bridge clients (the Symo and
+# Home Assistant) = 13, plus three browser connections. From then on every
+# HTTPS fetch, every new page and -- the part that hurt -- every Modbus
+# RECONNECT failed: one lost answer from the grid meter and the Deye was left
+# without a meter. MAX_ACTIVE_TCP follows, it counts the same connections.
+CONFIG_LWIP_MAX_SOCKETS=24
+CONFIG_LWIP_MAX_ACTIVE_TCP=24
 
 # Short TIME_WAIT: with the 16 sockets above shared between the two HTTP
 # servers, MQTT, WireGuard, DNS, the Modbus-TCP<->RTU bridge and the PERSISTENT

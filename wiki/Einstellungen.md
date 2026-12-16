@@ -33,6 +33,7 @@ Hier steht die Liste der Geräte, die über das Netzwerk abgefragt werden. „+ 
 | **Poll (ms)** | Wie oft gefragt wird. 200 bis 60000, Standard 2000 (also alle zwei Sekunden). |
 | **Timeout (ms)** | Wie lange auf Antwort gewartet wird, bevor der Versuch als gescheitert gilt. 100 bis 10000, Standard 500. Bei langsamen Datenloggern hochsetzen. |
 | **Vorzeichen umkehren** | Für einen Zähler, der andersherum angeschlossen ist (Ein- und Ausgang vertauscht). Dreht die gemessene Leistung um, gesamt und je Phase, bevor irgendetwas sie verwendet: Anzeige, Hausbilanz, MQTT und der Zähler, den der Deye zu hören bekommt. Gilt für Eltako- und Fronius-Zähler. Die Energiezählerstände im Zähler selbst bleiben vertauscht, die liest das Gerät nicht. In der Liste steht danach „[umgekehrt]" hinter dem Gerät, in `/api/meter` `"inv":1`. |
+| **Regelt Deye** | Nur für Geräte mit der Rolle „Zähler am Netzübergabepunkt". Sind zwei Netz-Zähler angelegt (etwa der Eltako und der Fronius Smart Meter), bestimmt dieser Schalter, auf welchen der Deye regelt. Einschalten nimmt ihn allen anderen Geräten weg. Ist er nirgends an, regelt der erste Netz-Zähler der Liste. In der Liste steht „[regelt]" hinter dem Gerät. Dasselbe geht im Web unter „Zähler & Deye" → „Der Deye regelt auf". Mehr dazu in [Modbus-TCP](Modbus-TCP#zwei-netz-zähler-welcher-regelt). |
 
 Oben steht eine laufende Zeile mit Verbindungszählern und aktuellen Werten — praktisch, um sofort zu sehen, ob ein neu angelegtes Gerät antwortet.
 
@@ -91,7 +92,7 @@ Diese Grenze bremst die Zwangsentladung, damit dein Hausanschluss nicht überlas
 | --- | --- |
 | Firmware- und Dateisystem-Update, Neustart, Rückfall (`/ota…`) | alle Anzeigeseiten und Messwerte (`/deye`, `/api/live`, `/api/meter`, `/api/deye/live`) |
 | Register schreiben (`/deye/write`) | Register lesen (`/deye/read`) |
-| Sollwert und Phasenmanipulation (`/api/meter/manip`) | `GET /ota` (Version, Speicher, Neustartgrund) |
+| Sollwert und Phasenmanipulation (`/api/meter/manip`), Regelzähler (`/api/meter/src`) | `GET /ota` (Version, Speicher, Neustartgrund) |
 | Fernbedienung über den Web-Spiegel (`/touch`, `/key`, `/paste`) | das Spiegelbild selbst |
 | Log (`/log`) und Sicherung (`/config`) | |
 | Wirkungsgrad-Statistik zurücksetzen (`/api/deye/eff/reset`) | |

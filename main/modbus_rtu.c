@@ -336,7 +336,7 @@ static void compute_served(bool fresh, float grid_w, bool *per_phase_out,
                            float real_out[3], float p_out[3], float *total_out)
 {
     float real[3];
-    bool per_phase = fresh && modbus_tcp_grid_phases_fresh(real, MB_GRID_MAX_AGE_MS);
+    bool per_phase = fresh && modbus_tcp_grid_phases_fresh(real, MB_CTRL_MAX_AGE_MS);
     if (!per_phase) real[0] = real[1] = real[2] = grid_w / 3.0f;
 
     mb_manip_cfg_t m;
@@ -372,9 +372,14 @@ static void compute_served(bool fresh, float grid_w, bool *per_phase_out,
         }
     }
 
+    /* A meter that reports late gets only part of the deviation passed on
+     * (modbus_tcp_grid_ctrl_gain); 1.0 for a prompt one. Before the
+     * manipulation, which stays what the operator typed. */
+    const float gain = modbus_tcp_grid_ctrl_gain();
+
     float total = 0.0f;
     for (int k = 0; k < 3; k++) {
-        float v = fresh ? (real[k] - sp_phase + hold_shift) : 0.0f;
+        float v = fresh ? (real[k] - sp_phase + hold_shift) * gain : 0.0f;
         if (fresh && m.enabled) {
             switch (m.ph[k].mode) {
             case MB_PH_OFFSET: v += m.ph[k].value;            break;
@@ -427,7 +432,7 @@ static void do_slave(int idx, int port, const mb_rtu_bus_cfg_t *c)
     static uint32_t s_stale_since;              /* ms when freshness was lost */
     static bool     s_quiet_logged;
     float grid_w = 0.0f;
-    bool fresh = modbus_tcp_grid_w_fresh(&grid_w, MB_GRID_MAX_AGE_MS);
+    bool fresh = modbus_tcp_grid_w_fresh(&grid_w, MB_CTRL_MAX_AGE_MS);
     uint32_t nowm = (uint32_t)(esp_timer_get_time() / 1000);
 
     uint8_t hold_cfg;
@@ -1385,7 +1390,7 @@ void modbus_rtu_get_served(mb_served_t *out)
     /* Recompute rather than report the last answered request: the page must show
      * the chain even on a setup where no bus is in slave mode at all. */
     float grid_w = 0.0f;
-    bool  fresh  = modbus_tcp_grid_w_fresh(&grid_w, MB_GRID_MAX_AGE_MS);
+    bool  fresh  = modbus_tcp_grid_w_fresh(&grid_w, MB_CTRL_MAX_AGE_MS);
     bool  per_phase = false;
     float real[3], p[3], total = 0.0f;
     compute_served(fresh, grid_w, &per_phase, real, p, &total);

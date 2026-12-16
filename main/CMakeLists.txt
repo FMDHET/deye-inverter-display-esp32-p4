@@ -13,6 +13,9 @@ idf_component_register(
         "web_mirror.c"
         "ota.c"
         "modbus_tcp.c"
+        "mb_trace.c"
+        "sock_census.c"
+        "settings_web.c"
         "modbus_rtu.c"
         "modbus_gw.c"
         "fronius_meter.c"
@@ -51,6 +54,11 @@ idf_component_register(
     EMBED_FILES "montserrat_medium.ttf"
     PRIV_REQUIRES nvs_flash esp_partition spi_flash espcoredump mbedtls json esp_http_client esp-tls esp_wifi esp_event esp_netif spiffs esp_http_server lwip esp_driver_jpeg app_update esp_driver_ledc esp_driver_uart mqtt esp_wireguard
 )
+
+# Der Planer des Energiemanagers rechnet ueber sechs Tage Sekunden lang
+# Gleitkomma-Schleifen: fuer Geschwindigkeit uebersetzen, nicht fuer Groesse
+# wie der Rest (CONFIG_COMPILER_OPTIMIZATION_SIZE). Ein paar kB Flash mehr.
+set_source_files_properties(em_planner.c PROPERTIES COMPILE_OPTIONS "-O2")
 
 # ---------------------------------------------------------------------------
 # Gemeinsame Build-Nummer: Firmware, Dateisystem und UI tragen dieselbe Zahl.

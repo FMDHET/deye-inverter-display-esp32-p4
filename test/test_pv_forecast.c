@@ -316,9 +316,9 @@ static void test_the_request(void)
     CHECK(strstr(f_url[0], "timezone=UTC") != NULL);
     CHECK(strstr(f_url[0], "azimuth") == NULL);
     /* local 2026-06-15 00:00 CEST = 06-14 22:00 UTC; first stamp is the end
-     * of the first slot, last one the end of tomorrow. */
+     * of the first slot, last one the end of the sixth day. */
     CHECK(strstr(f_url[0], "start_minutely_15=2026-06-14T22:15&") != NULL);
-    CHECK(strstr(f_url[0], "end_minutely_15=2026-06-16T22:00&") != NULL);
+    CHECK(strstr(f_url[0], "end_minutely_15=2026-06-20T22:00&") != NULL);
     CHECK(strstr(f_url[0], "start_hour=2026-06-14T22:00&") != NULL);
     CHECK(strlen(f_url[0]) < PV_URL_CAP - 1);
     for (int i = 0; i < 3; i++) CHECK(raw_ok(i));
@@ -387,7 +387,7 @@ static void test_series_and_daily_sums(void)
     CHECK(strcmp(g_fc.p[0].name, "Süd") == 0);
     CHECK_I(g_fc.p[0].kw.t0, loc(2026, 6, 15, 0, 0));
     CHECK_I(g_fc.p[0].kw.t0 % EM_SLOT_S, 0);
-    CHECK_I(g_fc.p[0].kw.n, 192);
+    CHECK_I(g_fc.p[0].kw.n, EM_MAX_SLOTS);
     CHECK_I(g_fc.fetched, loc(2026, 6, 15, 9, 0));
     CHECK(g_fc.err[0] == '\0');
     /* Sun 10:00..12:00 UTC = 12:00..14:00 CEST = slots 48..55. */
@@ -411,27 +411,29 @@ static void test_series_and_daily_sums(void)
     CHECK_I(f_allocs, f_frees);
 
     /* Next day without a fetch: the series moves along, today is
-     * yesterday's tomorrow, tomorrow is unknown. */
+     * yesterday's tomorrow, tomorrow still comes from the six days fetched
+     * yesterday -- only the new last day is unknown. */
     f_http_err = ESP_FAIL; f_http_status = 503;
     tick(loc(2026, 6, 16, 0, 10));
     CHECK_I(g_fc.p[0].kw.t0, loc(2026, 6, 16, 0, 0));
     CHECK_F(g_fc.p[0].kw.v[48], KW5, 1e-3);
     CHECK_F(g_fc.p[0].kwh_today, KWH5, 1e-2);
-    CHECK(isnan(g_fc.p[0].kwh_tomorrow));
-    CHECK(isnan(g_fc.p[0].kw.v[100]));
+    CHECK_F(g_fc.p[0].kwh_tomorrow, KWH5, 1e-2);
+    CHECK_F(g_fc.p[0].kw.v[96 + 48], KW5, 1e-3);
+    CHECK(isnan(g_fc.p[0].kw.v[5 * 96 + 48]));
 }
 
 static void test_dst_days(void)
 {
-    /* 2026-10-25 has 100 quarter hours: today 100 + tomorrow 96 = 196 slots,
-     * of which 192 fit. Tomorrow loses its last hour (night). */
+    /* 2026-10-25 has 100 quarter hours: today 100 + five days of 96 = 580
+     * slots, of which 576 fit. The last day loses its last hour (night). */
     reset();
     tick(loc(2026, 10, 25, 9, 0));
     CHECK_I(g_fc.p[0].kw.t0, loc(2026, 10, 25, 0, 0));
     CHECK_I(g_fc.p[0].kw.t0, 1792879200LL);      /* 2026-10-24 22:00 UTC */
-    CHECK_I(g_fc.p[0].kw.n, 192);
+    CHECK_I(g_fc.p[0].kw.n, EM_MAX_SLOTS);
     CHECK(strstr(f_url[0], "start_minutely_15=2026-10-24T22:15&") != NULL);
-    CHECK(strstr(f_url[0], "end_minutely_15=2026-10-26T22:00") != NULL);   /* t0 + 192 slots */
+    CHECK(strstr(f_url[0], "end_minutely_15=2026-10-30T22:00") != NULL);   /* t0 + 576 slots */
     /* Sun 10..12 UTC = 11..13 CET. Local midnight was 22:00 UTC, so 11:00
      * CET is 12 real hours later -> slot 48, though the clock says 11. */
     CHECK_F(g_fc.p[0].kw.v[47], 0.0, 0);
@@ -440,17 +442,20 @@ static void test_dst_days(void)
     CHECK_F(g_fc.p[0].kwh_today, KWH5, 1e-2);
     CHECK_F(g_fc.p[0].kwh_tomorrow, KWH5, 1e-2);
 
-    /* The day before: 96 + 100 -> also capped at 192. */
+    /* tomorrow is one day, not the five after today */
+    CHECK_F(g_fc.p[0].kw.v[100 + 96 + 44], KW5, 1e-3);   /* the day after, 11:00 */
+
+    /* The day before: 96 + 100 + 4 x 96 -> also capped at 576. */
     reset();
     tick(loc(2026, 10, 24, 9, 0));
-    CHECK_I(g_fc.p[0].kw.n, 192);
+    CHECK_I(g_fc.p[0].kw.n, EM_MAX_SLOTS);
     CHECK_F(g_fc.p[0].kwh_tomorrow, KWH5, 1e-2);
 
     /* Spring: 2026-03-29 has 92 quarter hours. */
     reset();
     tick(loc(2026, 3, 29, 9, 0));
-    CHECK_I(g_fc.p[0].kw.n, 92 + 96);
-    CHECK(isnan(g_fc.p[0].kw.v[188]));
+    CHECK_I(g_fc.p[0].kw.n, 92 + 5 * 96);
+    CHECK(isnan(g_fc.p[0].kw.v[92 + 5 * 96]));
 }
 
 static void test_calibration_one_day(void)

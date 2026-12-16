@@ -109,6 +109,8 @@ bool modbus_tcp_grid_w_fresh(float *out_w, uint32_t max_age_ms)
     return true;
 }
 
+float modbus_tcp_grid_ctrl_gain(void) { return 1.0f; }
+
 bool modbus_tcp_grid_phases_fresh(float p[3], uint32_t max_age_ms)
 {
     (void)max_age_ms;

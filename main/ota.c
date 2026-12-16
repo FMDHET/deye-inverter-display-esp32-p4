@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_app_format.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -263,6 +264,10 @@ static esp_err_t coredump_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* Off the 7 kB httpd stack (single task, handlers never overlap): this was
+ * the deepest handler left after the em_* fixes of 2026-12-03. */
+static EXT_RAM_BSS_ATTR char s_info_json[1024];
+
 static esp_err_t ota_info_handler(httpd_req_t *req)
 {
     const esp_partition_t *run = esp_ota_get_running_partition();
@@ -280,8 +285,8 @@ static esp_err_t ota_info_handler(httpd_req_t *req)
      * grows its receive buffer from DMA-capable internal RAM while the flash
      * write is running, and asserts if that allocation fails. The overall heap
      * says nothing about it -- it is PSRAM and always looks roomy. */
-    char json[1024];
-    int o = snprintf(json, sizeof(json),
+    char *const json = s_info_json;             /* static, see s_info_json */
+    int o = snprintf(json, sizeof(s_info_json),
              "{\"version\":\"%s\",\"build\":%d,\"fs_build\":%d,\"running\":\"%s\","
              "\"running_state\":\"%s\","
              "\"target_slot\":\"%s\",\"other_state\":\"%s\",\"other_version\":\"%s\","
@@ -302,9 +307,9 @@ static esp_err_t ota_info_handler(httpd_req_t *req)
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
              web_auth_enabled() ? 1 : 0);
     if (o < 0) o = 0;
-    if ((size_t)o >= sizeof(json)) o = (int)sizeof(json) - 1;
-    o = coredump_json(json, sizeof(json), o);
-    o = jcat_ota(json, sizeof(json), o, "}");
+    if ((size_t)o >= sizeof(s_info_json)) o = (int)sizeof(s_info_json) - 1;
+    o = coredump_json(json, sizeof(s_info_json), o);
+    o = jcat_ota(json, sizeof(s_info_json), o, "}");
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");   /* the recovery page polls this */

@@ -45,7 +45,7 @@ Bei Fronius-Geräten ist es viel einfacher, weil SunSpec ein selbstbeschreibende
 | 101–103 (oder 111–113) | Wechselstrom-Leistung des Wechselrichters |
 | 124 | Batteriespeicher — vor allem der Ladezustand |
 | 160 | die einzelnen Solar-Stränge (MPPT) |
-| 201–204 | ein angeschlossener Stromzähler |
+| 201–204 (oder 211–214) | ein angeschlossener Stromzähler, etwa der Fronius Smart Meter unter Slave-ID 240 |
 
 Die Firmware läuft diese Liste **einmal** ab und merkt sich, wo was steht. Vorher wurde die Liste für jeden einzelnen Wert bei jeder Abfrage neu durchsucht — das waren 50 bis 100 Modbus-Zugriffe pro Runde, und alles war entsprechend langsam.
 
@@ -82,6 +82,29 @@ Das kostet einen zusätzlichen Lesezugriff pro Abfrage. Er ist nach demselben Mu
 
 > [!NOTE]
 > Diese Namen erscheinen im Gerät genau so — ohne Umlaut. Warum, steht im [Glossar](Glossar#die-rollen-im-energiemodell).
+
+### Zwei Netz-Zähler: welcher regelt?
+
+Es dürfen mehrere Geräte die Rolle `Netz-Zaehler` haben, zum Beispiel der Eltako DSZ16 und der Fronius Smart Meter, den der Symo Hybrid ohnehin am Hausanschluss hat. Genau **einer** davon ist der aktive Netz-Zähler. Nur sein Wert ist der Netzwert, und zwar überall: in der Zähler-Emulation, auf die der Deye regelt, im SLS-Schutz, im Netz-Kreis und im Energiemanager. Die anderen werden weiter gelesen und in der Gerätetabelle gezeigt, gehen aber nirgends ein. Zwei Zähler wechseln sich also nie im Regelkreis ab.
+
+Welcher aktiv ist, legt der Schalter **Regelt Deye** im Gerätedialog fest ([Einstellungen](Einstellungen)). Im Web geht es unter „Zähler & Deye" mit der Auswahl **Der Deye regelt auf**, per API mit `GET /api/meter/src?idx=N` (N = Platz in der Geräteliste, ab 0). Ist der Schalter bei keinem Gerät an, oder ist das markierte Gerät ausgeschaltet, gilt der erste eingeschaltete Netz-Zähler der Liste. So verhielt sich die Firmware schon vor dieser Wahl, ein Update ändert also nichts. Das Feld belegt das bisher freie Füllbyte des Gerätedatensatzes. Die Speichergröße bleibt gleich, alte Sicherungen passen weiter.
+
+Beim Umschalten wird nichts neu geladen: alle Netz-Zähler werden ohnehin laufend gelesen. Der Netzwert gilt nur so lange als ungültig, bis der neue Zähler seinen nächsten Wert geliefert hat, normalerweise unter einer Sekunde.
+
+Den Fronius Smart Meter legt man so an: Hersteller Fronius, Rolle „Zähler am Netzübergabepunkt", IP des Symo Hybrid, Slave-ID 240. Er teilt sich die Verbindung mit dem Wechselrichter an derselben IP. Aus seinem SunSpec-Zählermodell liest die Firmware in **einem** Zugriff die Summe und die Wirkleistung je Phase (WphA…C), dazu Strom und Spannung. Beide Zähler zählen Bezug positiv und haben dieselbe Phasenreihenfolge.
+
+### Damit beide Zähler gleich gut regeln
+
+Der Deye regelt jede Phase einzeln und stellt etwa einmal pro Sekunde nach. Dafür braucht er vier Dinge, die am 2026-12-16 der Reihe nach gefehlt haben:
+
+* **Echte Phasenwerte.** Bekommt er auf allen drei Phasen dieselbe Zahl (Summe ÷ 3), sieht er nicht, wenn seine Phasen auseinanderlaufen: gemessen 9 kW auf L2 gegen −1,5 kW auf L1/L3 bei ausgeglichener Summe. Deshalb gehen die Phasen beider Zähler an den Deye.
+* **Frische Werte.** Die Emulation gibt einen Netzwert höchstens 4 s lang weiter (`MB_CTRL_MAX_AGE_MS`), danach 0 W („halten“). Vorher waren es 12 s: zwei ausgebliebene Antworten des ZGW, und der Deye lud auf einen stehenden Einspeise-Wert bis 7,5 kW hoch.
+* **Eine eigene Verbindung für den Zähler.** Der Fronius Smart Meter teilt die IP mit dem Wechselrichter. Hing er an dessen Verbindung, kam er nur alle 3–4 s dran. Geräte, die in die Regelung gehen, bekommen jetzt je Adresse eine eigene Verbindung und werden etwa jede Sekunde gelesen.
+* **Dämpfung für den späten Zähler.** Der Fronius-Wert liegt rund 2,5 s hinter dem des Eltako (Kreuzkorrelation beider Zähler). Mit der vollen Abweichung schwingt der Deye darauf in Sekunden auf. Beim Fronius-Zähler meldet die Emulation deshalb nur 20 % der Abweichung vom Sollwert (`MB_SLOW_GAIN_DEFAULT_PCT`). Null bleibt null, der Deye landet am selben Punkt, nur in kleineren Schritten (etwa 15 s nach einem Lastsprung). Zum Abstimmen: `GET /api/meter/src?gain=NN` (5–100 %, bis zum Neustart).
+
+Vergleich im selben Lauf, je 3 Minuten, Netzleistung am Eltako gemessen: Eltako als Regelzähler Streuung 106–214 W, Fronius als Regelzähler 93 W (20 %) und 114 W (30 %).
+
+Eine ausgebliebene Antwort führt nicht mehr zum Neuaufbau der Verbindung: es wird auf derselben Verbindung noch einmal gefragt, erst nach drei Fehlschlägen in Folge wird neu verbunden. Der Eltako wird in einem Zugriff gelesen (Register 0…53), das ZGW antwortet damit in rund 100 ms statt 750 ms.
 
 ## Ein Hybrid rechnet anders
 

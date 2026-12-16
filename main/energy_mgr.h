@@ -25,6 +25,10 @@
 #include "em_types.h"
 #include "em_planner.h"
 
+#define EM_RUN_NONE 0     /* nothing of ours (or the operator's forced mode) */
+#define EM_RUN_PLAN 1     /* the plan's charge (Deye) / grid charge (BYD) */
+#define EM_RUN_THR  2     /* the operator's price threshold               */
+
 typedef struct {
     uint8_t  mode;            /* EM_MODE_*                                    */
     int64_t  updated;         /* unix time of the last plan, 0 = none         */
@@ -52,6 +56,29 @@ typedef struct {
     bool     byd_hold_now;    /* the plan keeps it from discharging now        */
     float    byd_thr_ct;      /* cheapest price that still gets BYD energy, NAN */
 
+    /* The BYD's grid charge (em_byd_grid.h) */
+    bool     byd_grid_on;     /* switched on and allowed (byd_grid && byd_ctrl) */
+    bool     byd_chg_now;     /* planned for the current quarter hour          */
+    bool     byd_chg_ours;    /* our forced charge runs in the Fronius         */
+    int64_t  byd_chg_from, byd_chg_to;   /* next planned block, 0 = none       */
+    float    byd_chg_need;    /* kWh AC to its target, NAN unknown             */
+
+    /* Who charges each battery now (EM_RUN_*); for the Deye also what was
+     * asked for -- the BYD's is in fronius_storage_get(). */
+    uint8_t  deye_run_by, byd_run_by;
+    int      deye_run_w, deye_run_soc;
+    int64_t  deye_run_until;
+
+    /* "Charge below X ct" (em_thr.h), [EM_THR_DEYE], [EM_THR_BYD] */
+    bool     thr_active[2];   /* the threshold charges this battery now        */
+    bool     thr_full[2];     /* at its target (until EM_THR_HYST_PCT below)   */
+
+    /* The plan's horizon and work */
+    int64_t  fc_from;         /* first slot with a forecast price, 0 = none    */
+    int64_t  plan_end;        /* end of the planned horizon, 0 = none          */
+    uint32_t plan_steps;      /* simulated quarter hours (em_planner.h)        */
+    bool     plan_cut;        /* the work budget ended the search              */
+
     bool     loss_measured;   /* the planner uses the Deye's measured losses    */
     float    load_factor;     /* weather factor on today's load forecast        */
 
@@ -74,3 +101,6 @@ void em_mgr_want_fronius(void);
  * it is taken only when fresh -- otherwise a value from hours ago stood on
  * the page (99 % from noon in the evening, 2026-11-22). */
 float em_byd_soc_now(void);
+/* The BYD's planned grid-charge slots on the plan's grid (1 = charge);
+ * returns their number of slots, *t0 slot 0. out holds EM_MAX_SLOTS. */
+uint16_t em_mgr_get_byd_chg(uint8_t *out, int64_t *t0);

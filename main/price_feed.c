@@ -25,8 +25,8 @@
 static const char *TAG = "price_feed";
 
 #define PF_CLOCK_OK       1700000000LL     /* before this the clock is not set  */
-#define PF_BUF_CAP        (48 * 1024)      /* Tibber answers ~20 kB for 2 days   */
-#define PF_MAX_ENT        320              /* entries of one answer we keep      */
+#define PF_BUF_CAP        (48 * 1024)      /* Tibber ~20 kB for 2 days, EPEX ~33 kB for 6 */
+#define PF_MAX_ENT        640              /* entries of one answer we keep: EPEX has 577 */
 #define PF_VAT            1.19f
 #define PF_OFFSET_DEF     20.0f            /* ct, fees + taxes before Tibber told us */
 #define PF_ROLL_PX        (5 * 60)         /* new price day starts at 00:05      */
@@ -45,6 +45,10 @@ static const char *TAG = "price_feed";
 #define PF_MIX_TMRW_FROM_H  12
 #define PF_MIX_TMRW_UNTIL_H 23
 #define PF_MIX_TMRW_EVERY   (45 * 60)
+/* EPEX Predictor: its forecast is recomputed a few times a day; every 3 h
+ * is plenty and kind to a free service. Six local days from midnight. */
+#define PF_REFRESH_EPEX   (3 * 3600)
+#define PF_EPEX_DAYS      6
 
 #define TIBBER_URL   "https://api.tibber.com/v1-beta/gql"
 #define TIBBER_QUERY "{\"query\":\"{ viewer { homes { id currentSubscription { "  \
@@ -54,6 +58,10 @@ static const char *TAG = "price_feed";
 #define EC_PRICE_URL "https://api.energy-charts.info/price?bzn=DE-LU&start=%s&end=%s"
 #define EC_MIX_URL   "https://api.energy-charts.info/ren_share_forecast?country=de"
 #define EC_GEN_URL   "https://api.energy-charts.info/public_power_forecast?country=de&production_type=%s&forecast_type=%s"
+/* Net exchange price in ct/kWh (no surcharge, no tax): we add both ourselves,
+ * the same way as for Energy-Charts. startTs in UTC ("Z"), output stamps in
+ * Europe/Berlin with their offset -- iso_to_unix reads either. */
+#define EPEX_URL     "https://epexpredictor.batzill.com/prices?region=DE&startTs=%s&hours=%d"
 /* Generation forecast: per production type first "day-ahead", then
  * "intraday". Day-ahead covers tomorrow -- and today only until tomorrow's
  * is published in the afternoon: from then on its today-slots come back
@@ -88,6 +96,15 @@ typedef struct {
     grid_mix_t  mix;
     price_set_t wpx;                /* built by the tick, then copied out   */
     grid_mix_t  wmix;
+    /* The parts px is composed of (compose()), in the operator's order
+     * (2026-12-02): Tibber's last good prices (firm), Energy-Charts' (ecp),
+     * and the EPEX Predictor's series (exchange price, ct/kWh, on the same
+     * midnight grid) with the end of its real part. Task-only, like wpx. */
+    price_set_t firm;
+    price_set_t ecp;
+    price_set_t cpx;                /* compose()'s scratch                  */
+    em_series_t epex, wepex;
+    int64_t     epex_known;         /* end of the real prices in it, unix, 0 = none */
     int64_t     ts[PF_MAX_ENT];     /* the entries of one answer, before    */
     int32_t     span[PF_MAX_ENT];   /* they go onto the slot grid           */
     float       va[PF_MAX_ENT], vb[PF_MAX_ENT];
@@ -99,7 +116,7 @@ static portMUX_TYPE  s_mux = portMUX_INITIALIZER_UNLOCKED;
 static pf_big_t     *s_big;
 
 /* Task-only state. Static, not on the stack: the caller has ~6 kB. */
-static pf_job_t      s_tib, s_ec, s_mixj, s_genj;
+static pf_job_t      s_tib, s_ec, s_mixj, s_genj, s_epexj;
 static int           s_gen_stage;       /* next fetch: type = stage / 2, day-ahead (even) or intraday (odd) */
 static bool          s_gen_on = true;   /* host tests of the price/mix sequence turn it off */
 static int64_t       s_ec_last;         /* last request to Energy-Charts       */
@@ -108,7 +125,8 @@ static char         *s_buf;
 static int           s_n;               /* entries in s_big->ts/va/vb */
 static float         s_offset = PF_OFFSET_DEF;
 static bool          s_offset_learned;
-static volatile bool s_force_px, s_force_mix;
+static volatile bool s_force_px, s_force_mix, s_force_epex;
+static int           s_epex_seen = -1;  /* epex_off as last composed, -1 = never */
 
 /* ------------------------------------------------------------ local time
  * TZ is set by the NTP module. Midnights and 13:00 go through mktime so a
@@ -464,6 +482,17 @@ static int64_t gen_due(const pf_job_t *j, int64_t now)
     return mix_due(j, now);
 }
 
+/* EPEX Predictor: every 3 h, a new day at 00:05. Nothing while it is
+ * switched off. */
+static int64_t epex_due(const pf_job_t *j, int64_t now, bool off)
+{
+    if (off || now < PF_CLOCK_OK) return INT64_MAX;
+    int64_t day = local_midnight(now - PF_ROLL_PX);
+    int64_t due = j->day < day ? now : j->last_ok + PF_REFRESH_EPEX;
+    if (j->fails) due = max64(due, j->last_try + backoff_s(j));
+    return due;
+}
+
 /* A forced refresh skips the schedule, not the backoff (nor a 429 hold). */
 static int64_t forced_due(const pf_job_t *j, int64_t now)
 {
@@ -471,12 +500,17 @@ static int64_t forced_due(const pf_job_t *j, int64_t now)
 }
 
 /* Energy-Charts stands in for Tibber when there is no token, or when Tibber
- * fails and has nothing for today. With Tibber's today at hand a missing
- * tomorrow is left to Tibber's retries: an estimated end price must not
- * overwrite a real one. */
+ * fails and has nothing for today -- and, second in line (operator,
+ * 2026-12-02), from 13:00 while Tibber's tomorrow is late: the auction's
+ * result may be out at Energy-Charts first. compose() takes a Tibber price
+ * wherever there is one, so an estimated end price never overwrites a real
+ * one. */
 static bool ec_needed(bool tok, int64_t now)
 {
-    return !tok || (s_tib.fails && s_tib.day < local_midnight(now - PF_ROLL_PX));
+    int64_t day = local_midnight(now - PF_ROLL_PX);
+    if (!tok || (s_tib.fails && s_tib.day < day)) return true;
+    return s_tib.day >= day && !s_tib.tomorrow && now >= local_at(day, 0, PF_TMRW_FROM_H) &&
+           !(s_ec.day >= day && s_ec.tomorrow);
 }
 
 /* ------------------------------------------------------------ results */
@@ -531,15 +565,77 @@ static void publish_err(bool tok)
     portEXIT_CRITICAL(&s_mux);
 }
 
+/* Compose the published prices, per quarter hour in the operator's order
+ * (2026-12-02): Tibber, then Energy-Charts, then the EPEX Predictor. EPEX's
+ * real part (up to epex_known) counts as known; from its first forecast on
+ * every slot counts as forecast (`known` is where that starts). Without any
+ * real prices (no Tibber, Energy-Charts down) the EPEX series alone still
+ * gives the planner today and more. */
+
+/* End of a set on the grid starting at t0, in slots. */
+static int set_end(const price_set_t *p, int64_t t0)
+{
+    if (!p->total.n) return 0;
+    int64_t e = (p->total.t0 - t0) / EM_SLOT_S + p->total.n;
+    return e < 0 ? 0 : (e > EM_MAX_SLOTS ? EM_MAX_SLOTS : (int)e);
+}
+
+static void compose(int64_t now, bool tok)
+{
+    price_set_t *c = &s_big->cpx;
+    const price_set_t *tb = &s_big->firm, *ec = &s_big->ecp;
+    bool use_ep = !s_cfg.epex_off && s_big->epex.n;
+    int64_t t0 = tb->total.n ? tb->total.t0 : ec->total.n ? ec->total.t0 : local_midnight(now - PF_ROLL_PX);
+    memset(c, 0, sizeof(*c));
+    series_clear(&c->total, t0);
+    series_clear(&c->energy, t0);
+    int  n = set_end(tb, t0), known = 0;
+    bool fc = false;
+    if (set_end(ec, t0) > n) n = set_end(ec, t0);
+    for (int i = 0; i < EM_MAX_SLOTS; i++) {
+        int64_t t = t0 + (int64_t)i * EM_SLOT_S;
+        bool real = true;
+        float tot = em_series_at(&tb->total, t), en;
+        if (isfinite(tot)) {
+            en = em_series_at(&tb->energy, t);
+        } else if (isfinite(tot = em_series_at(&ec->total, t))) {
+            en = em_series_at(&ec->energy, t);
+        } else if (use_ep && isfinite(en = em_series_at(&s_big->epex, t))) {
+            tot  = en * PF_VAT + s_offset;
+            real = s_big->epex_known && t < s_big->epex_known;
+            if (i + 1 > n) n = i + 1;
+        } else {
+            continue;                       /* a gap: unknown, not a forecast */
+        }
+        c->total.v[i]  = tot;
+        c->energy.v[i] = en;
+        if (!real) fc = true;
+        else if (!fc) known = i + 1;
+    }
+    if (!fc) known = n;
+    c->total.n = c->energy.n = (uint16_t)n;
+    c->known   = (uint16_t)(known < n ? known : n);
+    c->tomorrow = tb->tomorrow || ec->tomorrow;
+    snprintf(c->src, sizeof(c->src), "%s", tb->total.n ? "tibber" : ec->total.n ? "energy-charts" : n ? "epex" : "");
+    c->fetched    = tb->total.n ? tb->fetched : ec->total.n ? ec->fetched : (use_ep ? s_epexj.last_ok : 0);
+    c->fc_fetched = use_ep ? s_epexj.last_ok : 0;
+    snprintf(c->err, sizeof(c->err), "%s", px_err(tok));
+    s_epex_seen = s_cfg.epex_off;
+    portENTER_CRITICAL(&s_mux);
+    s_big->px = *c;
+    portEXIT_CRITICAL(&s_mux);
+}
+
 static void publish_px(int64_t now, const char *src, bool tomorrow, bool tok)
 {
     snprintf(s_big->wpx.src, sizeof(s_big->wpx.src), "%s", src);
     snprintf(s_big->wpx.err, sizeof(s_big->wpx.err), "%s", px_err(tok));
     s_big->wpx.fetched  = now;
     s_big->wpx.tomorrow = tomorrow;
-    portENTER_CRITICAL(&s_mux);
-    s_big->px = s_big->wpx;
-    portEXIT_CRITICAL(&s_mux);
+    s_big->wpx.known    = s_big->wpx.total.n;
+    if (!strcmp(src, "tibber")) s_big->firm = s_big->wpx;
+    else                        s_big->ecp  = s_big->wpx;
+    compose(now, tok);
 }
 
 /* ------------------------------------------------------------ Tibber */
@@ -740,6 +836,88 @@ static void ec_price_fetch(int64_t now, bool tok)
              s_offset_learned ? "(from Tibber)" : "(default)");
 }
 
+/* ------------------------------------------------------------ EPEX Predictor */
+
+/* {"prices":[{"startsAt":"...","total":12.3},...],"knownUntil":"..."} into
+ * s_big->wepex (t0 .. t0 + n slots). NULL on success, else the error. */
+static const char *epex_parse(size_t blen, int64_t t0, uint16_t n, int64_t *known)
+{
+    const char *b = s_buf, *e = s_buf + blen;
+    const char *arr = find_key(b, e, "prices");
+    if (!arr || *arr != '[') return "EPEX Predictor: unerwartete Antwort";
+    s_n = 0;
+    bool ok = true;
+    size_t len;
+    const char *v, *p = arr;
+    while ((v = arr_next(&p, e, &len, &ok)) != NULL) {
+        cJSON *o = cJSON_ParseWithLength(v, len);
+        cJSON *tt = cJSON_GetObjectItem(o, "total");
+        int64_t t;
+        if (cJSON_IsObject(o) && cJSON_IsNumber(tt) &&
+            iso_to_unix(cJSON_GetStringValue(cJSON_GetObjectItem(o, "startsAt")), &t) && s_n < PF_MAX_ENT) {
+            s_big->ts[s_n] = t;
+            s_big->va[s_n] = (float)tt->valuedouble;
+            s_n++;
+        }
+        cJSON_Delete(o);
+    }
+    if (!ok || s_n == 0) return "EPEX Predictor: unerwartete Antwort";
+    compute_spans();
+    series_clear(&s_big->wepex, t0);
+    for (int i = 0; i < s_n; i++) series_put(&s_big->wepex, s_big->ts[i], s_big->span[i], s_big->va[i]);
+    series_cut(&s_big->wepex, n);
+    if (!any_finite(&s_big->wepex, 0, slots(t0, local_at(t0, 1, 0))))
+        return "EPEX Predictor: keine Preise für heute";
+
+    /* knownUntil: start of the last quarter hour with a real price. */
+    *known = 0;
+    const char *ku = find_key(b, e, "knownUntil");
+    if (ku && *ku == '"') {
+        char iso[40];
+        size_t k = 0;
+        for (ku++; ku < e && *ku != '"' && k < sizeof(iso) - 1; ku++) iso[k++] = *ku;
+        iso[k] = '\0';
+        int64_t t;
+        if (iso_to_unix(iso, &t)) *known = t + EM_SLOT_S;
+    }
+    return NULL;
+}
+
+static void epex_fetch(int64_t now, bool tok)
+{
+    pf_job_t *j  = &s_epexj;
+    int64_t   t0 = local_midnight(now - PF_ROLL_PX);
+    int64_t   t1 = local_at(t0, PF_EPEX_DAYS, 0);
+    uint16_t  n  = slots(t0, t1);
+    char      start[24], url[160], why[80];
+    time_t    tt = (time_t)t0;
+    struct tm tm;
+    gmtime_r(&tt, &tm);
+    strftime(start, sizeof(start), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    snprintf(url, sizeof(url), EPEX_URL, start, (int)((t1 - t0) / 3600));
+
+    size_t len = 0;
+    int    status = 0;
+    esp_err_t rc = https_get(&(https_req_t){ .url = url, .timeout_ms = 20000 },
+                             s_buf, PF_BUF_CAP, &len, &status);
+    j->last_try = now;
+    int64_t known = 0;
+    const char *bad = rc != ESP_OK ? http_err("EPEX Predictor", rc, status, why, sizeof(why))
+                                   : epex_parse(len, t0, n, &known);
+    if (bad) {
+        job_fail(j, status, bad);
+        return;
+    }
+    job_ok(j, now, t0, true);
+    s_big->epex       = s_big->wepex;
+    s_big->epex_known = known;
+    compose(now, tok);
+    int fin = 0;
+    for (int i = 0; i < s_big->epex.n; i++) fin += isfinite(s_big->epex.v[i]);
+    ESP_LOGI(TAG, "EPEX Predictor: %d prices, %d of %u slots, real until slot %u",
+             s_n, fin, s_big->epex.n, s_big->px.known);
+}
+
 static void mix_fetch(int64_t now)
 {
     pf_job_t *j  = &s_mixj;
@@ -863,22 +1041,35 @@ static void gen_fetch(int64_t now)
  * At 00:05 yesterday's "tomorrow" becomes today: move the published prices
  * so slot 0 is today's midnight again. The schedule re-fetches right after;
  * should that fail, the shifted prices keep the planner going. */
+static void roll_series(em_series_t *s, int64_t day)
+{
+    if (!s->n || s->t0 >= day) return;
+    int64_t k = (day - s->t0) / EM_SLOT_S;
+    uint16_t n = k >= s->n ? 0 : (uint16_t)(s->n - k);
+    if (n) memmove(s->v, s->v + k, n * sizeof(float));
+    for (int i = n; i < EM_MAX_SLOTS; i++) s->v[i] = NAN;
+    s->t0 = day;
+    s->n  = n;
+}
+
+static void roll_set(price_set_t *p, int64_t day)
+{
+    if (!p->total.n || p->total.t0 >= day) return;
+    int64_t  k  = (day - p->total.t0) / EM_SLOT_S;
+    p->known    = k >= p->known ? 0 : (uint16_t)(p->known - k);
+    roll_series(&p->total, day);
+    roll_series(&p->energy, day);
+    p->tomorrow = false;
+}
+
 static void day_roll(int64_t now)
 {
     int64_t day = local_midnight(now - PF_ROLL_PX);
+    roll_set(&s_big->firm, day);                 /* task-only parts */
+    roll_set(&s_big->ecp, day);
+    roll_series(&s_big->epex, day);
     portENTER_CRITICAL(&s_mux);
-    if (s_big->px.total.n && s_big->px.total.t0 < day) {
-        int64_t k = (day - s_big->px.total.t0) / EM_SLOT_S;
-        uint16_t n = k >= s_big->px.total.n ? 0 : (uint16_t)(s_big->px.total.n - k);
-        em_series_t *ss[2] = { &s_big->px.total, &s_big->px.energy };
-        for (int s = 0; s < 2; s++) {
-            if (n) memmove(ss[s]->v, ss[s]->v + k, n * sizeof(float));
-            for (int i = n; i < EM_MAX_SLOTS; i++) ss[s]->v[i] = NAN;
-            ss[s]->t0 = day;
-            ss[s]->n  = n;
-        }
-        s_big->px.tomorrow = false;
-    }
+    roll_set(&s_big->px, day);
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -902,8 +1093,11 @@ void price_feed_tick(int64_t now)
 
     /* One request per tick: each can block up to its timeout, and the
      * energy manager task has other work in between. */
-    enum { PF_NONE, PF_TIB, PF_EC, PF_MIX, PF_GEN } what = PF_NONE;
-    bool fpx = s_force_px, fmix = s_force_mix;
+    /* EPEX switched on or off: the published prices change without a fetch. */
+    if (s_epex_seen != s_cfg.epex_off && (s_big->firm.total.n || s_big->ecp.total.n || s_big->epex.n)) compose(now, tok);
+
+    enum { PF_NONE, PF_TIB, PF_EC, PF_EPEX, PF_MIX, PF_GEN } what = PF_NONE;
+    bool fpx = s_force_px, fmix = s_force_mix, fep = s_force_epex;
     bool ec_ok = !s_ec_last || now - s_ec_last >= PF_EC_SPACING;
     /* a generation round in progress continues without waiting 3 h */
     bool gen_go = s_gen_stage > 0 ? now >= s_genj.last_try + (s_genj.fails ? backoff_s(&s_genj) : 0)
@@ -912,12 +1106,14 @@ void price_feed_tick(int64_t now)
         what = PF_TIB;
     else if (ec_ok && ec_needed(tok, now) && now >= (fpx ? forced_due(&s_ec, now) : ec_due(&s_ec, now)))
         what = PF_EC;
+    else if (!s_cfg.epex_off && now >= (fep ? forced_due(&s_epexj, now) : epex_due(&s_epexj, now, false)))
+        what = PF_EPEX;
     else if (ec_ok && now >= (fmix ? forced_due(&s_mixj, now) : mix_due(&s_mixj, now)))
         what = PF_MIX;
     else if (ec_ok && s_gen_on && gen_go)
         what = PF_GEN;
     if (what == PF_NONE) return;
-    if (what != PF_TIB) s_ec_last = now;
+    if (what != PF_TIB && what != PF_EPEX) s_ec_last = now;
 
     s_buf = PF_BUF_ALLOC(PF_BUF_CAP);
     if (!s_buf) {
@@ -927,6 +1123,7 @@ void price_feed_tick(int64_t now)
     switch (what) {
     case PF_TIB: s_force_px = false;  tibber_fetch(now, tok);   break;
     case PF_EC:  s_force_px = false;  ec_price_fetch(now, tok); break;
+    case PF_EPEX: s_force_epex = false; epex_fetch(now, tok);  break;
     case PF_MIX: s_force_mix = false; mix_fetch(now);           break;
     case PF_GEN: gen_fetch(now);                                 break;
     default: break;
@@ -937,8 +1134,9 @@ void price_feed_tick(int64_t now)
 
 void price_feed_request(void)
 {
-    s_force_px  = true;
-    s_force_mix = true;
+    s_force_px   = true;
+    s_force_mix  = true;
+    s_force_epex = true;
 }
 
 void price_feed_get(price_set_t *out)
@@ -963,6 +1161,7 @@ void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N])
     bool tok = s_cfg.tibber_token[0] != '\0';
     portENTER_CRITICAL(&s_mux);
     j[PF_SRC_TIBBER] = s_tib; j[PF_SRC_EC_PRICE] = s_ec; j[PF_SRC_MIX] = s_mixj; j[PF_SRC_GEN] = s_genj;
+    j[PF_SRC_EPEX] = s_epexj;
     int stage = s_gen_stage;
     portEXIT_CRITICAL(&s_mux);
     for (int i = 0; i < PF_SRC_N; i++) {
@@ -977,10 +1176,12 @@ void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N])
     out[PF_SRC_MIX].used      = true;
     out[PF_SRC_GEN].used      = s_gen_on;
     out[PF_SRC_GEN].stage     = (uint8_t)stage;
+    out[PF_SRC_EPEX].used     = !s_cfg.epex_off;
     if (now >= PF_CLOCK_OK) {
         if (tok) out[PF_SRC_TIBBER].next = price_due(&j[PF_SRC_TIBBER], now);
         if (ec_needed(tok, now)) out[PF_SRC_EC_PRICE].next = ec_due(&j[PF_SRC_EC_PRICE], now);
         out[PF_SRC_MIX].next = mix_due(&j[PF_SRC_MIX], now);
+        out[PF_SRC_EPEX].next = epex_due(&j[PF_SRC_EPEX], now, s_cfg.epex_off);
         out[PF_SRC_GEN].next = stage > 0 ? j[PF_SRC_GEN].last_try + PF_EC_SPACING
                                            + (j[PF_SRC_GEN].fails ? backoff_s(&j[PF_SRC_GEN]) : 0)
                                          : gen_due(&j[PF_SRC_GEN], now);

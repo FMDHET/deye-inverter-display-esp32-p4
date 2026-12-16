@@ -196,6 +196,147 @@ static void test_feed_in_and_byd_efficiency(void)
     CHECK_F(back.feedin_ct, 11.0, 1e-6);           /* refused: unchanged */
 }
 
+
+/* A record from build 402 (EM_CFG_SIZE_V2 bytes) gets the six-day fields'
+ * defaults on load: a 3 ct margin, EPEX on, the BYD's grid charge off, no
+ * cap -- and a 0 the operator chose later stays 0. */
+static void test_the_six_day_fields(void)
+{
+    reset();
+    em_cfg_t c = base();
+    char err[100] = "";
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    em_cfg_t old;
+    em_cfg_get(&old);
+    memset((char *)&old + EM_CFG_SIZE_V2, 0, sizeof(old) - EM_CFG_SIZE_V2);
+    nvs_store_set_em_cfg(&old, EM_CFG_SIZE_V2);          /* what 402 left behind */
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_t back;
+    em_cfg_get(&back);
+    CHECK_I(back.nplanes, 2);                            /* the old part is read */
+    CHECK_I(back.v2, 1);
+    CHECK_I(back.fc_margin_ct, EM_DEF_FC_MARGIN);
+    CHECK_I(back.epex_off, 0);
+    CHECK_I(back.byd_grid, 0);
+    CHECK_I(back.byd_grid_w, EM_DEF_BYD_GRID_W);
+    CHECK_F(back.max_chg_ct, 0.0, 0);
+
+    back.fc_margin_ct = 0; back.max_chg_ct = 38.0f; back.epex_off = 1;
+    back.byd_grid = 7; back.byd_grid_w = 1500;
+    CHECK_I(em_cfg_set(&back, err, sizeof(err)), ESP_OK);
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_get(&c);
+    CHECK_I(c.fc_margin_ct, 0);                          /* chosen, not "unset" */
+    CHECK_F(c.max_chg_ct, 38.0, 1e-6);
+    CHECK_I(c.epex_off, 1);
+    CHECK_I(c.byd_grid, 1);
+    CHECK_I(c.byd_grid_w, 1500);
+
+    c.fc_margin_ct = 51;
+    CHECK(em_cfg_set(&c, err, sizeof(err)) != ESP_OK);
+    c.fc_margin_ct = 3; c.max_chg_ct = -1.0f;
+    CHECK(em_cfg_set(&c, err, sizeof(err)) != ESP_OK);
+    c.max_chg_ct = 0.0f; c.byd_grid_w = 50;
+    CHECK(em_cfg_set(&c, err, sizeof(err)) != ESP_OK);
+}
+
+/* The price thresholds per battery: off in an older record, with the Deye's
+ * charge power from the planner's; set, kept over a restart, refused out of
+ * range. A negative threshold is fine ("below 0 ct"). */
+static void test_the_price_thresholds(void)
+{
+    reset();
+    em_cfg_t c = base();
+    c.charge_kw = 18.0f;
+    char err[100] = "";
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    em_cfg_t old;
+    em_cfg_get(&old);
+    memset((char *)&old + EM_CFG_SIZE_V3, 0, sizeof(old) - EM_CFG_SIZE_V3);
+    nvs_store_set_em_cfg(&old, EM_CFG_SIZE_V3);          /* what 405 left behind */
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_t back;
+    em_cfg_get(&back);
+    CHECK_I(back.v3, 1);
+    CHECK_I(back.thr_on[EM_THR_DEYE], 0);
+    CHECK_I(back.thr_on[EM_THR_BYD], 0);
+    CHECK_I(back.thr_w[EM_THR_DEYE], 18000);
+    CHECK_I(back.thr_w[EM_THR_BYD], EM_DEF_BYD_GRID_W);
+    CHECK_I(back.thr_soc[EM_THR_DEYE], 100);
+    CHECK_I(back.v2, 1);                                 /* the 405 fields stay */
+
+    back.thr_on[EM_THR_DEYE] = 1; back.thr_ct[EM_THR_DEYE] = 30.0f;
+    back.thr_w[EM_THR_DEYE] = 9000; back.thr_soc[EM_THR_DEYE] = 90;
+    back.thr_on[EM_THR_BYD] = 1;  back.thr_ct[EM_THR_BYD] = -0.5f;
+    CHECK_I(em_cfg_set(&back, err, sizeof(err)), ESP_OK);
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_get(&c);
+    CHECK_I(c.thr_on[EM_THR_DEYE], 1);
+    CHECK_F(c.thr_ct[EM_THR_DEYE], 30.0, 1e-6);
+    CHECK_I(c.thr_w[EM_THR_DEYE], 9000);
+    CHECK_I(c.thr_soc[EM_THR_DEYE], 90);
+    CHECK_F(c.thr_ct[EM_THR_BYD], -0.5, 1e-6);
+
+    em_cfg_t bad = c;
+    bad.thr_ct[EM_THR_BYD] = NAN;
+    CHECK(em_cfg_set(&bad, err, sizeof(err)) != ESP_OK);
+    bad = c; bad.thr_ct[EM_THR_DEYE] = -101.0f;
+    CHECK(em_cfg_set(&bad, err, sizeof(err)) != ESP_OK);
+    bad = c; bad.thr_soc[EM_THR_BYD] = 5;
+    CHECK(em_cfg_set(&bad, err, sizeof(err)) != ESP_OK);
+    bad = c; bad.thr_w[EM_THR_DEYE] = 100;               /* Deye: at least 250 W */
+    CHECK(em_cfg_set(&bad, err, sizeof(err)) != ESP_OK);
+    bad = c; bad.thr_w[EM_THR_BYD] = 12000;              /* BYD: at most 10 kW */
+    CHECK(em_cfg_set(&bad, err, sizeof(err)) != ESP_OK);
+    em_cfg_get(&back);
+    CHECK_I(back.thr_w[EM_THR_DEYE], 9000);              /* refused: unchanged */
+}
+
+/* Price and cycles per battery: the wear per kWh is price / (capacity x
+ * cycles); with both set it is the Deye's wear in the planner, else the
+ * value by hand. A record from before has them 0 = not set. */
+static void test_the_battery_prices(void)
+{
+    reset();
+    em_cfg_t c = base();                                 /* Deye 30 kWh, BYD 7.7 kWh, wear 2 ct */
+    char err[100] = "";
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    em_cfg_t old;
+    em_cfg_get(&old);
+    nvs_store_set_em_cfg(&old, EM_CFG_SIZE_V4);
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_get(&c);
+    CHECK_F(c.inv_eur[EM_THR_DEYE], 0.0, 0);
+    CHECK_I(c.cycles[EM_THR_BYD], 0);
+    CHECK(isnan(em_cfg_wear_ct(&c, EM_THR_DEYE)));
+    CHECK_F(em_cfg_deye_wear_ct(&c), 2.0, 1e-6);         /* by hand */
+
+    c.inv_eur[EM_THR_BYD] = 7000.0f; c.cycles[EM_THR_BYD] = 6000;
+    c.inv_eur[EM_THR_DEYE] = 9000.0f; c.cycles[EM_THR_DEYE] = 6000;
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_get(&c);
+    CHECK_F(em_cfg_wear_ct(&c, EM_THR_BYD), 700000.0 / (7.7 * 6000.0), 1e-3);   /* 15.15 ct */
+    CHECK_F(em_cfg_wear_ct(&c, EM_THR_DEYE), 5.0, 1e-4);                        /* 900000 / 180000 */
+    CHECK_F(em_cfg_deye_wear_ct(&c), 5.0, 1e-4);         /* replaces the 2 ct by hand */
+    CHECK_F(c.cycle_cost_ct, 2.0, 1e-6);                 /* which is kept */
+
+    c.deye_kwh = 0.0f;                                   /* no capacity: not computable */
+    CHECK(isnan(em_cfg_wear_ct(&c, EM_THR_DEYE)));
+    em_cfg_get(&c);
+    c.cycles[EM_THR_DEYE] = 50001;
+    CHECK(em_cfg_set(&c, err, sizeof(err)) != ESP_OK);
+    em_cfg_get(&c);
+    c.inv_eur[EM_THR_BYD] = -1.0f;
+    CHECK(em_cfg_set(&c, err, sizeof(err)) != ESP_OK);
+}
+
 int main(void)
 {
     RUN(test_a_good_record_is_stored_and_loaded);
@@ -206,5 +347,8 @@ int main(void)
     RUN(test_defaults_for_an_old_record);
     RUN(test_a_failed_write_keeps_the_old_settings);
     RUN(test_feed_in_and_byd_efficiency);
+    RUN(test_the_six_day_fields);
+    RUN(test_the_price_thresholds);
+    RUN(test_the_battery_prices);
     return t_report("em_cfg");
 }

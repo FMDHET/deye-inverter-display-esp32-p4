@@ -11,6 +11,14 @@
  *                        the last good Tibber answer (20 ct before there was
  *                        one). Energy-Charts rate-limits hard: fetched rarely.
  *   Energy-Charts mix    renewable / solar / wind share forecast, today.
+ *   EPEX Predictor       exchange price for six days from today's midnight:
+ *                        the real day-ahead prices as far as they are out
+ *                        (knownUntil), a forecast after that. It continues
+ *                        the prices above where they end -- it never replaces
+ *                        a Tibber or Energy-Charts price. End price as for
+ *                        Energy-Charts: exchange * 1.19 + the learned offset.
+ *                        epexpredictor.batzill.com, free on fair use, data
+ *                        CC BY 4.0 (Energy-Charts, ENTSO-E, Open-Meteo).
  *
  * Every series is aligned to local midnight of today (em_types.h). No task of
  * its own: the energy manager task calls price_feed_tick(), which does the
@@ -23,10 +31,14 @@
 typedef struct {
     em_series_t total;      /* ct/kWh end price, NAN unknown          */
     em_series_t energy;     /* ct/kWh exchange part, NAN unknown      */
-    char        src[16];    /* "tibber", "energy-charts" or ""        */
+    char        src[16];    /* "tibber", "energy-charts", "epex" or "" */
     int64_t     fetched;    /* unix time of the last good fetch, 0    */
     bool        tomorrow;   /* prices for tomorrow are in             */
     char        err[80];    /* last error, German, "" = none          */
+    /* Slots [0, known) carry real prices (the day-ahead auction's); from
+     * `known` to total.n they are the EPEX Predictor's forecast. */
+    uint16_t    known;
+    int64_t     fc_fetched; /* last good forecast fetch, 0 = none     */
 } price_set_t;
 
 typedef struct {
@@ -53,7 +65,7 @@ void price_feed_get(price_set_t *out);
 void price_feed_get_mix(grid_mix_t *out);
 
 /* State of each source, for the web page ("is it reachable?"). */
-enum { PF_SRC_TIBBER, PF_SRC_EC_PRICE, PF_SRC_MIX, PF_SRC_GEN, PF_SRC_N };
+enum { PF_SRC_TIBBER, PF_SRC_EC_PRICE, PF_SRC_MIX, PF_SRC_GEN, PF_SRC_EPEX, PF_SRC_N };
 typedef struct {
     bool    used;       /* false: not asked at all (no token, not needed as fallback) */
     int64_t last_try;   /* last attempt, 0 = never                                   */

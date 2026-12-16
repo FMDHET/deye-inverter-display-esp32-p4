@@ -1,4 +1,5 @@
 #include "https_get.h"
+#include "sock_census.h"
 
 #include <string.h>
 
@@ -118,6 +119,7 @@ esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, i
             ESP_LOGW(TAG, "%.48s... -> HTTP %d, %u bytes (%s)", rq->url, st, (unsigned)got, esp_err_to_name(e));
     } else {
         ESP_LOGW(TAG, "%.48s... -> no connection (%s)", rq->url, esp_err_to_name(e));
+        if (e == ESP_ERR_HTTP_CONNECT) sock_census_log("HTTPS connect failed");
     }
     esp_http_client_close(c);
     esp_http_client_cleanup(c);

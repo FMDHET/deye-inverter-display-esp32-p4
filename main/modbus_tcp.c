@@ -8,11 +8,14 @@
 #include "sls_guard.h"
 #include "energy_ctr.h"
 #include "byd_energy.h"
+#include "mb_trace.h"
+#include "sock_census.h"
 
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <sys/time.h>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -51,6 +54,13 @@ static const char *TAG = "modbus";
 /* Energy counters: 72/73 = total import, 74/75 = total export, int32 x0.01 kWh. */
 #define ELTAKO_EN_ADDR   0x0048
 #define ELTAKO_EN_COUNT  4
+/* Phases and total in ONE read, registers 0..53. The ZGW turns every request
+ * into its own RS485 transaction and answers many of them only after 1-2 s
+ * (trace of 2026-12-16: 473 requests, none lost, 318 slower than 500 ms), so
+ * two reads per round was half the load for nothing -- and the total and the
+ * phases came from two different moments. A meter that refuses the long block
+ * (Modbus exception) is read the old way from then on, see s_el_split. */
+#define ELTAKO_ALL_COUNT (SDM630_PTOT_ADDR + 2)
 
 static modbus_tcp_status_t s_st;
 static portMUX_TYPE        s_mux    = portMUX_INITIALIZER_UNLOCKED;
@@ -91,17 +101,20 @@ typedef struct {
     uint16_t mppt_off;    /* MPPT model 160 data offset (0 = none)        */
     uint16_t mppt_len;
     uint16_t mppt_pv;     /* modules that are PV (sunspec_mppt.h), bit i  */
-    uint16_t meter_off;   /* meter model 201-204 data offset (0 = none)   */
+    uint16_t meter_off;   /* meter model data offset (0 = none)           */
+    uint8_t  meter_float; /* 0 = int model 201-204, 1 = float 211-214     */
 } ss_cache_t;
 static ss_cache_t s_ss[MB_MAX_DEVICES];
+static bool       s_el_split[MB_MAX_DEVICES];   /* Eltako: block read refused */
 
-/* Per-device phase snapshot, filled by the Eltako branch of poll_device().
- * s_ph_ms is the ms timestamp of the last successful per-phase read; the GRID
- * device's index is cached separately so the control path (SDM630 emulation)
- * can fetch it without walking the list under the lock. */
+/* Per-device phase snapshot, filled by poll_device() (Eltako, Fronius meter,
+ * Fronius inverter). s_ph_ms is the ms timestamp of the last successful
+ * per-phase read. s_grid_idx is the slot of the ACTIVE grid meter (the one
+ * that steers, see modbus_tcp_grid_slot), cached so the control path can use
+ * it without walking the list under the lock. */
 static mb_phases_t s_ph[MB_MAX_DEVICES];
 static uint32_t    s_ph_ms[MB_MAX_DEVICES];
-static int         s_ph_grid_idx = -1;   /* slot of the GRID meter, -1 = none */
+static int         s_grid_idx = -1;      /* active GRID meter slot, -1 = none */
 
 /* Per-device energy counters (Eltako), raw in 0.01 kWh (energy_ctr.h).
  * `try_ms` = last attempt, paces the reads to MB_ENERGY_POLL_MS. */
@@ -224,23 +237,30 @@ _Static_assert(offsetof(mb_dev_cfg_t, name) == MB_CFG_V4_SIZE, "devs4 prefix");
 
 /* connect_ms bounds the TCP handshake (a slow datalogger needs more grace than
  * a single read), io_ms bounds each subsequent read/write. */
-static int connect_timeout(const char *ip, uint16_t port, int connect_ms, int io_ms)
+/* Connect with a bounded handshake. On failure `why` says what went wrong,
+ * for the trace: MBT_NO_SOCKET (socket() refused -- the lwIP pool is full) or
+ * MBT_CONN_FAIL, with the errno (ETIMEDOUT: no handshake in time). */
+typedef struct { uint8_t res; int16_t err; } conn_why_t;
+
+static int connect_timeout_why(const char *ip, uint16_t port, int connect_ms, int io_ms,
+                               conn_why_t *why)
 {
+    why->res = MBT_CONN_FAIL; why->err = 0;
     int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s < 0) return -1;
+    if (s < 0) { why->res = MBT_NO_SOCKET; why->err = (int16_t)errno; return -1; }
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
-    if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) { close(s); return -1; }
+    if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) { why->err = EINVAL; close(s); return -1; }
     int fl = fcntl(s, F_GETFL, 0);
     fcntl(s, F_SETFL, fl | O_NONBLOCK);
     int r = connect(s, (struct sockaddr *)&a, sizeof(a));
-    if (r < 0 && errno != EINPROGRESS) { close(s); return -1; }
+    if (r < 0 && errno != EINPROGRESS) { why->err = (int16_t)errno; close(s); return -1; }
     if (r < 0) {
         fd_set w; FD_ZERO(&w); FD_SET(s, &w);
         struct timeval tv = { .tv_sec = connect_ms / 1000, .tv_usec = (connect_ms % 1000) * 1000 };
-        if (select(s + 1, NULL, &w, NULL, &tv) <= 0) { close(s); return -1; }
+        if (select(s + 1, NULL, &w, NULL, &tv) <= 0) { why->err = ETIMEDOUT; close(s); return -1; }
         int err = 0; socklen_t el = sizeof(err);
         getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el);
-        if (err) { close(s); return -1; }
+        if (err) { why->err = (int16_t)err; close(s); return -1; }
     }
     fcntl(s, F_SETFL, fl);
     struct timeval to = { .tv_sec = io_ms / 1000, .tv_usec = (io_ms % 1000) * 1000 };
@@ -255,15 +275,66 @@ static int connect_timeout(const char *ip, uint16_t port, int connect_ms, int io
     return s;
 }
 
-static int recv_all(int s, uint8_t *buf, int n)
+/* 0 = all n bytes, else the trace result (MBT_PEER_CLOSED, MBT_TIMEOUT for
+ * SO_RCVTIMEO running out, MBT_IO_ERR) with the errno in *err. */
+static int recv_all(int s, uint8_t *buf, int n, int16_t *err, int *got_out)
 {
     int got = 0;
+    if (got_out) *got_out = 0;
     while (got < n) {
         int r = recv(s, buf + got, n - got, 0);
-        if (r <= 0) return -1;
+        if (r == 0) return MBT_PEER_CLOSED;
+        if (r < 0) {
+            *err = (int16_t)errno;
+            return (errno == EAGAIN || errno == EWOULDBLOCK) ? MBT_TIMEOUT : MBT_IO_ERR;
+        }
         got += r;
+        if (got_out) *got_out = got;
     }
     return 0;
+}
+
+/* The poll sockets (defined with the workers below) and, per socket owner,
+ * the device whose poll is running on it -- so a trace record of mb_read()
+ * names the device even where several share one IP (Fronius unit 1 + 240). */
+static int     s_sk[MB_MAX_DEVICES];
+static uint8_t s_cur_dev[MB_MAX_DEVICES];
+/* Whether the last failed read on an owner's socket left the STREAM intact:
+ * a Modbus exception, an answer of the wrong size, or a timeout in which not
+ * one byte of the answer arrived. Then the connection is as good as before
+ * and the next request can go out on it -- a late answer carries the old
+ * transaction id and is stepped over (mb_read_raw). Anything else (half a
+ * frame, a closed or broken socket) means reconnect. */
+static bool    s_stream_ok[MB_MAX_DEVICES];
+
+static int owner_of(int sock)
+{
+    for (int i = 0; i < MB_MAX_DEVICES; i++)
+        if (s_sk[i] == sock && sock >= 0) return i;
+    return -1;
+}
+
+static uint8_t trace_dev_of(int sock)
+{
+    for (int i = 0; i < MB_MAX_DEVICES; i++)
+        if (s_sk[i] == sock && sock >= 0) return s_cur_dev[i];
+    return MBT_NO_DEV;
+}
+
+static int64_t wall_ms_now(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    if (tv.tv_sec < 1700000000) return 0;            /* clock not set yet */
+    return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+static void trace_fill_time(mbt_rec_t *t, int64_t t0_us, int64_t wall0)
+{
+    int64_t d = (esp_timer_get_time() - t0_us) / 1000;
+    t->up_ms   = (uint32_t)(t0_us / 1000);
+    t->wall_ms = wall0;
+    t->dur_ms  = (uint16_t)(d > 65535 ? 65535 : d);
 }
 
 /* Transaction id for the next request. Shared by all poll workers, which is
@@ -293,45 +364,117 @@ static uint16_t next_tid(void)
  * Now the id counts up and is verified together with the unit id, and framing
  * follows the MBAP length field instead of an assumed size -- so a frame that
  * is not ours can be read to its end and dropped, and the next one examined. */
-static int mb_read(int s, uint8_t unit, uint8_t fc,
-                   uint16_t addr, uint16_t count, uint16_t *out)
+static int mb_read_raw(int s, uint8_t unit, uint8_t fc,
+                       uint16_t addr, uint16_t count, uint16_t *out, mbt_rec_t *t,
+                       bool *clean)
 {
-    if (count == 0 || count > MB_TCP_MAX_REGS) return -3;
+    *clean = false;
+    if (count == 0 || count > MB_TCP_MAX_REGS) { t->res = MBT_BAD_LEN; return -3; }
 
     uint16_t tid = next_tid();
+    t->tid = tid;
     uint8_t req[12] = {
         (uint8_t)(tid >> 8), (uint8_t)tid, 0x00, 0x00, 0x00, 0x06, unit, fc,
         (uint8_t)(addr >> 8), (uint8_t)addr,
         (uint8_t)(count >> 8), (uint8_t)count,
     };
-    if (send(s, req, sizeof(req), 0) != (int)sizeof(req)) return -1;
+    if (send(s, req, sizeof(req), 0) != (int)sizeof(req)) {
+        t->res = MBT_SEND_FAIL; t->err = (int16_t)errno;
+        return -1;
+    }
 
     for (int attempt = 0; attempt < MB_TCP_RESYNC; attempt++) {
         uint8_t h[8];                       /* MBAP (7) + function code */
-        if (recv_all(s, h, sizeof(h)) < 0) return -1;
+        int got = 0;
+        int rr = recv_all(s, h, sizeof(h), &t->err, &got);
+        if (rr) {
+            t->res = (uint8_t)rr;
+            *clean = (rr == MBT_TIMEOUT && got == 0);   /* silence, not half a frame */
+            return -1;
+        }
 
         /* Protocol id must be 0; the length field covers unit + PDU. Anything
          * else is not Modbus-TCP -- the stream is lost, let the caller
          * reconnect rather than hunt for a frame boundary. */
-        if (h[2] || h[3]) return -4;
+        if (h[2] || h[3]) { t->res = MBT_BAD_FRAME; return -4; }
         int plen = (h[4] << 8) | h[5];
-        if (plen < 2 || plen > 2 + MB_TCP_MAX_REGS * 2) return -4;
+        if (plen < 2 || plen > 2 + MB_TCP_MAX_REGS * 2) { t->res = MBT_BAD_FRAME; return -4; }
 
         int body = plen - 2;                /* bytes following the function code */
         uint8_t d[1 + MB_TCP_MAX_REGS * 2];
-        if (body > 0 && recv_all(s, d, body) < 0) return -1;
+        if (body > 0 && (rr = recv_all(s, d, body, &t->err, NULL)) != 0) { t->res = (uint8_t)rr; return -1; }
 
         /* Not the answer to THIS request: fully consumed above, so drop it and
          * look at the next frame instead of mistaking it for ours. */
-        if (((h[0] << 8) | h[1]) != tid || h[6] != unit) continue;
+        if (((h[0] << 8) | h[1]) != tid || h[6] != unit) { t->skipped++; continue; }
 
-        if (h[7] != fc) return -2;          /* exception, or a different function */
-        if (body != 1 + count * 2 || d[0] != count * 2) return -3;
+        if (h[7] != fc) {                   /* exception, or a different function */
+            t->res = MBT_EXCEPTION;
+            t->exc = (h[7] == (fc | 0x80) && body >= 1) ? d[0] : 0;
+            *clean = true;                  /* a whole frame, just not data */
+            return -2;
+        }
+        if (body != 1 + count * 2 || d[0] != count * 2) { t->res = MBT_BAD_LEN; *clean = true; return -3; }
         for (int i = 0; i < count; i++)
             out[i] = (uint16_t)((d[1 + i * 2] << 8) | d[2 + i * 2]);
+        t->res = MBT_OK;
         return 0;
     }
+    t->res = MBT_FOREIGN;
     return -5;                              /* too many foreign frames */
+}
+
+/* mb_read_raw() plus a trace record (mb_trace.h) of what happened. */
+static int mb_read(int s, uint8_t unit, uint8_t fc,
+                   uint16_t addr, uint16_t count, uint16_t *out)
+{
+    mbt_rec_t t = { .kind = MBT_READ, .unit = unit, .fc = fc, .addr = addr, .count = count };
+    int64_t wall0 = wall_ms_now();
+    int64_t t0 = esp_timer_get_time();
+    bool clean = false;
+    int r = mb_read_raw(s, unit, fc, addr, count, out, &t, &clean);
+    int own = owner_of(s);
+    if (own >= 0) s_stream_ok[own] = (r == 0) || clean;
+    trace_fill_time(&t, t0, wall0);
+    t.dev = trace_dev_of(s);
+    mbt_record(&t);                          /* drops MBT_NO_DEV itself */
+    return r;
+}
+
+/* Open / drop the socket of owner slot `slot`, with a trace record each. */
+static int sk_connect(int slot, const char *ip, uint16_t port, int connect_ms, int io_ms)
+{
+    conn_why_t why;
+    int64_t wall0 = wall_ms_now();
+    int64_t t0 = esp_timer_get_time();
+    int sk = connect_timeout_why(ip, port, connect_ms, io_ms, &why);
+    mbt_rec_t t = { .kind = MBT_CONNECT, .dev = (uint8_t)slot,
+                    .res = sk >= 0 ? MBT_OK : why.res, .err = sk >= 0 ? 0 : why.err };
+    trace_fill_time(&t, t0, wall0);
+    mbt_record(&t);
+    if (t.res == MBT_NO_SOCKET) sock_census_log("Modbus connect: no free socket");
+    /* The worker retries every 3 s while a device is away: say it the first
+     * time and then once a minute, the trace has every attempt. */
+    static uint16_t fails[MB_MAX_DEVICES];
+    if (sk >= 0) {
+        if (fails[slot] > 1)
+            ESP_LOGI(TAG, "connect %s:%u ok after %u failed attempts", ip, port, fails[slot]);
+        fails[slot] = 0;
+    } else if (fails[slot]++ % 20 == 0) {
+        ESP_LOGW(TAG, "connect %s:%u failed (%s, errno %d)%s", ip, port,
+                 mbt_res_name(t.res), why.err, fails[slot] > 1 ? ", still" : "");
+    }
+    return sk;
+}
+
+static void sk_close(int slot, uint8_t reason)
+{
+    if (s_sk[slot] < 0) return;
+    close(s_sk[slot]);
+    s_sk[slot] = -1;
+    mbt_rec_t t = { .kind = MBT_CLOSE, .dev = (uint8_t)slot, .res = MBT_OK, .reason = reason,
+                    .up_ms = (uint32_t)(esp_timer_get_time() / 1000), .wall_ms = wall_ms_now() };
+    mbt_record(&t);
 }
 
 static float words_to_f32(uint16_t hi, uint16_t lo)
@@ -381,21 +524,6 @@ static uint16_t sunspec_base(int s, uint8_t u)
     return 0xFFFF;
 }
 
-/* Walk the model list, return the DATA offset of model `id` (0 if absent). */
-static uint16_t sunspec_model(int s, uint8_t u, uint16_t base, uint16_t id, uint16_t *len)
-{
-    uint16_t off = base + 2;
-    for (int n = 0; n < 32; n++) {
-        uint16_t h[2];
-        if (mb_read(s, u, MB_FC03, off, 2, h)) return 0;
-        if (h[0] == 0xFFFF) return 0;
-        if (h[0] == id) { if (len) *len = h[1]; return off + 2; }
-        if (h[1] == 0) return 0;
-        off += 2 + h[1];
-    }
-    return 0;
-}
-
 /* Discover the SunSpec layout ONCE and cache the model offsets. This is the
  * expensive part (walks the model list); steady-state polls reuse the cache. */
 static void sunspec_discover(int s, uint8_t u, ss_cache_t *c)
@@ -404,18 +532,30 @@ static void sunspec_discover(int s, uint8_t u, ss_cache_t *c)
     c->base = sunspec_base(s, u);
     if (c->base == 0xFFFF) return;            /* no SunSpec -> retry next poll */
 
-    uint16_t len;
-    for (uint16_t id = 101; id <= 103 && !c->inv_off; id++) {
-        uint16_t off = sunspec_model(s, u, c->base, id, &len);
-        if (off) { c->inv_off = off; c->inv_float = 0; }   /* int W@12, SF@13 */
+    /* ONE walk over the model list, picking up everything of interest. It
+     * used to be walked once per wanted model id -- 15 walks, ~30 reads of
+     * ~0.7 s each on a Fronius: after every reconfiguration the Smart Meter
+     * was not read for 18 s, and the Deye was bridged with 0 W that long
+     * (2026-12-16). A transport error aborts: no half-known layout. */
+    uint16_t len = 0, mppt_off = 0, mppt_l = 0;
+    uint16_t off = c->base + 2;
+    for (int n = 0; n < 32; n++) {
+        uint16_t h[2];
+        if (mb_read(s, u, MB_FC03, off, 2, h)) return;       /* retry next poll */
+        uint16_t id = h[0], l = h[1], data = off + 2;
+        if (id == 0xFFFF || l == 0) break;
+        if (id >= 101 && id <= 103 && !c->inv_off)      { c->inv_off = data; c->inv_float = 0; }  /* int W@12, SF@13 */
+        else if (id >= 111 && id <= 113 && !c->inv_off) { c->inv_off = data; c->inv_float = 1; }  /* float W@20       */
+        else if (id == 124 && l >= 21)                  { c->soc_off = data; }                   /* storage / hybrid */
+        else if (id == 160 && l >= 8)                   { mppt_off = data; mppt_l = l; }
+        else if (id >= 201 && id <= 204 && l >= 21 && !c->meter_off) { c->meter_off = data; c->meter_float = 0; }
+        /* The Fronius Datamanager offers the meter as int+SF OR as float, as
+         * set in its Modbus settings ("Sunspec Model Type") -- the same switch
+         * that turns the inverter models into 111-113. */
+        else if (id >= 211 && id <= 214 && l >= 34 && !c->meter_off) { c->meter_off = data; c->meter_float = 1; }
+        off += 2 + l;
     }
-    for (uint16_t id = 111; id <= 113 && !c->inv_off; id++) {
-        uint16_t off = sunspec_model(s, u, c->base, id, &len);
-        if (off) { c->inv_off = off; c->inv_float = 1; }   /* float W@20       */
-    }
-    uint16_t soc_off = sunspec_model(s, u, c->base, 124, &len);
-    if (soc_off && len >= 21) c->soc_off = soc_off;        /* storage / hybrid */
-    uint16_t mppt_off = sunspec_model(s, u, c->base, 160, &len);
+    len = mppt_l;
     if (mppt_off && len >= 8) {
         c->mppt_off = mppt_off; c->mppt_len = len;
         /* Which modules are PV: a hybrid reports its battery DC port here
@@ -442,10 +582,6 @@ static void sunspec_discover(int s, uint8_t u, ss_cache_t *c)
                 }
             }
         }
-    }
-    for (uint16_t id = 201; id <= 204 && !c->meter_off; id++) {
-        uint16_t off = sunspec_model(s, u, c->base, id, &len);
-        if (off) c->meter_off = off;
     }
     c->done = true;
 }
@@ -510,13 +646,59 @@ static int ss_ac_w(int s, uint8_t u, const ss_cache_t *c, float *out)
     return 0;
 }
 
-/* Meter total real power (W) from the cached model offset (W@16, W_SF@20). */
-static int ss_meter_w(int s, uint8_t u, const ss_cache_t *c, float *out)
+/* SunSpec meter (Fronius Smart Meter): total real power plus the phase block,
+ * in ONE read from the start of the model. + = import, as the meter counts.
+ *   int   201-204: AphA..C @1..3, A_SF @4, PhVphA..C @6..8, V_SF @13,
+ *                  W @16, WphA..C @17..19, W_SF @20                 (21 regs)
+ *   float 211-214: AphA..C @2,4,6, PhVphA..C @10,12,14,
+ *                  W @26, WphA..C @28,30,32                         (34 regs)
+ * The total is what steers and must be there; the phases are a bonus: an
+ * unimplemented phase register (0x8000 / NaN, e.g. a single-phase model 201)
+ * leaves sn->valid false and the emulation splits the total evenly. */
+static int ss_meter_read(int s, uint8_t u, const ss_cache_t *c, float *out, mb_phases_t *sn)
 {
     if (!c->meter_off) return -2;
-    uint16_t w5[5];
-    if (mb_read(s, u, MB_FC03, c->meter_off + 16, 5, w5)) return -1;
-    *out = apply_sf((float)(int16_t)w5[0], (int16_t)w5[4]);
+    float w, p[3], i[3], v[3];
+    bool ph_ok = true;
+
+    if (!c->meter_float) {
+        uint16_t r[21];
+        if (mb_read(s, u, MB_FC03, c->meter_off, 21, r)) return -1;
+        if (r[16] == 0x8000 || r[20] == 0x8000) return -1;   /* no total: unusable */
+        int16_t a_sf = (int16_t)r[4], v_sf = (int16_t)r[13], w_sf = (int16_t)r[20];
+        w = apply_sf((float)(int16_t)r[16], w_sf);
+        for (int k = 0; k < 3; k++) {
+            /* All int16 in the meter models; 0x8000 = not implemented. */
+            if (r[1 + k] == 0x8000 || r[6 + k] == 0x8000 || r[17 + k] == 0x8000 ||
+                r[4] == 0x8000 || r[13] == 0x8000) { ph_ok = false; break; }
+            i[k] = apply_sf((float)(int16_t)r[1 + k], a_sf);
+            v[k] = apply_sf((float)(int16_t)r[6 + k], v_sf);
+            p[k] = apply_sf((float)(int16_t)r[17 + k], w_sf);
+        }
+    } else {
+        uint16_t r[34];
+        if (mb_read(s, u, MB_FC03, c->meter_off, 34, r)) return -1;
+        w = words_to_f32(r[26], r[27]);
+        if (!isfinite(w)) return -1;
+        for (int k = 0; k < 3; k++) {
+            i[k] = words_to_f32(r[2 + k * 2],  r[3 + k * 2]);
+            v[k] = words_to_f32(r[10 + k * 2], r[11 + k * 2]);
+            p[k] = words_to_f32(r[28 + k * 2], r[29 + k * 2]);
+            if (!isfinite(i[k]) || !isfinite(v[k]) || !isfinite(p[k])) { ph_ok = false; break; }
+        }
+    }
+    *out = w;
+
+    sn->valid = false;
+    if (ph_ok) {
+        for (int k = 0; k < 3; k++)
+            if (!plausible_w(p[k]) || !isfinite(i[k]) || !isfinite(v[k]) || v[k] < 0) ph_ok = false;
+    }
+    if (ph_ok) {
+        sn->valid = true;
+        sn->p_total = w;
+        for (int k = 0; k < 3; k++) { sn->v[k] = v[k]; sn->i[k] = fabsf(i[k]); sn->p[k] = p[k]; }
+    }
     return 0;
 }
 
@@ -677,22 +859,52 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
         }
         /* meter roles */
         float w = 0;
-        if (ss_meter_w(s, d->slave, c, &w)) { c->done = false; return -1; }
+        mb_phases_t sn = {0};
+        if (ss_meter_read(s, d->slave, c, &w, &sn)) { c->done = false; return -1; }
         if (!plausible_w(w)) {
             ESP_LOGW(TAG, "dev%d: implausible Fronius meter %.0f W -- discarded", idx, w);
             return -1;
         }
-        if (d->invert) w = -w;              /* meter wired the other way round */
+        if (d->invert) {                    /* meter wired the other way round */
+            w = -w;
+            for (int k = 0; k < 3; k++) sn.p[k] = -sn.p[k];
+            sn.p_total = w;
+        }
+        /* Same read as the total, so the phases are exactly as fresh; a phase
+         * block that did not decode leaves the old snapshot to age out. */
+        if (sn.valid) {
+            portENTER_CRITICAL(&s_mux);
+            s_ph[idx]    = sn;
+            s_ph_ms[idx] = (uint32_t)(esp_timer_get_time() / 1000);
+            portEXIT_CRITICAL(&s_mux);
+        }
         if (d->role == MB_ROLE_GRID) { a->netz = w; a->netz_v = true; *o_w = w; }
         else                         { a->pv += w; a->pv_v = true; *o_pv = w; }
         return 0;
     }
     case MB_MFR_ELTAKO: {
-        uint16_t r[2];
-        if (mb_read(s, d->slave, MB_FC04, SDM630_PTOT_ADDR, 2, r)) return -1;
-        /* Eltako DSZ15/DSZ16: total active power is a signed int32 in watts
-         * (reg 52, high word first), + = import / - = export. Decoding it as a
-         * float32 (SDM630 convention) yields nan on export. */
+        /* r[0..1] = total active power, signed int32 in watts (reg 52, high
+         * word first), + = import / - = export. Decoding it as a float32
+         * (SDM630 convention) yields nan on export. ph[] = the phase block. */
+        uint16_t all[ELTAKO_ALL_COUNT];
+        const uint16_t *r = NULL, *ph = NULL;
+        if (!s_el_split[idx]) {
+            int rc = mb_read(s, d->slave, MB_FC04, ELTAKO_PH_ADDR, ELTAKO_ALL_COUNT, all);
+            if (rc == 0) {
+                ph = all; r = all + SDM630_PTOT_ADDR;
+            } else if (rc == -2 || rc == -3) {       /* exception / odd length */
+                s_el_split[idx] = true;
+                ESP_LOGW(TAG, "dev%d: Eltako refuses registers 0..%d in one read -- "
+                              "reading total and phases separately", idx, ELTAKO_ALL_COUNT - 1);
+            } else {
+                return -1;
+            }
+        }
+        uint16_t r2[2], ph2[ELTAKO_PH_COUNT];
+        if (!r) {
+            if (mb_read(s, d->slave, MB_FC04, SDM630_PTOT_ADDR, 2, r2)) return -1;
+            r = r2;
+        }
         float w = (float)words_to_i32(r[0], r[1]);
         if (!plausible_w(w)) {
             ESP_LOGW(TAG, "dev%d: implausible Eltako %.0f W -- discarded", idx, w);
@@ -706,13 +918,13 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
         w *= sgn;
 
         /* Per-phase block (U/I/P L1..L3) for the /meter page and for forwarding
-         * the REAL phase split to the Deye. A second read on the control-
-         * critical grid path, so it must never be able to fail the poll: the
-         * total above is what steers the inverter and is already in hand. On a
-         * read error or an implausible phase we simply leave the snapshot
-         * untouched -- it ages out on its own. */
-        uint16_t ph[ELTAKO_PH_COUNT];
-        if (mb_read(s, d->slave, MB_FC04, ELTAKO_PH_ADDR, ELTAKO_PH_COUNT, ph) == 0) {
+         * the REAL phase split to the Deye. Where it is a second read it must
+         * never be able to fail the poll: the total above is what steers the
+         * inverter and is already in hand. On a read error or an implausible
+         * phase we simply leave the snapshot untouched -- it ages out. */
+        if (!ph && mb_read(s, d->slave, MB_FC04, ELTAKO_PH_ADDR, ELTAKO_PH_COUNT, ph2) == 0)
+            ph = ph2;
+        if (ph) {
             mb_phases_t sn = { .valid = true, .p_total = w };
             bool ok = true;
             for (int k = 0; k < 3; k++) {
@@ -805,13 +1017,13 @@ static void reconfigure_apply(void)
     mb_dev_cfg_t tmp[MB_MAX_DEVICES];
     int cnt = load_cfg_into(tmp);                  /* NVS I/O -- no lock held */
 
-    bool has_grid = false;
-    int  grid_idx = -1;
-    for (int i = 0; i < cnt; i++)
-        if (tmp[i].enabled && tmp[i].role == MB_ROLE_GRID) {
-            has_grid = true;
-            if (grid_idx < 0) grid_idx = i;      /* first grid meter wins */
-        }
+    /* The active grid meter: the one flagged `ctrl`, else the first one. */
+    int  grid_idx = mb_active_grid(tmp, cnt);
+    bool has_grid = grid_idx >= 0;
+    if (grid_idx >= 0)
+        ESP_LOGI(TAG, "grid meter steering the Deye: slot %d (%s, %s id%u)", grid_idx,
+                 tmp[grid_idx].name[0] ? tmp[grid_idx].name : modbus_tcp_mfr_name(tmp[grid_idx].mfr),
+                 tmp[grid_idx].ip, tmp[grid_idx].slave);
 
     portENTER_CRITICAL(&s_mux);
     memcpy(s_devs, tmp, sizeof(s_devs));
@@ -821,10 +1033,11 @@ static void reconfigure_apply(void)
     memset(s_last_ms, 0, sizeof(s_last_ms));
     memset(s_ok_ms,   0, sizeof(s_ok_ms));
     memset(s_ss,      0, sizeof(s_ss));            /* re-discover SunSpec layout */
+    memset(s_el_split, 0, sizeof(s_el_split));     /* try the block read again   */
     memset(s_ph,      0, sizeof(s_ph));            /* phase snapshots are stale  */
     memset(s_ph_ms,   0, sizeof(s_ph_ms));
     memset(s_en,      0, sizeof(s_en));            /* slots may hold other meters */
-    s_ph_grid_idx    = grid_idx;
+    s_grid_idx    = grid_idx;
     s_have_grid_role = has_grid;   /* diagnostic only, see the warning below */
     for (int i = 0; i < cnt; i++) {
         memset(&s_live[i], 0, sizeof(s_live[i]));
@@ -859,6 +1072,20 @@ static bool same_ipport(const mb_dev_cfg_t *a, const char *ip, int port)
            strcmp(a->ip, ip) == 0 && (a->port ? a->port : 502) == port;
 }
 
+/* Devices that are polled over ONE connection: same address AND same class --
+ * control-critical (grid / Deye meter) or not. A meter that steers the Deye
+ * gets a connection of its own even when it shares the address with an
+ * inverter: the Fronius Smart Meter (unit 240) behind the Symo Hybrid sat
+ * behind the inverter's four or five reads of ~0.5 s each and was read every
+ * 3-4 s instead of every second -- far too old for the Deye's loop
+ * (2026-12-16). The Symo answers on two connections; a one-connection gateway
+ * (Eltako ZGW) carries a single device anyway. */
+static bool same_group(const mb_dev_cfg_t *a, const mb_dev_cfg_t *owner)
+{
+    return same_ipport(a, owner->ip, owner->port ? owner->port : 502) &&
+           is_ctrl_role(a->role) == is_ctrl_role(owner->role);
+}
+
 /* One worker per device slot: active only when it owns its IP (lowest enabled
  * index with that IP). It polls every enabled device sharing the IP on its own
  * interval, over a single socket (gateways like the ZGW allow one connection). */
@@ -885,18 +1112,23 @@ int modbus_tcp_borrow(const char *ip, uint16_t port, uint32_t wait_ms)
     portEXIT_CRITICAL(&s_mux);
     /* The owner is the worker that polls this address: the lowest enabled
      * slot with it (see worker_task). */
-    int slot = -1;
-    for (int j = 0; j < cnt && slot < 0; j++)
-        if (devs[j].enabled && same_ipport(&devs[j], ip, port)) slot = j;
+    /* ... of the NON-control group where there is one: the borrower talks to
+     * the inverter, and the meter's connection must stay the meter's. */
+    int slot = -1, ctrl_slot = -1;
+    for (int j = 0; j < cnt; j++) {
+        if (!devs[j].enabled || !same_ipport(&devs[j], ip, port)) continue;
+        if (!is_ctrl_role(devs[j].role)) { if (slot < 0) slot = j; }
+        else if (ctrl_slot < 0) ctrl_slot = j;
+    }
+    if (slot < 0) slot = ctrl_slot;
     if (slot < 0) return -1;
     if (xSemaphoreTake(s_io_mx[slot], pdMS_TO_TICKS(wait_ms)) != pdTRUE) return -1;
-    if (s_sk[slot] >= 0 && (strcmp(s_sk_ip[slot], ip) != 0 || s_sk_port[slot] != port)) {
-        close(s_sk[slot]); s_sk[slot] = -1;
-    }
+    if (s_sk[slot] >= 0 && (strcmp(s_sk_ip[slot], ip) != 0 || s_sk_port[slot] != port))
+        sk_close(slot, MBT_CL_RECONF);
     if (s_sk[slot] < 0) {
         int tmo   = devs[slot].timeout_ms ? devs[slot].timeout_ms : MB_DEFAULT_TIMEOUT_MS;
         int io_ms = tmo < 2000 ? 2000 : tmo;
-        s_sk[slot] = connect_timeout(ip, port, tmo, io_ms);
+        s_sk[slot] = sk_connect(slot, ip, port, tmo, io_ms);
         strncpy(s_sk_ip[slot], ip, sizeof(s_sk_ip[slot]) - 1); s_sk_ip[slot][sizeof(s_sk_ip[slot]) - 1] = '\0';
         s_sk_port[slot] = port;
     }
@@ -912,7 +1144,7 @@ void modbus_tcp_give_back(int sk, bool broken)
     s_lent = -1;
     /* After a timeout a late answer may still be on its way: the next poll
      * would read it. Start over with a fresh connection. */
-    if (broken) { close(s_sk[slot]); s_sk[slot] = -1; }
+    if (broken) sk_close(slot, MBT_CL_BORROWED);
     xSemaphoreGive(s_io_mx[slot]);
 }
 
@@ -936,22 +1168,21 @@ static void worker_task(void *arg)
         /* Owner = lowest enabled index with this IP:port; others stay idle. */
         if (!idle)
             for (int j = 0; j < slot; j++)
-                if (same_ipport(&devs[j], ip, port)) { idle = true; break; }
+                if (same_group(&devs[j], &devs[slot])) { idle = true; break; }
 
         /* The socket is shared with modbus_tcp_borrow(): every touch of it
          * happens under this slot's lock, the naps outside it. */
         xSemaphoreTake(s_io_mx[slot], portMAX_DELAY);
 
         /* Drop the held socket if we're going idle or the target IP changed. */
-        if (s_sk[slot] >= 0 && (idle || strcmp(s_sk_ip[slot], ip) != 0 || s_sk_port[slot] != port)) {
-            close(s_sk[slot]); s_sk[slot] = -1;
-        }
+        if (s_sk[slot] >= 0 && (idle || strcmp(s_sk_ip[slot], ip) != 0 || s_sk_port[slot] != port))
+            sk_close(slot, MBT_CL_RECONF);
         if (idle) { xSemaphoreGive(s_io_mx[slot]); vTaskDelay(pdMS_TO_TICKS(500)); continue; }
 
         /* Priority 1/2: a worker serving a grid / Deye-meter device runs higher. */
         bool critical = false;
         for (int j = 0; j < cnt; j++)
-            if (same_ipport(&devs[j], ip, port) && is_ctrl_role(devs[j].role))
+            if (same_group(&devs[j], &devs[slot]) && is_ctrl_role(devs[j].role))
                 critical = true;
         int want_prio = critical ? MB_PRIO_CRIT : MB_PRIO_BG;
         if (want_prio != cur_prio) { vTaskPrioritySet(NULL, want_prio); cur_prio = want_prio; }
@@ -964,7 +1195,7 @@ static void worker_task(void *arg)
         int due[MB_MAX_DEVICES], ndue = 0, fastest = MB_MAX_POLL_MS;
         for (int pass = 0; pass < 2; pass++) {
             for (int j = 0; j < cnt; j++) {
-                if (!same_ipport(&devs[j], ip, port)) continue;
+                if (!same_group(&devs[j], &devs[slot])) continue;
                 if (is_ctrl_role(devs[j].role) != (pass == 0)) continue;
                 uint16_t iv = devs[j].poll_ms ? devs[j].poll_ms : MB_DEFAULT_POLL_MS;
                 if (iv < fastest) fastest = iv;
@@ -983,7 +1214,7 @@ static void worker_task(void *arg)
         if (s_sk[slot] < 0) {
             int tmo   = devs[slot].timeout_ms ? devs[slot].timeout_ms : MB_DEFAULT_TIMEOUT_MS;
             int io_ms = tmo < 2000 ? 2000 : tmo;
-            s_sk[slot] = connect_timeout(ip, port, tmo, io_ms);     /* I/O -- no spinlock held */
+            s_sk[slot] = sk_connect(slot, ip, port, tmo, io_ms);    /* I/O -- no spinlock held */
             strncpy(s_sk_ip[slot], ip, sizeof(s_sk_ip[slot]) - 1); s_sk_ip[slot][sizeof(s_sk_ip[slot]) - 1] = '\0';
             s_sk_port[slot] = port;
         }
@@ -1002,6 +1233,7 @@ static void worker_task(void *arg)
 
             agg_t c = {0};
             float pv = 0, w = 0, soc = 0;
+            s_cur_dev[slot] = (uint8_t)j;                 /* names the trace records */
             int r = poll_device(s_sk[slot], &devs[j], j, &c, &pv, &w, &soc);   /* I/O -- no spinlock */
             uint32_t fnow = now_ms();
 
@@ -1018,8 +1250,10 @@ static void worker_task(void *arg)
                  * but that is the value our own emulation last sent it -- the
                  * loop fed itself. It is still shown (agg_task), never regulated
                  * on. Without a grid meter the value simply ages out, and
-                 * do_slave() handles that (bridge, then silence). */
-                if (c.netz_v) {
+                 * do_slave() handles that (bridge, then silence).
+                 * And only from the ACTIVE grid meter: a second one is shown,
+                 * never mixed in (modbus_tcp_grid_slot). */
+                if (c.netz_v && j == s_grid_idx) {
                     s_st.grid_w = c.netz; s_grid_ctrl_w = c.netz;
                     s_grid_ms = fnow; s_grid_valid = true;
                 }
@@ -1034,11 +1268,26 @@ static void worker_task(void *arg)
                 byd_energy_sample(j, c.bydW, fnow, gap < 30000 ? 30000 : gap);
             }
 
-            if (r != 0) {
+            /* A read that failed but left the stream intact (no answer at
+             * all, or a Modbus exception) is simply asked again at the next
+             * interval, on the SAME connection. Dropping it cost ~5 s every
+             * time -- 2 s timeout, close, 3 s back-off, reconnect -- and it
+             * is the reconnect that a one-connection gateway like the Eltako
+             * ZGW sometimes refuses for good (2026-12-16). Three in a row and
+             * the connection is rebuilt after all. */
+            static uint8_t soft_fails[MB_MAX_DEVICES];
+            if (r == 0) {
+                soft_fails[slot] = 0;
+            } else if (s_stream_ok[slot] && ++soft_fails[slot] < 3) {
+                ESP_LOGW(TAG, "no data from %s id%u (%s/%s) -- asking again on the same connection (%u)",
+                         ip, devs[j].slave, modbus_tcp_mfr_name(devs[j].mfr),
+                         modbus_tcp_role_name(devs[j].role), soft_fails[slot]);
+            } else {
+                soft_fails[slot] = 0;
                 ESP_LOGW(TAG, "read failed %s id%u (%s/%s) -- reconnecting", ip,
                          devs[j].slave, modbus_tcp_mfr_name(devs[j].mfr),
                          modbus_tcp_role_name(devs[j].role));
-                close(s_sk[slot]); s_sk[slot] = -1;
+                sk_close(slot, MBT_CL_READ_FAIL);
                 trouble = true;
                 /* Carry on with the rest of this IP instead of abandoning the
                  * round. A single dead unit used to starve everyone sharing its
@@ -1052,7 +1301,7 @@ static void worker_task(void *arg)
                 if (k + 1 < ndue) {
                     int tmo   = devs[slot].timeout_ms ? devs[slot].timeout_ms : MB_DEFAULT_TIMEOUT_MS;
                     int io_ms = tmo < 2000 ? 2000 : tmo;
-                    s_sk[slot] = connect_timeout(ip, port, tmo, io_ms);
+                    s_sk[slot] = sk_connect(slot, ip, port, tmo, io_ms);
                     strncpy(s_sk_ip[slot], ip, sizeof(s_sk_ip[slot]) - 1); s_sk_ip[slot][sizeof(s_sk_ip[slot]) - 1] = '\0';
                     s_sk_port[slot] = port;
                 }
@@ -1123,9 +1372,10 @@ static void agg_task(void *arg)
 
         agg_t contrib[MB_MAX_DEVICES]; bool valid[MB_MAX_DEVICES]; int cnt;
         uint32_t ok_ms[MB_MAX_DEVICES]; uint16_t iv[MB_MAX_DEVICES];
-        bool rtu_dv; float rtu_dw, rtu_ds; uint32_t rtu_dms;
+        bool rtu_dv; float rtu_dw, rtu_ds; uint32_t rtu_dms; int gidx;
         portENTER_CRITICAL(&s_mux);
         cnt = s_dev_count;
+        gidx = s_grid_idx;
         memcpy(contrib, s_contrib, sizeof(contrib));
         memcpy(valid,   s_valid,   sizeof(valid));
         memcpy(ok_ms,   s_ok_ms,   sizeof(ok_ms));
@@ -1147,7 +1397,7 @@ static void agg_task(void *arg)
             has_any = true;
             agg_t *c = &contrib[i];
             a.pv += c->pv; if (c->pv_v) a.pv_v = true;
-            if (c->netz_v) { a.netz = c->netz; a.netz_v = true; }
+            if (c->netz_v && i == gidx) { a.netz = c->netz; a.netz_v = true; }
             if (c->byd_v)  { a.bydW = c->bydW; a.bydSoc = c->bydSoc; a.byd_v = true; }
             if (c->deye_v) { a.deyeW = c->deyeW; a.deyeSoc = c->deyeSoc; a.deye_v = true; }
             if (c->deye_ac_v) { a.deye_ac = c->deye_ac; a.deye_ac_v = true; }
@@ -1252,6 +1502,7 @@ const char *modbus_tcp_role_name(uint8_t role)
 esp_err_t modbus_tcp_start(void)
 {
     byd_energy_init();     /* stored sums first: the workers feed them */
+    mbt_set_cfg(nvs_store_get_mbt_level(), nvs_store_get_mbt_mask());
     for (int i = 0; i < MB_MAX_DEVICES; i++)
         if (!s_io_mx[i] && !(s_io_mx[i] = xSemaphoreCreateMutex())) return ESP_FAIL;
 
@@ -1311,13 +1562,82 @@ bool modbus_tcp_get_energy(int idx, mb_energy_t *out)
     return true;
 }
 
+static volatile uint8_t s_slow_gain_pct = MB_SLOW_GAIN_DEFAULT_PCT;
+
+float modbus_tcp_grid_ctrl_gain(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    int g = s_grid_idx;
+    bool slow = g >= 0 && s_devs[g].mfr == MB_MFR_FRONIUS;
+    portEXIT_CRITICAL(&s_mux);
+    return slow ? (float)s_slow_gain_pct / 100.0f : 1.0f;
+}
+
+void modbus_tcp_set_slow_gain_pct(int pct)
+{
+    if (pct < 5) pct = 5;
+    if (pct > 100) pct = 100;
+    s_slow_gain_pct = (uint8_t)pct;
+    ESP_LOGW(TAG, "damping for a late meter (Fronius): %d %% of the deviation", pct);
+}
+
+int modbus_tcp_get_slow_gain_pct(void) { return s_slow_gain_pct; }
+
+int modbus_tcp_grid_slot(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    int g = s_grid_idx;
+    portEXIT_CRITICAL(&s_mux);
+    return g;
+}
+
+esp_err_t modbus_tcp_set_grid_meter(int idx)
+{
+    mb_dev_cfg_t devs[MB_MAX_DEVICES];
+    int n = modbus_tcp_get_devices(devs, MB_MAX_DEVICES);
+    if (idx < 0 || idx >= n || !devs[idx].enabled || devs[idx].role != MB_ROLE_GRID)
+        return ESP_ERR_INVALID_ARG;
+    for (int i = 0; i < n; i++) devs[i].ctrl = (i == idx) ? 1 : 0;
+    ESP_LOGW(TAG, "grid meter for the Deye -> slot %d (%s, %s id%u)", idx,
+             devs[idx].name[0] ? devs[idx].name : modbus_tcp_mfr_name(devs[idx].mfr),
+             devs[idx].ip, devs[idx].slave);
+    esp_err_t e = nvs_store_set_mb_devices(devs, (size_t)n * sizeof(mb_dev_cfg_t));
+    if (e != ESP_OK) return e;
+    /* No reconfiguration: every grid meter is polled all the time, so the
+     * new one's next reading is at most a poll away. A full reload dropped
+     * every device's state and SunSpec layout and left the Deye bridged with
+     * 0 W for many seconds per switch. Only the choice changes -- and the
+     * control value is invalid until the NEW meter has delivered one. */
+    portENTER_CRITICAL(&s_mux);
+    bool same_list = (n == s_dev_count);
+    if (same_list) {
+        for (int i = 0; i < n; i++) s_devs[i].ctrl = devs[i].ctrl;
+        s_grid_idx   = idx;
+        s_grid_valid = false;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (!same_list) modbus_tcp_reconfigure();      /* list changed underneath: reload */
+    return ESP_OK;
+}
+
 bool modbus_tcp_grid_phases_fresh(float p[3], uint32_t max_age_ms)
 {
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     bool ok = false;
     portENTER_CRITICAL(&s_mux);
-    int g = s_ph_grid_idx;
-    if (g >= 0 && s_ph[g].valid && (uint32_t)(now - s_ph_ms[g]) <= max_age_ms) {
+    int g = s_grid_idx;
+    /* The Deye runs one control loop per phase and needs each phase's REAL
+     * value: shown the same number on all three (total/3) it cannot see its
+     * phases drift apart, and they did -- 9 kW on L2 against -1.5 kW on L1/L3
+     * with a balanced total (2026-12-16, build 422). So the phases of the
+     * Fronius Smart Meter are forwarded like the Eltako's (same L1..L3 order,
+     * compared side by side that day). What made them unusable in 418-421 was
+     * their AGE -- read every 3-4 s behind the inverter on a shared
+     * connection and then served for up to 12 s. Both are fixed at the source
+     * (same_group, MB_CTRL_MAX_AGE_MS); a meter role is still required, an
+     * inverter's U x I snapshot never steers. */
+    if (g >= 0 && s_devs[g].role == MB_ROLE_GRID &&
+        s_ph[g].valid && (uint32_t)(now - s_ph_ms[g]) <= max_age_ms) {
         if (p) { p[0] = s_ph[g].p[0]; p[1] = s_ph[g].p[1]; p[2] = s_ph[g].p[2]; }
         ok = true;
     }

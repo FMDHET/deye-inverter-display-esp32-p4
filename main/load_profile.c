@@ -431,8 +431,10 @@ void load_profile_forecast(int64_t t0, uint16_t n, em_series_t *out)
     out->n  = n;
 
     /* localtime_r may take a lock of its own: work out where each slot falls
-     * first, then hold the spinlock only for the copy. */
-    uint8_t at[EM_MAX_SLOTS];
+     * first, then hold the spinlock only for the copy. Static, in PSRAM: six
+     * days of slots do not belong on the energy manager's stack, and only
+     * that task calls this. */
+    static EXT_RAM_BSS_ATTR uint8_t at[EM_MAX_SLOTS];
     for (int i = 0; i < n; i++) {
         lp_where_t w = where(t0 + (int64_t)i * EM_SLOT_S);
         at[i] = (uint8_t)(w.idx | (w.we << 7));

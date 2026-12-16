@@ -247,9 +247,14 @@ static esp_err_t import_handler(httpd_req_t *req)
          * config from a firmware with fewer fields; the owning module handles
          * that on load, but writing it straight through would strip the newer
          * fields silently -- so refuse instead of half-restoring. */
-        /* Exception: the energy manager record of before the feed-in fields.
-         * Those fields have "not set" as their zero, so padding is exact. */
-        if (b->set_fixed == nvs_store_set_em_cfg && len == EM_CFG_SIZE_V1 && len < b->size) {
+        /* Exception: the energy manager record of before the feed-in fields
+         * (V1), before the six-day horizon (V2), before the price
+         * thresholds (V3) or before the battery prices (V4). Those fields have "not
+         * set" as their zero (V2: the v2 byte, see em_cfg.h), so padding is
+         * exact and em_cfg fills in the defaults when it loads the record. */
+        if (b->set_fixed == nvs_store_set_em_cfg && (len == EM_CFG_SIZE_V1 || len == EM_CFG_SIZE_V2 || len == EM_CFG_SIZE_V3 ||
+                                                     len == EM_CFG_SIZE_V4) &&
+            len < b->size) {
             memset(raw + len, 0, b->size - len);
             len = b->size;
         }

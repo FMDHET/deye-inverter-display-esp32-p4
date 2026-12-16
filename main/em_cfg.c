@@ -13,13 +13,22 @@ static const char *TAG = "em_cfg";
 /* The layout is the NVS record and part of the settings backup: pin it. */
 _Static_assert(sizeof(em_plane_t) == 28, "em_plane_t layout");
 _Static_assert(EM_CFG_SIZE_V1 == 12 + EM_MAX_PLANES * 28 + 12 + EM_TOKEN_MAX + 16, "em_cfg_t v1 layout");
-_Static_assert(sizeof(em_cfg_t) == EM_CFG_SIZE_V1 + 8, "em_cfg_t layout");
+_Static_assert(EM_CFG_SIZE_V2 == EM_CFG_SIZE_V1 + 8, "em_cfg_t v2 layout");
+_Static_assert(offsetof(em_cfg_t, v2) == EM_CFG_SIZE_V2, "em_cfg_t v3 fields start where v2 ended");
+_Static_assert(EM_CFG_SIZE_V3 == EM_CFG_SIZE_V2 + 12, "em_cfg_t v3 layout");
+_Static_assert(offsetof(em_cfg_t, v3) == EM_CFG_SIZE_V3, "em_cfg_t v4 fields start where v3 ended");
+_Static_assert(EM_CFG_SIZE_V4 == EM_CFG_SIZE_V3 + 20, "em_cfg_t v4 layout");
+_Static_assert(offsetof(em_cfg_t, inv_eur) == EM_CFG_SIZE_V4, "em_cfg_t v5 fields start where v4 ended");
+_Static_assert(sizeof(em_cfg_t) == EM_CFG_SIZE_V4 + 12, "em_cfg_t layout");
 
 static em_cfg_t     s_cfg = { .ver = EM_CFG_VER, .charge_kw = EM_DEF_CHARGE_KW,
                               .min_spread_ct = EM_DEF_MIN_SPREAD, .cycle_cost_ct = EM_DEF_CYCLE_COST,
                               .soc_min_pct = EM_DEF_SOC_MIN, .soc_max_pct = EM_DEF_SOC_MAX,
                               .byd_eff_pct = EM_DEF_BYD_EFF,
-                              .win_hours = EM_DEF_WIN_HOURS };
+                              .win_hours = EM_DEF_WIN_HOURS,
+                              .v2 = 1, .fc_margin_ct = EM_DEF_FC_MARGIN,
+                              .byd_grid_w = EM_DEF_BYD_GRID_W,
+                              .v3 = 1, .thr_soc = { 100, 100 }, .thr_w = { 3000, EM_DEF_BYD_GRID_W } };
 
 /* A record from before a field existed has it at 0: fill in the default. */
 static void defaults(em_cfg_t *c)
@@ -29,6 +38,21 @@ static void defaults(em_cfg_t *c)
     if (c->soc_max_pct == 0)      c->soc_max_pct   = EM_DEF_SOC_MAX;
     if (c->byd_eff_pct == 0)      c->byd_eff_pct   = EM_DEF_BYD_EFF;
     if (c->win_hours == 0)        c->win_hours     = EM_DEF_WIN_HOURS;
+    if (!c->v2) {                 /* a record from build 402 or older */
+        c->fc_margin_ct = EM_DEF_FC_MARGIN;
+        c->epex_off     = 0;
+        c->byd_grid     = 0;
+        c->max_chg_ct   = 0.0f;
+    }
+    if (c->byd_grid_w == 0)       c->byd_grid_w    = EM_DEF_BYD_GRID_W;
+    if (!c->v3) {                 /* a record from build 405 or older */
+        float kw = c->charge_kw > 0.25f ? c->charge_kw : EM_DEF_CHARGE_KW;
+        c->thr_on[0] = c->thr_on[1] = 0;
+        c->thr_ct[0] = c->thr_ct[1] = 0.0f;
+        c->thr_soc[0] = c->thr_soc[1] = 100;
+        c->thr_w[EM_THR_DEYE] = (uint16_t)(kw * 1000.0f + 0.5f);
+        c->thr_w[EM_THR_BYD]  = EM_DEF_BYD_GRID_W;
+    }
 }
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -86,6 +110,34 @@ static esp_err_t check(em_cfg_t *c, char *err, size_t len)
         return refuse(err, len, "Wirkungsgrad BYD 50 bis 100 %");
     if (c->win_hours < 1 || c->win_hours > 12)
         return refuse(err, len, "Günstiges Fenster 1 bis 12 Stunden");
+    if (c->fc_margin_ct > 50) return refuse(err, len, "Aufschlag für Prognosepreise 0 bis 50 ct/kWh");
+    if (!in_range(c->max_chg_ct, 0.0f, 200.0f))
+        return refuse(err, len, "Höchstpreis fürs Netzladen 0 (keiner) bis 200 ct/kWh");
+    if (c->byd_grid_w < 100 || c->byd_grid_w > 10000)
+        return refuse(err, len, "Ladeleistung BYD aus dem Netz 100 bis 10000 W");
+    for (int b = 0; b < 2; b++) {
+        if (!in_range(c->thr_ct[b], -100.0f, 200.0f))
+            return refuse(err, len, "Preisschwelle -100 bis 200 ct/kWh");
+        if (c->thr_soc[b] < 10 || c->thr_soc[b] > 100)
+            return refuse(err, len, "Ziel der Preisschwelle 10 bis 100 %");
+        c->thr_on[b] = c->thr_on[b] ? 1 : 0;
+    }
+    if (c->thr_w[EM_THR_DEYE] < 250 || c->thr_w[EM_THR_DEYE] > 20000)
+        return refuse(err, len, "Leistung Deye bei Preisschwelle 250 bis 20000 W");
+    if (c->thr_w[EM_THR_BYD] < 100 || c->thr_w[EM_THR_BYD] > 10000)
+        return refuse(err, len, "Leistung BYD bei Preisschwelle 100 bis 10000 W");
+    for (int b = 0; b < 2; b++) {
+        if (!in_range(c->inv_eur[b], 0.0f, 1000000.0f))
+            return refuse(err, len, "Anschaffungspreis 0 (nicht gesetzt) bis 1 000 000 €");
+        if (c->cycles[b] > 50000)
+            return refuse(err, len, "Zyklen 0 (nicht gesetzt) bis 50 000");
+    }
+    c->v3 = 1;
+    memset(c->_rsv3, 0, sizeof(c->_rsv3));
+    c->epex_off = c->epex_off ? 1 : 0;
+    c->byd_grid = c->byd_grid ? 1 : 0;
+    c->v2       = 1;
+    c->_rsv2    = 0;
     c->feedin_neg0 = c->feedin_neg0 ? 1 : 0;
     c->byd_plan    = c->byd_plan ? 1 : 0;
     c->byd_ctrl = c->byd_ctrl ? 1 : 0;

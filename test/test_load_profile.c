@@ -274,14 +274,14 @@ static void test_the_forecast(void)
     CHECK(isnan(s.v[2]));
     CHECK(isnan(s.v[3]));                         /* beyond n            */
 
-    load_profile_forecast(FRI(10, 0), 500, &s);
+    load_profile_forecast(FRI(10, 0), EM_MAX_SLOTS + 100, &s);
     CHECK_I(s.n, EM_MAX_SLOTS);
     CHECK_F(s.v[0], 1.5, 0.0005);                 /* Friday 10:00   */
     CHECK_F(s.v[96], 2.0, 0.0005);                /* Saturday 10:00 */
     CHECK_F(em_series_at(&s, SAT(10, 7)), 2.0, 0.0005);
     int known = 0;
     for (int i = 0; i < EM_MAX_SLOTS; i++) known += !isnan(s.v[i]);
-    CHECK_I(known, 2);
+    CHECK_I(known, EM_MAX_SLOTS / 96);           /* 10:00 of each of the six days */
 
     /* Across the DST end: Sunday 10:00 local is 100 slots after Saturday
      * 10:00, and still the weekend 10:00 slot. */

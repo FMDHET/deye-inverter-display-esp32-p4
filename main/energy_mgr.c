@@ -14,6 +14,8 @@
 #include "bat_cost.h"
 #include "em_loss.h"
 #include "em_byd_plan.h"
+#include "em_byd_grid.h"
+#include "em_thr.h"
 #include "load_weather.h"
 #include "em_savings.h"
 
@@ -41,8 +43,9 @@ static const char *TAG = "energy_mgr";
 /* Big state lives here, not on the task stack. The plan is computed into
  * s_work and swapped into s_plan under the lock, so readers never see half a
  * plan. */
-static EXT_RAM_BSS_ATTR em_plan_in_t s_in;
-static EXT_RAM_BSS_ATTR em_plan_t    s_work, s_plan;
+static EXT_RAM_BSS_ATTR em_plan_in_t   s_in;
+static EXT_RAM_BSS_ATTR em_plan_t      s_work, s_plan;
+static EXT_RAM_BSS_ATTR em_plan_work_t s_pw;      /* the planner's scratch */
 static em_status_t       s_st;
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t      s_task;
@@ -55,6 +58,7 @@ static volatile uint8_t  s_req;            /* REQ_* bits from the web/MQTT */
  * apart (the same idea as eff_sweep). */
 static bool     s_own_charge;              /* our forced charge is in force   */
 static int      s_own_power;
+static int      s_own_w, s_own_soc;        /* what our charge asked for (status) */
 static int64_t  s_block_end;               /* end of the block we serve       */
 static bool     s_own_hold, s_own_byd;
 static int64_t  s_paused_until;            /* user took over until then       */
@@ -62,11 +66,36 @@ static int64_t  s_paused_until;            /* user took over until then       */
 static int64_t  s_last_plan_slot = -1;
 static volatile int64_t s_fronius_wanted;  /* the web page shows the Fronius card */
 static int64_t  s_price_seen, s_pv_seen;   /* fetched stamps the plan used    */
-static uint8_t  s_byd_block[EM_MAX_SLOTS]; /* BYD plan: keep it from discharging */
+static int64_t  s_fc_seen;                 /* ... and of the price forecast   */
+static EXT_RAM_BSS_ATTR uint8_t s_byd_block[EM_MAX_SLOTS]; /* BYD plan: keep it from discharging */
 static int64_t  s_byd_t0;                  /* slot 0 of s_byd_block           */
 static uint16_t s_byd_n;
 static float    s_byd_thr = NAN;
 static bool     s_loss_measured;
+static uint32_t s_plan_steps;              /* work of the last plan            */
+static bool     s_plan_cut;                /* ... it ran out of budget          */
+
+/* The BYD's grid charge (em_byd_grid.h): slots on the plan's grid, whether a
+ * charge is wanted at all (hysteresis), and the forced charge we started --
+ * told apart from the operator's by its end time. */
+static EXT_RAM_BSS_ATTR uint8_t s_byd_chg[EM_MAX_SLOTS];
+static bool     s_byd_chg_want;            /* below target - 5 %, until the target */
+static int64_t  s_byd_chg_until;           /* our forced charge's end, 0 = none */
+static float    s_byd_chg_need = NAN;      /* kWh AC to the target, NAN unknown */
+
+/* "Charge below X ct" (em_thr.h), per battery. The Deye's charge is told
+ * apart from anyone else's by the user power deye_ctrl reports, the BYD's
+ * by the end time of the Fronius forced charge -- as for the plan's own. */
+static bool     s_thr_deye;                /* our threshold charge runs in the Deye */
+static int      s_thr_deye_pw;
+static int64_t  s_thr_deye_at;             /* last (re)apply                   */
+static int      s_thr_deye_w, s_thr_deye_soc;  /* the settings it was applied with */
+static int64_t  s_thr_deye_off_until;      /* someone took over: hands off until then */
+static int64_t  s_thr_byd_until, s_thr_byd_at;
+static bool     s_thr_full[2];             /* hysteresis (em_thr_want)          */
+static bool     s_thr_blk;                 /* we block the BYD's discharge for it */
+#define THR_RENEW_S  1800                  /* renew the charge this often       */
+#define THR_LIMIT_S  3600                  /* ... which ends on its own after this */
 #define BYD_PMAX_KW  2.0f                  /* its discharge limit (OutWRte, set in the Fronius) */
 
 static void lock(void)   { xSemaphoreTake(s_lock, portMAX_DELAY); }
@@ -180,12 +209,20 @@ static bool build_inputs(int64_t now, const em_cfg_t *c, char *err, size_t errle
     s_in.charge_kw     = c->charge_kw;
     s_in.dis_kw_max    = 10.0f;
     s_in.min_spread_ct = c->min_spread_ct;
-    s_in.cycle_cost_ct = c->cycle_cost_ct;
+    s_in.cycle_cost_ct = em_cfg_deye_wear_ct(c);   /* from its price and cycles, else by hand */
     /* What exported PV earns -- without it, PV that a grid charge pushes out
      * was worth nothing to the planner and a charge before a sunny morning
      * looked cheaper than it is. § 51: nothing at negative prices. */
     s_in.feedin_ct     = c->feedin_ct;
     s_in.feedin_neg0   = c->feedin_neg0;
+    /* Where the real prices end and the forecast begins (price_feed.h), on
+     * the plan's grid. Everything a forecast: only slot 0 counts as real. */
+    {
+        int64_t k = (int64_t)ps.known - (s_in.t0 - ps.total.t0) / EM_SLOT_S;
+        s_in.fc_from      = k >= n ? 0 : (uint16_t)(k < 1 ? 1 : k);
+        s_in.fc_margin_ct = c->fc_margin_ct;
+        s_in.max_chg_ct   = c->max_chg_ct;
+    }
     s_in.pv_confidence = 0.8f;
     /* The Deye's own losses, fitted to its efficiency curve exactly like the
      * chart on /deye; until the curve has enough bins, the planner's defaults. */
@@ -201,12 +238,44 @@ static bool build_inputs(int64_t now, const em_cfg_t *c, char *err, size_t errle
             memcpy(s_in.loss_chg, lc, sizeof(lc));
         }
         s_loss_measured = okd && okc;
+        /* The draw of the running inverter that converts nothing (also
+         * what a HOLD costs the battery): the idle bin, from one hour of
+         * rounds on; until then the planner's default. */
+        if (ec.idle.s >= 3600 && ec.idle.in_wh > ec.idle.out_wh)
+            s_in.idle_kw = (ec.idle.in_wh - ec.idle.out_wh) * 3.6f / (float)ec.idle.s;
     }
     if (c->deye_kwh <= 0.0f) { snprintf(err, errlen, "Speichergröße des Deye fehlt (Einstellungen)"); return false; }
     if (n < 4) { snprintf(err, errlen, "zu wenige Preise für einen Plan"); return false; }
     s_price_seen = ps.fetched;
+    s_fc_seen    = ps.fc_fetched;
     s_pv_seen    = pv.fetched;
     return true;
+}
+
+/* A plan over six days takes seconds on this task (core 0, priority 3):
+ * let the idle task and everything below run now and then, or the task
+ * watchdog bites. */
+static void plan_yield(void) { vTaskDelay(1); }
+
+/* The BYD's grid charge for this plan (em_byd_grid.h), into blk[] on the
+ * plan's grid. Needs the switch, the permission to control the BYD, a known
+ * SoC and a capacity. */
+static void byd_grid_plan(const em_cfg_t *c, uint8_t *blk, float *need_out)
+{
+    memset(blk, 0, EM_MAX_SLOTS);
+    *need_out = NAN;
+    if (!c->byd_grid || !c->byd_ctrl || c->byd_kwh <= 0.0f) { s_byd_chg_want = false; return; }
+    float soc = em_byd_soc_now();
+    if (isnan(soc)) return;
+    float target = c->byd_max_soc ? c->byd_max_soc : 100.0f;
+    if (soc >= target - 0.5f)                         s_byd_chg_want = false;
+    else if (soc < target - BYD_GRID_HYST_PCT)        s_byd_chg_want = true;
+    float eta  = sqrtf((c->byd_eff_pct ? c->byd_eff_pct : EM_DEF_BYD_EFF) / 100.0f);
+    float need = (target - soc) / 100.0f * c->byd_kwh / eta;
+    *need_out = need > 0.0f ? need : 0.0f;
+    if (!s_byd_chg_want) return;
+    em_byd_grid_plan(s_in.price_ct, s_in.pv_kw, s_in.load_kw, s_in.n, need,
+                     c->byd_grid_w / 1000.0f, c->max_chg_ct, blk);
 }
 
 static void plan_now(int64_t now, const em_cfg_t *c)
@@ -220,12 +289,17 @@ static void plan_now(int64_t now, const em_cfg_t *c)
         return;
     }
     int64_t t0 = esp_timer_get_time();
-    em_plan_compute(&s_in, &s_work);
+    s_pw.max_steps = 0;
+    s_pw.yield     = plan_yield;
+    em_plan_compute(&s_in, &s_work, &s_pw);
     int ms = (int)((esp_timer_get_time() - t0) / 1000);
     /* The BYD's share: its energy above the reserve for the dearest deficit
      * slots before the next sun (em_byd_plan.h). Only with the switch and
      * the permission to block it. */
-    static uint8_t blk[EM_MAX_SLOTS];
+    static EXT_RAM_BSS_ATTR uint8_t blk[EM_MAX_SLOTS];
+    static EXT_RAM_BSS_ATTR uint8_t gch[EM_MAX_SLOTS];
+    float need;
+    byd_grid_plan(c, gch, &need);
     float thr = NAN;
     memset(blk, 0, sizeof(blk));
     if (c->byd_plan && c->byd_ctrl && c->byd_kwh > 0) {
@@ -242,11 +316,18 @@ static void plan_now(int64_t now, const em_cfg_t *c)
     s_st.updated = now;
     s_st.err[0] = '\0';
     memcpy(s_byd_block, blk, sizeof(blk));
+    memcpy(s_byd_chg, gch, sizeof(gch));
     s_byd_t0 = s_in.t0; s_byd_n = s_in.n; s_byd_thr = thr;
+    s_byd_chg_need = need;
+    s_plan_steps = s_pw.steps; s_plan_cut = s_pw.budget_hit;
     unlock();
-    ESP_LOGI(TAG, "plan: %u slots (+%u forecast only), %u iterations, %d ms, %.0f -> %.0f ct, end value %.0f ct",
-             s_work.n, s_in.n_ext, s_work.iterations, ms, s_work.cost_base_ct, s_work.cost_plan_ct,
-             s_work.end_value_ct);
+    int bc = 0;
+    for (int i = 0; i < s_in.n; i++) bc += gch[i];
+    ESP_LOGI(TAG, "plan: %u slots (prices real to %u, +%u forecast only), %u iterations, %.2f M steps%s, %d ms, "
+             "%.0f -> %.0f ct, end value %.0f ct, BYD grid %d slots",
+             s_work.n, s_in.fc_from ? s_in.fc_from : s_work.n, s_in.n_ext, s_work.iterations,
+             s_pw.steps / 1e6, s_pw.budget_hit ? " (budget)" : "", ms, s_work.cost_base_ct, s_work.cost_plan_ct,
+             s_work.end_value_ct, bc);
 }
 
 /* ------------------------------ acting --------------------------------- */
@@ -268,7 +349,176 @@ static void release(const char *why)
     }
     s_own_charge = false;
     if (s_own_hold) { modbus_rtu_set_hold(0); s_own_hold = false; }
-    if (s_own_byd)  { fronius_storage_block_discharge(false, 0); s_own_byd = false; }
+    if (s_own_byd)  { if (!s_thr_blk) fronius_storage_block_discharge(false, 0); s_own_byd = false; }
+}
+
+/* Our forced charge of the BYD is in force (or requested): the Fronius
+ * module holds a charge whose end is the one we set. */
+static bool byd_chg_ours(const fronius_storage_status_t *fs)
+{
+    return s_byd_chg_until && fs->force == FRONIUS_FORCE_CHARGE && fs->force_until == s_byd_chg_until;
+}
+
+static void byd_grid_stop(const char *why)
+{
+    fronius_storage_status_t fs;
+    fronius_storage_get(&fs);
+    if (byd_chg_ours(&fs)) {
+        fronius_storage_force_stop(why);
+        ESP_LOGI(TAG, "BYD grid charge stopped (%s)", why);
+    }
+    s_byd_chg_until = 0;
+}
+
+/* Carry out the BYD's grid charge: a forced charge (fronius_storage_force)
+ * at byd_grid_w to the target for the block of planned slots we are in; the
+ * Fronius ends it at the SoC or the time on its own. Hands off while the
+ * operator runs a forced mode of their own. */
+static void byd_grid_act(int64_t now, const em_cfg_t *c)
+{
+    fronius_storage_status_t fs;
+    fronius_storage_get(&fs);
+    if (s_byd_chg_until && !byd_chg_ours(&fs)) {
+        /* ended (SoC reached, time up) or replaced by the operator's */
+        s_byd_chg_until = 0;
+    }
+    lock();
+    int i = (s_byd_n && now >= s_byd_t0) ? (int)((now - s_byd_t0) / EM_SLOT_S) : -1;
+    bool on = i >= 0 && i < s_byd_n && s_byd_chg[i];
+    int  j  = i;
+    if (on) while (j + 1 < s_byd_n && s_byd_chg[j + 1]) j++;
+    int64_t bend = on ? s_byd_t0 + (int64_t)(j + 1) * EM_SLOT_S : 0;
+    unlock();
+    if (!on || !c->byd_grid || !c->byd_ctrl) {
+        if (s_byd_chg_until) byd_grid_stop("Ladefenster zu Ende");
+        return;
+    }
+    if (fs.force != FRONIUS_FORCE_OFF && !byd_chg_ours(&fs)) return;   /* the operator's or the threshold's */
+    if (s_thr_byd_until) return;                 /* the threshold charges it: it goes first */
+    /* (Re)start when none of ours runs or the block got longer. A block
+     * that ends early is cut at its end above (the next slot is not ours). */
+    float target = c->byd_max_soc ? c->byd_max_soc : 100.0f;
+    /* A changed power or target is taken at once, not with the next block. */
+    bool changed = s_byd_chg_until && (fs.force_w != c->byd_grid_w || fabsf(fs.force_soc - target) > 0.5f);
+    if (s_byd_chg_until && s_byd_chg_until >= bend && !changed) return;
+    uint16_t minutes = (uint16_t)((bend - now + 59) / 60);
+    if (minutes < 1) minutes = 1;
+    if (minutes > FRONIUS_FORCE_MAX_MIN) minutes = FRONIUS_FORCE_MAX_MIN;
+    if (fronius_storage_force(FRONIUS_FORCE_CHARGE, c->byd_grid_w, minutes, target, now) == ESP_OK) {
+        s_byd_chg_until = now + (int64_t)minutes * 60;
+        ESP_LOGI(TAG, "BYD grid charge %u W to %.0f %% for %u min", c->byd_grid_w, target, minutes);
+    }
+}
+
+/* ------------------------- charge below X ct --------------------------- */
+
+static void thr_deye(int64_t now, const em_cfg_t *c, float price)
+{
+    mb_deye_live_t l;
+    modbus_rtu_get_deye_live(&l);
+    float soc  = (l.valid && l.online) ? l.bat_soc : NAN;
+    bool  want = em_thr_want(c->thr_on[EM_THR_DEYE], c->thr_ct[EM_THR_DEYE], price, soc,
+                             c->thr_soc[EM_THR_DEYE], &s_thr_full[EM_THR_DEYE]);
+    deye_force_t df;
+    deye_force_get(&df);
+    /* Someone else changed the Deye (display, MQTT, the web page's forced
+     * mode): theirs wins, until the next quarter hour. */
+    if (s_thr_deye && (df.mode != DEYE_FORCE_OFF || deye_ctrl_get_mode() != DEYE_MODE_FORCE_CHARGE ||
+                       deye_ctrl_get_user_power() != s_thr_deye_pw)) {
+        s_thr_deye = false;
+        s_thr_deye_off_until = em_slot_floor(now) + EM_SLOT_S;
+        ESP_LOGW(TAG, "price threshold: the Deye was changed by hand -- leaving it until the next quarter hour");
+    }
+    bool hands_off = df.mode != DEYE_FORCE_OFF || eff_sweep_running() || now < s_thr_deye_off_until;
+    /* Price or SoC unknown for a moment (a restart, a missed poll): a
+     * running charge goes on -- "unknown" is not "above the threshold". */
+    if (s_thr_deye && c->thr_on[EM_THR_DEYE] && (!isfinite(price) || !isfinite(soc))) return;
+    if (want && !hands_off) {
+        /* Renewed every THR_RENEW_S -- and at once when the operator changed
+         * the power or the target while it runs (2026-12-02: changed from
+         * 2000 to 5000 W, it went on with 2000 for half an hour). */
+        bool changed = s_thr_deye && (s_thr_deye_w != c->thr_w[EM_THR_DEYE] ||
+                                      s_thr_deye_soc != c->thr_soc[EM_THR_DEYE]);
+        if (!s_thr_deye || changed || now - s_thr_deye_at >= THR_RENEW_S) {
+            int w = c->thr_w[EM_THR_DEYE];
+            if (deye_ctrl_apply_auto(DEYE_MODE_FORCE_CHARGE, w, c->thr_soc[EM_THR_DEYE], THR_LIMIT_S) == ESP_OK) {
+                if (!s_thr_deye || changed)
+                    ESP_LOGI(TAG, "price threshold: %.2f ct < %.2f ct -> Deye charges %d W to %u %%%s",
+                             price, c->thr_ct[EM_THR_DEYE], w, c->thr_soc[EM_THR_DEYE], changed ? " (changed)" : "");
+                s_thr_deye_w   = w;
+                s_thr_deye_soc = c->thr_soc[EM_THR_DEYE];
+                s_own_charge  = false;            /* a charge of the plan is replaced */
+                s_thr_deye    = true;
+                s_thr_deye_pw = deye_ctrl_get_user_power();
+                s_thr_deye_at = now;
+            }
+        }
+    } else if (s_thr_deye) {
+        if (deye_ctrl_get_mode() == DEYE_MODE_FORCE_CHARGE && deye_ctrl_get_user_power() == s_thr_deye_pw)
+            deye_ctrl_apply(DEYE_MODE_NORMAL, deye_ctrl_get_user_power());
+        ESP_LOGI(TAG, "price threshold: Deye charge ends (%s)",
+                 !c->thr_on[EM_THR_DEYE] ? "switched off" : s_thr_full[EM_THR_DEYE] ? "target reached" : "price");
+        s_thr_deye = false;
+    }
+}
+
+static void thr_byd(int64_t now, const em_cfg_t *c, float price)
+{
+    float soc  = em_byd_soc_now();
+    bool  want = c->byd_ctrl &&
+                 em_thr_want(c->thr_on[EM_THR_BYD], c->thr_ct[EM_THR_BYD], price, soc,
+                             c->thr_soc[EM_THR_BYD], &s_thr_full[EM_THR_BYD]);
+    fronius_storage_status_t fs;
+    fronius_storage_get(&fs);
+    bool ours = s_thr_byd_until && fs.force == FRONIUS_FORCE_CHARGE && fs.force_until == s_thr_byd_until;
+    if (s_thr_byd_until && !ours) s_thr_byd_until = 0;          /* ended or replaced */
+    /* A forced mode that is neither ours nor the plan's grid charge is the
+     * operator's: hands off. The grid charge gives way to the threshold. */
+    bool other = fs.force != FRONIUS_FORCE_OFF && !ours && !byd_chg_ours(&fs);
+    /* As for the Deye: unknown is not "stop". After a restart the BYD's SoC
+     * is unknown for a minute; that ended the charge and let the plan's grid
+     * charge (2 kW) step in for a tick (2026-12-02). */
+    if (ours && c->byd_ctrl && c->thr_on[EM_THR_BYD] && (!isfinite(price) || !isfinite(soc))) return;
+    if (want && !other) {
+        /* as for the Deye: a changed power or target is taken at once */
+        bool changed = ours && (fs.force_w != c->thr_w[EM_THR_BYD] ||
+                                fabsf(fs.force_soc - c->thr_soc[EM_THR_BYD]) > 0.5f);
+        if (!ours || changed || now - s_thr_byd_at >= THR_RENEW_S) {
+            uint16_t w = c->thr_w[EM_THR_BYD];
+            if (fronius_storage_force(FRONIUS_FORCE_CHARGE, w, THR_LIMIT_S / 60, c->thr_soc[EM_THR_BYD], now) == ESP_OK) {
+                if (!ours || changed)
+                    ESP_LOGI(TAG, "price threshold: %.2f ct < %.2f ct -> BYD charges %u W to %u %%%s",
+                             price, c->thr_ct[EM_THR_BYD], w, c->thr_soc[EM_THR_BYD], changed ? " (changed)" : "");
+                s_thr_byd_until = now + THR_LIMIT_S;
+                s_thr_byd_at    = now;
+                s_byd_chg_until = 0;                             /* replaced */
+            }
+        }
+    } else if (ours) {
+        fronius_storage_force_stop(s_thr_full[EM_THR_BYD] ? "Ziel der Preisschwelle erreicht"
+                                                          : "Preis wieder über der Schwelle");
+        s_thr_byd_until = 0;
+    }
+}
+
+/* Both thresholds, every tick and in every mode -- before the plan acts. */
+static void thr_tick(int64_t now, const em_cfg_t *c)
+{
+    static EXT_RAM_BSS_ATTR price_set_t ps;
+    price_feed_get(&ps);
+    float price = em_series_at(&ps.total, now);
+    thr_deye(now, c, price);
+    thr_byd(now, c, price);
+    /* While the Deye charges for the threshold, the BYD must not feed it
+     * (energy from one battery into the other, at a loss) -- if allowed. */
+    bool blk = s_thr_deye && c->byd_ctrl;
+    if (blk) {
+        fronius_storage_block_discharge(true, BYD_REVERT_S);
+        s_thr_blk = true;
+    } else if (s_thr_blk) {
+        if (!s_own_byd) fronius_storage_block_discharge(false, 0);
+        s_thr_blk = false;
+    }
 }
 
 static void act(int64_t now, const em_cfg_t *c)
@@ -296,6 +546,18 @@ static void act(int64_t now, const em_cfg_t *c)
         ESP_LOGW(TAG, "manual change -- automation paused until the block ends");
     }
     bool paused = now < s_paused_until;
+    /* The BYD's grid charge is its own: the operator taking over the Deye
+     * does not pause it. */
+    if (auto_on && i >= 0)   byd_grid_act(now, c);
+    else if (s_byd_chg_until) byd_grid_stop(!auto_on ? "Automatik aus" : "kein Plan");
+    /* The operator's price threshold charges the Deye (thr_tick): the plan
+     * keeps its hands off the Deye. */
+    if (s_thr_deye) {
+        s_own_charge = false;
+        if (s_own_hold) { modbus_rtu_set_hold(0); s_own_hold = false; }
+        lock(); s_st.acting = false; s_st.paused = false; unlock();
+        return;
+    }
     if (!auto_on || paused || i < 0) {
         release(!auto_on ? "not in AUTO" : (paused ? "paused" : "no plan"));
         lock(); s_st.acting = false; s_st.paused = paused; unlock();
@@ -319,6 +581,8 @@ static void act(int64_t now, const em_cfg_t *c)
             deye_ctrl_apply_auto(DEYE_MODE_FORCE_CHARGE, w, soc, lim);
             s_own_charge = true;
             s_own_power  = deye_ctrl_get_user_power();
+            s_own_w      = w;
+            s_own_soc    = soc;
             s_block_end  = bend;
             ESP_LOGI(TAG, "charge %d W to %d %% until block end", w, soc);
         }
@@ -342,7 +606,7 @@ static void act(int64_t now, const em_cfg_t *c)
     unlock();
     bool want_byd = c->byd_ctrl && (sp.act != EM_ACT_NORMAL || (c->byd_plan && byd_keep));
     if (want_byd) { fronius_storage_block_discharge(true, BYD_REVERT_S); s_own_byd = true; }
-    else if (s_own_byd) { fronius_storage_block_discharge(false, 0); s_own_byd = false; }
+    else if (s_own_byd) { if (!s_thr_blk) fronius_storage_block_discharge(false, 0); s_own_byd = false; }
 
     lock(); s_st.acting = true; s_st.paused = false; unlock();
 }
@@ -456,6 +720,40 @@ static void describe(int64_t now)
     st->problem    = prob[0] != '\0';
     snprintf(st->problems, sizeof(st->problems), "%s", prob);
     st->loss_measured = s_loss_measured;
+    {
+        int bi = (s_byd_n && now >= s_byd_t0) ? (int)((now - s_byd_t0) / EM_SLOT_S) : -1;
+        st->byd_grid_on  = c.byd_grid && c.byd_ctrl;
+        st->byd_chg_now  = st->byd_grid_on && bi >= 0 && bi < s_byd_n && s_byd_chg[bi];
+        st->byd_chg_ours = s_byd_chg_until != 0;
+        st->byd_chg_need = st->byd_grid_on ? s_byd_chg_need : NAN;
+        st->byd_chg_from = st->byd_chg_to = 0;
+        if (st->byd_grid_on)
+            for (int k = bi < 0 ? 0 : bi; k < s_byd_n; k++)
+                if (s_byd_chg[k]) {
+                    int e = k;
+                    while (e + 1 < s_byd_n && s_byd_chg[e + 1]) e++;
+                    st->byd_chg_from = s_byd_t0 + (int64_t)k * EM_SLOT_S;
+                    st->byd_chg_to   = s_byd_t0 + (int64_t)(e + 1) * EM_SLOT_S;
+                    break;
+                }
+        /* What charges each battery right now, and on whose behalf -- the
+         * cards show it alike for both (the Deye's charge of the plan or the
+         * threshold bypasses its forced-mode panel; the BYD's goes through
+         * the Fronius forced mode in every case). */
+        st->deye_run_by = s_thr_deye ? EM_RUN_THR : s_own_charge ? EM_RUN_PLAN : EM_RUN_NONE;
+        st->deye_run_w     = s_thr_deye ? s_thr_deye_w : s_own_w;
+        st->deye_run_soc   = s_thr_deye ? s_thr_deye_soc : s_own_soc;
+        st->deye_run_until = s_thr_deye ? s_thr_deye_at + THR_LIMIT_S : s_block_end;
+        st->byd_run_by  = s_thr_byd_until ? EM_RUN_THR : s_byd_chg_until ? EM_RUN_PLAN : EM_RUN_NONE;
+        st->thr_active[EM_THR_DEYE] = s_thr_deye;
+        st->thr_active[EM_THR_BYD]  = s_thr_byd_until != 0;
+        st->thr_full[EM_THR_DEYE]   = c.thr_on[EM_THR_DEYE] && s_thr_full[EM_THR_DEYE];
+        st->thr_full[EM_THR_BYD]    = c.thr_on[EM_THR_BYD] && s_thr_full[EM_THR_BYD];
+        st->plan_steps = s_plan_steps;
+        st->plan_cut   = s_plan_cut;
+        st->plan_end   = s_plan.n ? s_plan.t0 + (int64_t)s_plan.n * EM_SLOT_S : 0;
+        st->fc_from    = s_plan.n && s_in.fc_from ? s_plan.t0 + (int64_t)s_in.fc_from * EM_SLOT_S : 0;
+    }
     st->load_factor   = load_weather_factor(load_weather_day_key(now));
     {
         int bi = (s_byd_n && now >= s_byd_t0) ? (int)((now - s_byd_t0) / EM_SLOT_S) : -1;
@@ -520,9 +818,23 @@ static void describe(int64_t now)
             size_t o = strlen(st->why);
             snprintf(st->why + o, sizeof(st->why) - o, " · Akku %s ct", bcs);
         }
+        if (st->byd_chg_now)
+            strncat(st->why, st->mode == EM_MODE_AUTO ? " · BYD lädt aus dem Netz" : " · BYD würde laden",
+                    sizeof(st->why) - strlen(st->why) - 1);
         if (s_st.paused) strncat(st->why, " – pausiert (Handbedienung)", sizeof(st->why) - strlen(st->why) - 1);
         else if (st->mode == EM_MODE_SHADOW && s->act != EM_ACT_NORMAL)
             strncat(st->why, " – nur geplant", sizeof(st->why) - strlen(st->why) - 1);
+    }
+    /* The operator's threshold beats whatever the plan says -- also with
+     * the manager off or without a plan. */
+    if (s_thr_deye || s_thr_byd_until) {
+        char pn[16];
+        ct_str(pn, sizeof(pn), st->price_now_ct);
+        const char *who = s_thr_deye && s_thr_byd_until ? "Deye und BYD laden" : s_thr_deye ? "Deye lädt" : "BYD lädt";
+        if (s_thr_deye || i < 0 || (st->err[0] && !p->n))
+            snprintf(st->why, sizeof(st->why), "%s unter der Preisschwelle: jetzt %s ct", who, pn);
+        else
+            strncat(st->why, " · BYD lädt unter der Preisschwelle", sizeof(st->why) - strlen(st->why) - 1);
     }
     unlock();
 }
@@ -594,6 +906,7 @@ static void em_task(void *arg)
         pv_forecast_tick(now);
         load_profile_tick(now);
         load_weather_tick(now, &c);
+        thr_tick(now, &c);
         /* The Fronius storage module runs on the poll's connection to the
          * datalogger (modbus_tcp_borrow) and holds up that poll while it
          * reads. So it only talks to the Fronius when there is something to
@@ -601,12 +914,13 @@ static void em_task(void *arg)
          * the card -- the BYD's SoC for display comes from the regular poll. */
         if (!c.byd_ctrl) fronius_storage_force_stop("BYD-Steuerung ausgeschaltet");
         fronius_storage_set_charge_cap(c.byd_ctrl ? c.byd_max_soc : 0);
-        if ((c.byd_ctrl && c.mode == EM_MODE_AUTO) || s_own_byd || now < s_fronius_wanted ||
-            fronius_storage_owed())
+        if ((c.byd_ctrl && c.mode == EM_MODE_AUTO) || s_own_byd || s_thr_blk || s_thr_byd_until ||
+            now < s_fronius_wanted || fronius_storage_owed())
             fronius_storage_tick(now);
 
         if (c.mode == EM_MODE_OFF) {
             release("off");
+            if (s_byd_chg_until) byd_grid_stop("Energiemanager aus");
             lock(); s_plan.n = 0; s_st.acting = false; snprintf(s_st.err, sizeof(s_st.err), "Energiemanager aus"); unlock();
             describe(now);
             continue;
@@ -620,7 +934,7 @@ static void em_task(void *arg)
         pv_forecast_get(&pv);
         int64_t slot = em_slot_floor(now);
         if (slot != s_last_plan_slot || (req & REQ_PLAN) ||
-            ps.fetched != s_price_seen || pv.fetched != s_pv_seen) {
+            ps.fetched != s_price_seen || ps.fc_fetched != s_fc_seen || pv.fetched != s_pv_seen) {
             plan_now(now, &c);
             s_last_plan_slot = slot;
         }
@@ -694,6 +1008,17 @@ float em_byd_soc_now(void)
     fronius_storage_get(&fs);
     int64_t age = (int64_t)time(NULL) - fs.read_at;
     return fs.ok && fs.read_at && age >= 0 && age <= 120 ? fs.soc_pct : NAN;
+}
+
+uint16_t em_mgr_get_byd_chg(uint8_t *out, int64_t *t0)
+{
+    if (!out || !s_lock) return 0;
+    lock();
+    memcpy(out, s_byd_chg, EM_MAX_SLOTS);
+    if (t0) *t0 = s_byd_t0;
+    uint16_t n = s_byd_n;
+    unlock();
+    return n;
 }
 
 void em_mgr_want_fronius(void)

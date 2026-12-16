@@ -23,10 +23,15 @@
 
 static const char *TAG = "pv_fc";
 
-/* The answer is ~10 kB (192 quarter hours x time + five values, 49 hourly
- * snow depths). 20 kB leaves room for a longer DST day and an error text, and
- * lives in PSRAM: it is only needed for the seconds of a fetch. */
-#define PV_BUF_CAP      (20 * 1024)
+/* The answer is ~28 kB for six days (576 quarter hours x time + five values,
+ * 145 hourly snow depths). 48 kB leaves room for a longer DST day and an
+ * error text, and lives in PSRAM: it is only needed for the seconds of a
+ * fetch. */
+#define PV_BUF_CAP      (48 * 1024)
+/* Local days fetched: today and five more, the planner's horizon. Past the
+ * second day Open-Meteo interpolates its hourly models to quarter hours --
+ * coarser, but the planner only needs to know roughly how sunny a day is. */
+#define PV_FC_DAYS      6
 #define PV_URL_CAP      512
 /* A gap between two ticks longer than this is not integrated: the task was
  * blocked (a fetch, a stalled bus) and the power at either end says nothing
@@ -284,7 +289,7 @@ static float pv_plane_kw(const em_plane_t *p, const pv_wx_t *w, int64_t t, float
 #define PV_FORECAST_PLANE_KW pv_plane_kw
 #endif
 
-/* Weather for the two local days, slot k = [s_wx_t0 + 900 k, +900). */
+/* Weather for the PV_FC_DAYS local days, slot k = [s_wx_t0 + 900 k, +900). */
 static EXT_RAM_BSS_ATTR pv_wx_t s_wx[EM_MAX_SLOTS];
 static EXT_RAM_BSS_ATTR pv_wx_t s_wx_tmp[EM_MAX_SLOTS];
 static int64_t s_wx_t0;
@@ -784,9 +789,12 @@ static void maybe_fetch(int64_t now, int64_t t0, int n)
 
 /* ----------------------------- publish --------------------------------- */
 
-static void publish(int64_t t0, int64_t t1, int n)
+/* t1 = tomorrow's midnight, t2 = the day after's: kwh_today and
+ * kwh_tomorrow sum exactly those days, whatever the horizon. */
+static void publish(int64_t t0, int64_t t1, int64_t t2, int n)
 {
     int n1 = (int)((t1 - t0) / EM_SLOT_S);     /* slots of today: 92, 96 or 100 */
+    int n2 = (int)((t2 - t0) / EM_SLOT_S);     /* ... and tomorrow                */
     portENTER_CRITICAL(&s_mux);
     s_pub.n       = s_cfg.nplanes;
     s_pub.fetched = s_fetched;
@@ -811,8 +819,10 @@ static void publish(int64_t t0, int64_t t1, int n)
             float v = k < n ? raw_at(i, t0 + (int64_t)k * EM_SLOT_S) : NAN;
             if (isfinite(v)) {
                 v = fminf(v * s_cal[i], ac_kw(i));   /* a factor > 1 must not lift it past the limit */
-                d[k >= n1] += v * (EM_SLOT_S / 3600.0);
-                known[k >= n1] = true;
+                if (k < n2) {
+                    d[k >= n1] += v * (EM_SLOT_S / 3600.0);
+                    known[k >= n1] = true;
+                }
             }
             o->kw.v[k] = v;
             if (k < n) tot->v[k] = isfinite(v) ? tot->v[k] + v : NAN;  /* NAN sticks */
@@ -863,15 +873,16 @@ void pv_forecast_tick(int64_t now)
     int64_t t0 = local_midnight(now);
     day_rollover(t0);
 
-    int64_t t1 = next_midnight(t0), t2 = next_midnight(t1);
-    int     n  = (int)((t2 - t0) / EM_SLOT_S);
-    if (n > EM_MAX_SLOTS) n = EM_MAX_SLOTS;  /* the day before DST ends: 196 -> 192,
-                                              * losing tomorrow's last (night) hour */
+    int64_t t1 = next_midnight(t0), t2 = next_midnight(t1), te = t2;
+    for (int d = 2; d < PV_FC_DAYS; d++) te = next_midnight(te);
+    int     n  = (int)((te - t0) / EM_SLOT_S);
+    if (n > EM_MAX_SLOTS) n = EM_MAX_SLOTS;  /* a week with the long DST day: 580 -> 576,
+                                              * losing the last day's last (night) hour */
     maybe_fetch(now, t0, n);
     if (s_wx_n)
         for (int i = 0; i < s_cfg.nplanes; i++)
             if (!raw_ok(i)) compute_raw(i);
-    publish(t0, t1, n);
+    publish(t0, t1, t2, n);
 }
 
 void pv_forecast_request(void) { s_req = true; }

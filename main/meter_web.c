@@ -20,10 +20,13 @@ static const char *TAG = "meter_web";
 /* esp_http_server dispatches requests from a single task, so handlers never run
  * concurrently -- a static response buffer avoids putting 3 kB on the (6 kB)
  * server stack. */
-#define JSON_CAP  3072
+#define JSON_CAP  3584
 /* Never start another device row without this much room left: the served +
- * manip tail that follows the loop is ~450 B and must always fit. */
-#define JSON_TAIL 700
+ * manip tail that follows the loop is ~600 B (with the request/answer
+ * counters and the last answer sent) and must always fit. Cap and tail grew
+ * by the same 256 B, so the room for device rows is what it was. (The cap
+ * alone grew by another 256 B for "bat_has" and "last": 8 rows x 26 B.) */
+#define JSON_TAIL 956
 static EXT_RAM_BSS_ATTR char s_json[JSON_CAP];
 
 /* Append to `buf` and return the new offset, saturating at cap-1 instead of
@@ -110,19 +113,36 @@ static esp_err_t values_handler(httpd_req_t *req)
          * means without matching German labels; pv/w/soc mirror /api/devices:
          * for a Fronius INVERTER the production is pv, w is the hybrid's
          * battery, soc its state of charge. ptot stays the meter total.
-         * grid = has the grid-meter role, act = the one that steers the Deye. */
+         * grid = has the grid-meter role, act = the one that steers the Deye.
+         * pv_ok / bat_ok / soc_ok say whether pv / w (as BATTERY power) / soc
+         * were measured in the last round: the numbers start at 0, and a
+         * hybrid whose DC or SoC read failed still answers -- "Akku 0 W" or
+         * "0 %" on the page was a missing value, not a measurement. Same
+         * names as /api/devices.
+         * bat_has is something else: whether the device HAS a battery
+         * (mb_dev_has_battery) -- the page shows the battery line by this
+         * and never by the two flags, which only say whether a battery that
+         * exists could be measured. last = which of pv / w / soc the last
+         * ANSWERED round measured (bit 0 / 1 / 2, mb_dev_last_mask): what a
+         * device that has gone quiet is shown with as its last reading. */
         o = jcat(s_json, JSON_CAP, o,
                  "%s{\"idx\":%d,\"name\":\"%s\",\"ip\":\"%s\",\"slave\":%u,"
                  "\"mfr\":\"%s\",\"role\":\"%s\",\"rc\":%u,\"grid\":%d,\"act\":%d,\"conn\":%d,"
                  "\"phases\":%d,\"age\":%u,\"ptot\":%.0f,"
-                 "\"pv\":%.0f,\"w\":%.0f,\"soc\":%.0f,\"inv\":%d",
+                 "\"pv\":%.0f,\"w\":%.0f,\"soc\":%.0f,\"inv\":%d,"
+                 "\"pv_ok\":%s,\"bat_ok\":%s,\"soc_ok\":%s,\"bat_has\":%s,\"last\":%u",
                  i ? "," : "", i, name, ip, dl[i].slave,
                  modbus_tcp_mfr_name(dl[i].mfr), modbus_tcp_role_name(dl[i].role),
                  dl[i].role, dl[i].role == MB_ROLE_GRID ? 1 : 0, i == gslot ? 1 : 0,
                  dl[i].connected ? 1 : 0,
                  has ? 1 : 0, (unsigned)(has ? ph.age_ms : 0),
                  has ? ph.p_total : dl[i].w,
-                 dl[i].pv_w, dl[i].w, dl[i].soc, dl[i].invert ? 1 : 0);
+                 dl[i].pv_w, dl[i].w, dl[i].soc, dl[i].invert ? 1 : 0,
+                 mb_dev_pv_ok(&dl[i])  ? "true" : "false",
+                 mb_dev_bat_ok(&dl[i]) ? "true" : "false",
+                 mb_dev_soc_ok(&dl[i]) ? "true" : "false",
+                 dl[i].bat_has         ? "true" : "false",
+                 mb_dev_last_mask(&dl[i]));
         if (has)
             o = jcat(s_json, JSON_CAP, o,
                      ",\"v\":[%.1f,%.1f,%.1f],\"i\":[%.2f,%.2f,%.2f],"
@@ -136,19 +156,29 @@ static esp_err_t values_handler(httpd_req_t *req)
         o = jcat(s_json, JSON_CAP, o, "}");
     }
     o = jcat(s_json, JSON_CAP, o,
-             "],\"served\":{\"fresh\":%d,\"per_phase\":%d,\"slave\":%d,"
+             "],\"served\":{\"fresh\":%d,\"per_phase\":%d,\"est\":%d,\"slave\":%d,"
              "\"quiet\":%d,\"hold\":%u,\"stale\":%u,"
-             "\"sp\":%d,\"req\":%u,\"age\":%u,"
+             "\"sp\":%d,\"req\":%u,\"age\":%u,\"ans\":%u,\"ans_age\":%u,\"skip\":%u,"
              "\"real\":[%.0f,%.0f,%.0f],\"real_total\":%.0f,"
              "\"p\":[%.0f,%.0f,%.0f],\"total\":%.0f,"
-             "\"v\":[%.1f,%.1f,%.1f],\"i\":[%.2f,%.2f,%.2f]},",
-             sv.fresh ? 1 : 0, sv.per_phase ? 1 : 0, sv.slave_running ? 1 : 0,
+             "\"v\":[%.1f,%.1f,%.1f],\"i\":[%.2f,%.2f,%.2f],",
+             sv.fresh ? 1 : 0, sv.per_phase ? 1 : 0, sv.phase_est ? 1 : 0, sv.slave_running ? 1 : 0,
              sv.quiet ? 1 : 0, (unsigned)sv.hold_s, (unsigned)sv.stale_s,
+             /* req/age = valid requests the Deye SENT; ans/ans_age = answers
+              * we gave; skip = requests left unanswered on purpose (quiet). */
              sv.setpoint, (unsigned)sv.requests, (unsigned)sv.age_ms,
+             (unsigned)sv.answered, (unsigned)sv.answer_age_ms, (unsigned)sv.skipped,
              sv.real_p[0], sv.real_p[1], sv.real_p[2], sv.real_total,
              sv.served_p[0], sv.served_p[1], sv.served_p[2], sv.served_total,
              sv.served_v[0], sv.served_v[1], sv.served_v[2],
              sv.served_i[0], sv.served_i[1], sv.served_i[2]);
+    /* p/total above are a preview, recomputed for this request. `sent` is the
+     * last answer that really went to the Deye (ok = 0: none since boot;
+     * fresh = 0: it was the 0 W bridge). */
+    o = jcat(s_json, JSON_CAP, o,
+             "\"sent\":{\"ok\":%d,\"fresh\":%d,\"p\":[%.0f,%.0f,%.0f],\"total\":%.0f}},",
+             sv.sent_valid ? 1 : 0, sv.sent_fresh ? 1 : 0,
+             sv.sent_p[0], sv.sent_p[1], sv.sent_p[2], sv.sent_total);
     o = jcat(s_json, JSON_CAP, o,
              "\"manip\":{\"en\":%d,\"ph\":[{\"mode\":%u,\"val\":%.1f},"
              "{\"mode\":%u,\"val\":%.1f},{\"mode\":%u,\"val\":%.1f}]}}",
@@ -163,6 +193,102 @@ static esp_err_t values_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, s_json);
 }
 
+/* GET /api/meter/compare -> the grid meters side by side.
+ *
+ * Reading only: nothing here touches which meter steers. Every enabled device
+ * with role "Netz" (up to MB_CMP_METERS) is polled anyway; modbus_tcp files
+ * its readings in 2-s sections over the last ten minutes, and this evaluates
+ * every pair of them (mb_cmp_eval, modbus_tcp.h):
+ *   diff_w / absdiff_w   mean deviation b - a (and its magnitude), total and
+ *                        per phase -- a single swapped phase shows here
+ *   sign                 sections in which the two contradict in sign
+ *   miss_a / miss_b      sections without a reading of that meter (dropouts)
+ *   pairs / pairs_ph     sections both delivered a total / their phases in
+ * Next to it, which device steers (`ctrl`) and whose energy counters go to
+ * Home Assistant over MQTT (`mqtt_energy`): the first enabled Eltako with
+ * role "Netz" (mqtt_fwd.c, en_slots) -- that can be another device than the
+ * one that steers. -1 = none. */
+static esp_err_t compare_handler(httpd_req_t *req)
+{
+    mb_dev_live_t dl[MB_MAX_DEVICES];
+    int n = modbus_tcp_get_device_live(dl, MB_MAX_DEVICES);
+    int ctrl = modbus_tcp_grid_slot();
+    int mqtt = -1;
+    for (int i = 0; i < n && mqtt < 0; i++)
+        if (dl[i].enabled && dl[i].mfr == MB_MFR_ELTAKO && dl[i].role == MB_ROLE_GRID) mqtt = i;
+
+    uint8_t slot[MB_CMP_METERS] = { 0 };
+    int nm = modbus_tcp_cmp_meters(slot);
+    int64_t now_ms = 0;
+    mb_cmp_t *ring = nm >= 2 ? modbus_tcp_cmp_snapshot(&now_ms) : NULL;
+
+    int o = 0;
+    o = jcat(s_json, JSON_CAP, o,
+             "{\"available\":%s,\"slot_ms\":%d,\"window_max_s\":%d,"
+             "\"ctrl\":%d,\"mqtt_energy\":%d,\"same\":%s,\"meters\":[",
+             ring ? "true" : "false", MB_CMP_SLOT_MS,
+             (MB_CMP_SLOTS - 1) * (MB_CMP_SLOT_MS / 1000), ctrl, mqtt,
+             (ctrl >= 0 && ctrl == mqtt) ? "true" : "false");
+    bool first = true;
+    for (int k = 0; k < nm; k++) {
+        int i = slot[k];
+        if (i >= n) continue;
+        char name[2 * sizeof(dl[i].name)], ip[2 * sizeof(dl[i].ip)];
+        jesc(name, sizeof(name), dl[i].name);
+        jesc(ip,   sizeof(ip),   dl[i].ip);
+        o = jcat(s_json, JSON_CAP, o,
+                 "%s{\"idx\":%d,\"name\":\"%s\",\"ip\":\"%s\",\"slave\":%u,\"mfr\":\"%s\","
+                 "\"conn\":%d,\"inv\":%d,\"ctrl\":%d,\"mqtt_energy\":%d}",
+                 first ? "" : ",", i, name, ip, dl[i].slave, modbus_tcp_mfr_name(dl[i].mfr),
+                 dl[i].connected ? 1 : 0, dl[i].invert ? 1 : 0,
+                 i == ctrl ? 1 : 0, i == mqtt ? 1 : 0);
+        first = false;
+    }
+    o = jcat(s_json, JSON_CAP, o, "],\"pairs\":[");
+    first = true;
+    for (int a = 0; ring && a < nm; a++) {
+        for (int b = a + 1; b < nm; b++) {
+            mb_cmp_result_t r;
+            mb_cmp_eval(ring, a, b, now_ms, &r);
+            o = jcat(s_json, JSON_CAP, o,
+                     "%s{\"a\":%d,\"b\":%d,\"window_s\":%u,\"slots\":%u,"
+                     "\"pairs\":%u,\"pairs_ph\":%u,\"miss_a\":%u,\"miss_b\":%u,"
+                     "\"mean_a_w\":%.0f,\"mean_b_w\":%.0f,\"diff_w\":%.1f,\"absdiff_w\":%.1f,"
+                     "\"sign\":%u,\"phase\":[",
+                     first ? "" : ",", slot[a], slot[b], (unsigned)r.window_s, (unsigned)r.slots,
+                     (unsigned)r.pairs, (unsigned)r.pairs_ph, (unsigned)r.miss_a, (unsigned)r.miss_b,
+                     r.mean_a_w, r.mean_b_w, r.diff_w, r.absdiff_w, (unsigned)r.sign);
+            for (int k = 0; k < 3; k++)
+                o = jcat(s_json, JSON_CAP, o, "%s{\"diff_w\":%.1f,\"absdiff_w\":%.1f,\"sign\":%u}",
+                         k ? "," : "", r.ph_diff_w[k], r.ph_absdiff_w[k], (unsigned)r.ph_sign[k]);
+            o = jcat(s_json, JSON_CAP, o, "]}");
+            first = false;
+        }
+    }
+    o = jcat(s_json, JSON_CAP, o, "]}");
+    free(ring);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, s_json);
+}
+
+/* These endpoints CHANGE something and were reachable with GET only. A GET is
+ * supposed to be safe to repeat and to fetch ahead: a link preview, a browser
+ * prefetch or a crawler on the LAN could move the setpoint (RFC 9110, 9.2.1).
+ * They are registered for POST now, with the same parameters in the query
+ * string and the same password check. GET keeps working in this release so
+ * existing home-automation calls do not break -- it leaves one warning per
+ * endpoint in the log and will be removed. */
+static void get_deprecated(httpd_req_t *req, bool *warned, const char *uri)
+{
+    if (req->method != HTTP_GET || *warned) return;
+    *warned = true;
+    ESP_LOGW(TAG, "GET %s changes state -- deprecated, use POST with the same "
+                  "parameters; GET will be removed in a later release", uri);
+}
+
 /* GET /api/meter/manip?en=&m1=&v1=&m2=&v2=&m3=&v3=[&sp=]
  *
  * Every parameter is optional and defaults to the value in force, so the page
@@ -172,6 +298,8 @@ static esp_err_t manip_handler(httpd_req_t *req)
     /* This is a WRITING endpoint: it changes what the inverter is told and
      * moves the grid setpoint. */
     if (!web_auth_ok(req)) return ESP_OK;
+    static bool warned;
+    get_deprecated(req, &warned, "/api/meter/manip");
 
     char q[160];
     httpd_resp_set_type(req, "application/json");
@@ -212,12 +340,14 @@ static esp_err_t manip_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, buf);
 }
 
-/* GET /api/meter/src?idx=N -> make device slot N the grid meter the Deye
+/* POST /api/meter/src?idx=N (GET: deprecated) -> make device slot N the grid meter the Deye
  * regulates on (modbus_tcp_set_grid_meter). Writing: it changes the value
  * the inverter steers by. */
 static esp_err_t src_handler(httpd_req_t *req)
 {
     if (!web_auth_ok(req)) return ESP_OK;
+    static bool warned;
+    get_deprecated(req, &warned, "/api/meter/src");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -243,7 +373,8 @@ static esp_err_t src_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, e == ESP_OK ? "{\"ok\":true}" : "{\"ok\":false,\"err\":\"NVS\"}");
 }
 
-/* GET /api/mbtrace[?level=off|errors|all][&dev=0,4|*][&n=30]
+/* GET /api/mbtrace[?n=30]  ·  POST /api/mbtrace?level=off|errors|all[&dev=0,4|*]
+ * (level/dev over GET still work, deprecated)
  *
  * The Modbus-TCP trace (mb_trace.h): what goes out over MQTT, the per-device
  * counters since boot, and the last n records of every device. level/dev
@@ -268,6 +399,8 @@ static esp_err_t trace_handler(httpd_req_t *req)
         bool has_d = httpd_query_key_value(q, "dev",   dv, sizeof(dv)) == ESP_OK;
         if (has_l || has_d) {
             if (!web_auth_ok(req)) return ESP_OK;
+            static bool warned;
+            get_deprecated(req, &warned, "/api/mbtrace?level=/dev=");
             uint8_t cl, cm;
             mbt_get_cfg(&cl, &cm);
             int l = has_l ? mbt_level_parse(lv) : cl;
@@ -340,5 +473,15 @@ void meter_web_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &src);
     httpd_uri_t trc   = { .uri = "/api/mbtrace",      .method = HTTP_GET, .handler = trace_handler };
     httpd_register_uri_handler(server, &trc);
+    httpd_uri_t cmp   = { .uri = "/api/meter/compare", .method = HTTP_GET, .handler = compare_handler };
+    httpd_register_uri_handler(server, &cmp);
+    /* The same handlers for POST, parameters still in the query string: what
+     * changes something belongs on POST (see get_deprecated). */
+    httpd_uri_t manip_p = { .uri = "/api/meter/manip", .method = HTTP_POST, .handler = manip_handler };
+    httpd_uri_t src_p   = { .uri = "/api/meter/src",   .method = HTTP_POST, .handler = src_handler };
+    httpd_uri_t trc_p   = { .uri = "/api/mbtrace",     .method = HTTP_POST, .handler = trace_handler };
+    httpd_register_uri_handler(server, &manip_p);
+    httpd_register_uri_handler(server, &src_p);
+    httpd_register_uri_handler(server, &trc_p);
     ESP_LOGI(TAG, "/meter routes registered");
 }

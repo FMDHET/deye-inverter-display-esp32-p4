@@ -16,6 +16,7 @@
 #include "driver/uart.h"
 #include "fakes.h"
 #include "keep_ram.h"
+#include "modbus_tcp.h"
 
 /* The LP RAM keep object (keep_ram.c on the device). */
 keep_ram_t g_keep_ram;
@@ -29,6 +30,7 @@ int64_t fake_now_us = 0;
 uint8_t fake_uart_tx[512];
 size_t  fake_uart_tx_len;
 int     fake_uart_writes;
+bool    fake_uart_write_fail;
 
 esp_err_t uart_driver_install(uart_port_t p, int rx_buf, int tx_buf, int q,
                               void *queue, int flags)
@@ -63,9 +65,14 @@ void fake_uart_rx_push(const void *data, size_t n)
     s_rx_len += n;
 }
 
+/* Called while a read waits for its answer, before any byte is handed out:
+ * whatever a test does here happens "while the request is on the bus". */
+void (*fake_uart_on_read)(void);
+
 int uart_read_bytes(uart_port_t p, void *buf, uint32_t len, TickType_t ticks)
 {
     (void)p; (void)ticks;
+    if (fake_uart_on_read) fake_uart_on_read();
     size_t have = s_rx_len - s_rx_pos;
     size_t n = have < len ? have : len;
     if (n) { memcpy(buf, s_rx + s_rx_pos, n); s_rx_pos += n; }
@@ -75,6 +82,9 @@ int uart_read_bytes(uart_port_t p, void *buf, uint32_t len, TickType_t ticks)
 int uart_write_bytes(uart_port_t p, const void *src, size_t len)
 {
     (void)p;
+    /* The real driver can refuse (not installed, bad argument): then nothing
+     * went out, and the code under test must not book it as sent. */
+    if (fake_uart_write_fail) return -1;
     fake_uart_writes++;
     if (len <= sizeof(fake_uart_tx)) {
         memcpy(fake_uart_tx, src, len);
@@ -88,6 +98,8 @@ void fake_uart_reset(void)
     memset(fake_uart_tx, 0, sizeof(fake_uart_tx));
     fake_uart_tx_len = 0;
     fake_uart_writes = 0;
+    fake_uart_write_fail = false;
+    fake_uart_on_read = NULL;
     s_rx_len = s_rx_pos = 0;
 }
 
@@ -119,11 +131,50 @@ bool modbus_tcp_grid_phases_fresh(float p[3], uint32_t max_age_ms)
     return true;
 }
 
+/* The phase rule itself is the real one (mb_phase_split, modbus_tcp.h); the
+ * fake only supplies what the poll would have stored: phases of the same
+ * round as the total (fake_grid_phases_fresh), or phases of the round BEFORE
+ * it (fake_grid_phases_old) next to the newer total fake_grid_w. */
+bool fake_grid_phases_old;
+
+mb_split_t modbus_tcp_grid_split(float p[3], uint32_t max_age_ms)
+{
+    (void)max_age_ms;
+    bool have = fake_grid_phases_fresh || fake_grid_phases_old;
+    float out[3] = { 0.0f, 0.0f, 0.0f };
+    /* total received at t = 1000; the old phases one second earlier */
+    mb_split_t r = mb_phase_split(fake_grid_w, 1000, have, fake_grid_phases,
+                                  fake_grid_phases_fresh ? 1000 : 0, 1000, 4000, out);
+    if (p) { p[0] = out[0]; p[1] = out[1]; p[2] = out[2]; }
+    return r;
+}
+
+bool     fake_grid_has_reading;
+uint32_t fake_grid_age_ms;
+int      fake_grid_slot_no;
+
+bool modbus_tcp_grid_age_ms(uint32_t *age_ms)
+{
+    if (age_ms) *age_ms = fake_grid_age_ms;
+    return fake_grid_has_reading;
+}
+
+int modbus_tcp_grid_slot(void) { return fake_grid_slot_no; }
+
 float fake_rtu_deye_w, fake_rtu_deye_soc;
 bool  fake_rtu_deye_valid;
+bool  fake_rtu_deye_failed;
 void modbus_tcp_set_rtu_deye(float w, float soc, bool valid)
 {
     fake_rtu_deye_w = w; fake_rtu_deye_soc = soc; fake_rtu_deye_valid = valid;
+    fake_rtu_deye_failed = false;
+}
+/* "The poll failed" is not "there is no such source": the real module keeps
+ * the two apart (mb_rtu_deye_state_t), so the fake must too. */
+void modbus_tcp_rtu_deye_failed(void)
+{
+    fake_rtu_deye_valid  = false;
+    fake_rtu_deye_failed = true;
 }
 
 /* --------------------------- nvs_store (flash) -------------------------
@@ -157,8 +208,13 @@ esp_err_t nvs_store_get_mb_rtu(void *buf, size_t len)
     memcpy(buf, s_rtu, len < s_rtu_len ? len : s_rtu_len);
     return ESP_OK;
 }
+/* Called while the RTU configuration is being written to flash: the moment
+ * between modbus_rtu_set_cfg()'s target check and its takeover. */
+void (*fake_nvs_on_rtu_write)(void);
+
 esp_err_t nvs_store_set_mb_rtu(const void *buf, size_t len)
 {
+    if (fake_nvs_on_rtu_write) fake_nvs_on_rtu_write();
     if (fake_nvs_fail) return ESP_FAIL;
     if (len > sizeof(s_rtu)) return ESP_ERR_INVALID_SIZE;
     memcpy(s_rtu, buf, len); s_rtu_len = len; return ESP_OK;
@@ -214,7 +270,7 @@ static uint8_t s_emcfg[512];  static size_t s_emcfg_len;
 FAKE_BLOB(pv_cal, s_pvcal, s_pvcal_len)
 FAKE_BLOB(load_prof, s_load, s_load_len)
 FAKE_BLOB(em_cfg, s_emcfg, s_emcfg_len)
-static uint8_t s_fsst[128];   static size_t s_fsst_len;
+static uint8_t s_fsst[256];   static size_t s_fsst_len;   /* fs_rec_t: 150 bytes since build 440 */
 FAKE_BLOB(fs_state, s_fsst, s_fsst_len)
 static uint8_t s_dlock[64];   static size_t s_dlock_len;
 FAKE_BLOB(dlock, s_dlock, s_dlock_len)
@@ -257,3 +313,9 @@ esp_err_t nvs_store_set_web_pw(const char *pw)
     fake_web_pw_set(pw);
     return ESP_OK;
 }
+
+/* The store's recovery state (nvs_store_degraded): the partition could not be
+ * opened at start, so "nothing stored" is not a fact. A suite sets the knob
+ * and clears it again itself. */
+bool fake_nvs_degraded;
+bool nvs_store_degraded(void) { return fake_nvs_degraded; }

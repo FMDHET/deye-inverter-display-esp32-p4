@@ -1,0 +1,52 @@
+# Der Prueffall aus der Durchsicht von Build 439 (F13), Export im neuen Format
+# (mit netz_bezug_wh, netz_einspeisung_wh und messzeit_*_s).
+# Ein Tag, an dem nichts geschieht: 30 ct, Verguetung 8 ct, kein Verbrauch,
+# keine PV, Akku 50 %. Nur von 12:00 bis 12:15: 7,5 min lang 2 kW Bezug, dann
+# 7,5 min lang 2 kW Einspeisung. Die mittlere Netzleistung dieser Viertelstunde
+# ist 0 W; gezaehlt hat das Geraet 250 Wh Bezug und 250 Wh Einspeisung.
+#  * ist (die Zeile "Geraet"), aus den beiden Wh-Spalten:
+#    Bezug 2 kW * 0,125 h = 0,25 kWh, Einspeisung ebenso 0,25 kWh.
+#    Kosten 0,25 kWh * 30 ct = 7,50 ct; Erloes 0,25 kWh * 8 ct = 2,00 ct;
+#    es bleiben 5,50 ct Kosten (ist.saldo_ct) -- die Zahl der Durchsicht.
+#    In Euro auf zwei Stellen: 7,5 ct -> 0,08 (ab einem halben Cent wird
+#    aufgerundet), 2 ct -> 0,02. Fuer solche Betraege gibt es die ct-Zeilen.
+#  * ist.naeherung = 0: alle 96 Viertelstunden haben die beiden Wh-Spalten,
+#    nichts ist aus der mittleren Leistung genaehert. ist.messzeit_kurz = 0:
+#    das Netz wurde ueberall die vollen 900 s gelesen.
+#  * ist.mittelwert_abweichung_ct = -5,50: aus der mittleren Netzleistung
+#    (0 W) kaemen 0 ct heraus, 5,50 ct zu wenig. So rechnet das Werkzeug bei
+#    einem aelteren Export -- siehe wechsel_alt.erwartet.
+#  * a (ohne Plan): die Simulation kennt nur Mittelwerte, fuer sie ist auch
+#    12:00 ausgeglichen (PV im Mittel 2 kW = Haus 2 kW). Kein Netzbezug. Der
+#    Akku traegt den Leerlauf des Wechselrichters:
+#    96 * 0,05 kW * 0,25 h = 1,2 kWh = 12 % von 10 kWh, also 50 % -> 38 %.
+tag=2026-06-02
+viertelstunden=96
+luecken=0
+messzeit_kurz=0
+messzeit_unbekannt=0
+start_soc=50.0
+a.bezug_kwh=0.00
+a.einspeisung_kwh=0.00
+a.kosten_eur=0.00
+a.erloes_eur=0.00
+a.netzladung_kwh=0.00
+a.laden_slots=0
+a.halten_slots=0
+a.soc_ende=38.0
+a.soc_min=38.0
+a.ohne_plan_eur=0.00
+ist.viertelstunden=96
+ist.bezug_kwh=0.25
+ist.einspeisung_kwh=0.25
+ist.kosten_eur=0.08
+ist.erloes_eur=0.02
+ist.kosten_ct=7.50
+ist.erloes_ct=2.00
+ist.saldo_ct=5.50
+ist.naeherung=0
+ist.messzeit_kurz=0
+ist.mittelwert_abweichung_ct=-5.50
+ist.soc_ende=50.0
+ist.rest_kwh=0.00
+exit=0

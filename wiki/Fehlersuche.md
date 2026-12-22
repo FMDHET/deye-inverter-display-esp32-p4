@@ -78,7 +78,13 @@ Weiter weg vom Router ist nur 2,4 GHz zuverlässig; 5 GHz kommt durch Wände vie
 Manche Betriebssysteme merken sich, dass ein Netz kein Portal hat. Einfach `http://192.168.4.1` direkt im Browser aufrufen.
 
 **Nach einem Update ist das Gerät nicht mehr erreichbar.**
-Zugangsdaten liegen in einem Speicherbereich, der Updates übersteht — es sei denn, die Speicheraufteilung selbst wurde geändert. Dann hilft nur die Ersteinrichtung per USB.
+Zugangsdaten liegen in einem Speicherbereich, der Updates übersteht — es sei denn, die Speicheraufteilung selbst wurde geändert. Dann hilft nur die Ersteinrichtung per USB. Steht stattdessen das Notfall-WLAN und im Reiter „System" „Einstellungsspeicher nicht lesbar", siehe [unten](#der-einstellungsspeicher-ist-nicht-lesbar).
+
+**Ein gelöschtes WLAN ist nach dem Neustart wieder da.**
+Bis Build 432 möglich, wenn das Gerät noch den Einzeleintrag aus der Zeit vor der Netzliste hatte. Behoben: siehe [Einstellungen](Einstellungen#wlan). Meldet das Löschen einen Speicherfehler, bleibt das Netz sichtbar gespeichert, statt still wiederzukommen.
+
+**Im Web-Spiegel bleibt ein Regler „kleben".**
+Bis Build 432 möglich, wenn die Verbindung beim Ziehen abriss. Jetzt lässt das Gerät nach 2,5 Sekunden ohne Lebenszeichen selbst los, siehe [Web-Mirror](Web-Mirror#wie-die-eingaben-zurückkommen).
 
 ## Geräte im Netzwerk (Modbus-TCP)
 
@@ -201,7 +207,7 @@ Das Fatale daran: nichts war offensichtlich kaputt. Es lief alles, die Zahlen sa
 
 Die Konsequenz steckt heute an drei Stellen im Code:
 
-* Der gefälschte Zähler fragt vor jeder Antwort `modbus_tcp_grid_w_fresh(&w, 12000)` — „gib mir den Netzwert, aber nur, wenn er höchstens 12 Sekunden alt ist."
+* Der gefälschte Zähler fragt vor jeder Antwort `modbus_tcp_grid_w_fresh(&w, 4000)` — „gib mir den Netzwert, aber nur, wenn er höchstens 12 Sekunden alt ist."
 * Bekommt er ein „nein", meldet er **0 Watt** — nicht den letzten bekannten Wert. Er **antwortet aber weiterhin**, denn Schweigen würde der Deye als Zählerausfall werten und auf seinen eigenen Stromwandler umschalten.
 * Nach jedem Speichern der Geräteliste gilt der Netzwert absichtlich als ungültig, bis er wieder frisch gelesen wurde.
 
@@ -285,6 +291,19 @@ Danach: Schlüssel richtig herum eingetragen (privater Schlüssel des Geräts, �
 Keepalive auf 25 Sekunden setzen. Ohne regelmäßiges Lebenszeichen wirft der Router den Verbindungseintrag weg, und Antworten von außen finden nicht mehr zurück.
 
 ## Einstellungen
+
+### Der Einstellungsspeicher ist nicht lesbar
+
+**Woran man es erkennt:** Im Reiter „System" steht ganz oben „Einstellungsspeicher nicht lesbar", die Notfallseite `/recovery` zeigt dieselbe Zeile, `GET /ota` meldet `"nvs":"degraded"` mit `nvs_reason` und `start_fail` enthält `nvs`. Das Gerät läuft mit Werkseinstellungen (kein gespeichertes WLAN, also Notfall-WLAN), und nichts lässt sich speichern.
+
+**Was passiert ist:** Der Speicher ließ sich beim Start nicht öffnen — entweder ist keine freie Seite mehr da (`NO_FREE_PAGES`), oder er wurde von einer **neueren** Firmware in einem Format geschrieben, das diese nicht kennt (`NEW_VERSION_FOUND`, typisch nach dem Zurückgehen auf eine ältere Version). Bis Build 432 hat die Firmware in beiden Fällen den ganzen Speicher gelöscht und neu angelegt. Dort liegen aber nicht nur Einstellungen, sondern auch die Rücknahmedaten: ob der Deye in einem Zwangsbetrieb steht und an welcher Adresse, und die Originalwerte des Fronius. Die Wechselrichter werden durch das Löschen nicht zurückgestellt — ein Zwangsbetrieb wäre geblieben, und niemand hätte mehr davon gewusst.
+
+**Was das Gerät jetzt tut:** nichts löschen. Die Daten bleiben im Flash. Solange der Zustand anhält, werden keine neuen Zwangsbetriebe an Deye oder Fronius angenommen (der Merker dafür ließe sich nicht speichern), und von sich aus nimmt das Gerät nichts zurück — es weiß nicht, was zurückzunehmen wäre, und schickt deshalb auch nichts an ein nur vermutetes Gerät. Sicherung und Import sind gesperrt. Eine neu eingespielte Firmware wird in diesem Zustand nicht bestätigt.
+
+**Auswege:**
+
+1. **Die Firmware zurückholen, die den Speicher geschrieben hat** (Rollback auf der Notfallseite oder deren Datei einspielen). Dann ist alles wieder da, einschließlich einer offenen Rücknahme.
+2. **Löschen** — ausdrücklich und bestätigt: am Gerät im Reiter „System" (zweimal tippen innerhalb von zehn Sekunden) oder auf `/recovery` (dort ist `ALLES LOESCHEN` einzutippen; als Skript `POST /api/cfg/nvs_erase` mit `{"confirm":"ALLES LOESCHEN"}`). Verloren gehen **alle Einstellungen, die WLAN-Zugänge und Passwörter, die Akku-Sperren und die Rücknahmedaten** für Deye und Fronius. Deshalb vorher an beiden Wechselrichtern nachsehen, dass kein Zwangsbetrieb läuft, und danach neu einrichten oder die Sicherung einspielen. Das Löschen gibt es nur in diesem Zustand; ein lesbarer Speicher wird darüber nicht gelöscht.
 
 **Gespeicherte Werte scheinen verloren.**
 Wenn ein Reiter leer erscheint und ein Druck auf „Speichern" die Konfiguration löscht, wurde der Einstellungsbildschirm zu früh im Startvorgang aufgebaut — dann liest er aus noch leeren Programmteilen. Er muss in `main.c` **zuletzt** kommen, siehe [Architektur](Architektur#die-startreihenfolge).

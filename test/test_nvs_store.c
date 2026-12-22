@@ -13,7 +13,8 @@
 typedef struct { uint8_t a; uint16_t b; char s[8]; } cfg_v1_t;
 typedef struct { uint8_t a; uint16_t b; char s[8]; uint32_t added; } cfg_v2_t;
 
-static void reset(void) { fake_nvs_store_reset(); }
+/* A fresh device: empty partition, opened without error. */
+static void reset(void) { fake_nvs_store_reset(); nvs_store_init(); }
 
 /* ------------------------- the normal case ----------------------------- */
 
@@ -167,14 +168,112 @@ static void test_web_password_is_empty_until_set(void)
 
 /* -------------------------- a damaged partition ------------------------ */
 
-static void test_init_erases_a_damaged_partition(void)
+/* The partition holds the only record of what this device did to the two
+ * inverters. A start error must leave it in flash -- the firmware used to
+ * erase everything here and come up "clean", with a Deye still charging and
+ * a Fronius still blocked and nothing left that knew. */
+typedef struct { uint8_t active; uint16_t orig[4]; } fs_state_like_t;
+
+static void store_undo_records(void)
 {
     reset();
+    CHECK_I(nvs_store_init(), ESP_OK);
     nvs_store_set_sls_a(63);
-    fake_nvs_flash_init_rc = ESP_ERR_NVS_NO_FREE_PAGES;
+    CHECK_I(nvs_store_set_deye_mode(2), ESP_OK);          /* forced mode marker */
+    CHECK_I(nvs_store_set_deye_power(3500), ESP_OK);
+    CHECK_I(nvs_store_set_deye_target(0, 7), ESP_OK);     /* bus 0, slave 7     */
+    fs_state_like_t fs = { .active = 1, .orig = { 100, 100, 0, 3 } };
+    CHECK_I(nvs_store_set_fs_state(&fs, sizeof(fs)), ESP_OK);   /* Fronius base values */
+}
 
-    CHECK_I(nvs_store_init(), ESP_OK);        /* erases and retries */
-    CHECK_I(nvs_store_get_sls_a(), 35);       /* settings are gone, as expected */
+static void start_error_keeps_everything(esp_err_t start_err)
+{
+    store_undo_records();
+    fake_nvs_flash_init_rc = start_err;
+
+    CHECK_I(nvs_store_init(), start_err);     /* reported, not papered over */
+    CHECK(nvs_store_degraded());
+    CHECK_I(nvs_store_init_error(), start_err);
+    CHECK(nvs_store_degraded_reason()[0] != '\0');
+
+    /* Nothing was erased: the records are still in flash. */
+    CHECK_I(fake_nvs_size("modbus", "dmode"), 1);
+    CHECK_I(fake_nvs_size("modbus", "dpwr"), 2);
+    CHECK_I(fake_nvs_size("modbus", "dtgt"), 2);
+    CHECK_I(fake_nvs_size("em", "fsblk"), (int)sizeof(fs_state_like_t));
+    CHECK_I(fake_nvs_size("modbus", "sls_a"), 1);
+
+    /* Getters answer their defaults -- which is exactly why the control code
+     * has to ask nvs_store_degraded(): "mode 0, no target" is not a fact. */
+    CHECK_I(nvs_store_get_deye_mode(), 0);
+    uint8_t bus = 1, slave = 1;
+    nvs_store_get_deye_target(&bus, &slave);
+    CHECK_I(bus, 0xFF);
+    CHECK_I(slave, 0xFF);
+    fs_state_like_t fs;
+    memset(&fs, 0, sizeof(fs));
+    CHECK(nvs_store_get_fs_state(&fs, sizeof(fs)) != ESP_OK);
+    CHECK_I(fs.active, 0);
+    CHECK_I(nvs_store_get_sls_a(), 35);
+    CHECK_I((int)nvs_store_free_entries(), 0);
+    char psk[NVS_AP_PSK_MAX];
+    CHECK(nvs_store_get_ap_psk(psk, sizeof(psk)) != ESP_OK);   /* the backup refuses */
+
+    /* Setters fail and change nothing: a "Normal" written over the stored
+     * marker would destroy the record the next readable start needs. */
+    CHECK(nvs_store_set_deye_mode(0) != ESP_OK);
+    CHECK(nvs_store_set_deye_target(1, 1) != ESP_OK);
+    fs_state_like_t none = { 0 };
+    CHECK(nvs_store_set_fs_state(&none, sizeof(none)) != ESP_OK);
+    CHECK(nvs_store_set_sls_a(16) != ESP_OK);
+    CHECK(nvs_store_set_wifi_list("x", 1) != ESP_OK);
+    CHECK(nvs_store_set_sec_order("a,b") != ESP_OK);
+    CHECK(nvs_store_clear_sta() != ESP_OK);
+
+    /* A start that CAN read the partition (the firmware that wrote it, after
+     * going back) finds every record as it was. */
+    CHECK_I(nvs_store_init(), ESP_OK);
+    CHECK(!nvs_store_degraded());
+    CHECK_I(nvs_store_get_deye_mode(), 2);
+    CHECK_I(nvs_store_get_deye_power(), 3500);
+    nvs_store_get_deye_target(&bus, &slave);
+    CHECK_I(bus, 0);
+    CHECK_I(slave, 7);
+    CHECK_I(nvs_store_get_fs_state(&fs, sizeof(fs)), ESP_OK);
+    CHECK_I(fs.active, 1);
+    CHECK_I(fs.orig[3], 3);
+    CHECK_I(nvs_store_get_sls_a(), 63);
+}
+
+static void test_no_free_pages_keeps_the_undo_records(void)
+{
+    start_error_keeps_everything(ESP_ERR_NVS_NO_FREE_PAGES);
+}
+
+static void test_newer_format_keeps_the_undo_records(void)
+{
+    start_error_keeps_everything(ESP_ERR_NVS_NEW_VERSION_FOUND);
+}
+
+/* Erasing is the operator's order, and only the way out of the recovery
+ * state: a healthy partition is never erased through it. */
+static void test_erase_is_explicit_and_only_in_the_recovery_state(void)
+{
+    store_undo_records();
+    CHECK_I(nvs_store_erase_all(), ESP_ERR_INVALID_STATE);      /* healthy: refused */
+    CHECK_I(nvs_store_get_deye_mode(), 2);
+
+    fake_nvs_flash_init_rc = ESP_ERR_NVS_NEW_VERSION_FOUND;
+    CHECK(nvs_store_init() != ESP_OK);
+    CHECK_I(fake_nvs_size("modbus", "dmode"), 1);               /* still there */
+
+    CHECK_I(nvs_store_erase_all(), ESP_OK);
+    CHECK(!nvs_store_degraded());
+    CHECK_I(fake_nvs_size("modbus", "dmode"), -1);              /* now it is gone */
+    CHECK_I(fake_nvs_size("em", "fsblk"), -1);
+    CHECK_I(nvs_store_get_sls_a(), 35);
+    CHECK_I(nvs_store_set_sls_a(50), ESP_OK);                   /* and usable again */
+    CHECK_I(nvs_store_get_sls_a(), 50);
 }
 
 /* The efficiency curve is statistics in the partition that holds every
@@ -240,7 +339,9 @@ int main(void)
     RUN(test_scalars_round_trip_and_default);
     RUN(test_ap_password_falls_back_to_the_documented_default);
     RUN(test_web_password_is_empty_until_set);
-    RUN(test_init_erases_a_damaged_partition);
+    RUN(test_no_free_pages_keeps_the_undo_records);
+    RUN(test_newer_format_keeps_the_undo_records);
+    RUN(test_erase_is_explicit_and_only_in_the_recovery_state);
     RUN(test_the_curve_gives_way_when_nvs_runs_full);
     RUN(test_section_order);
     return t_report("nvs_store");

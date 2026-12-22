@@ -28,7 +28,10 @@
  *   - one direction may not take longer than the 2-hour limit of a forced
  *     mode, because a retune does not restart that clock (deye_ctrl_retune);
  *   - the SLS export guard keeps working: it throttles a discharge step like
- *     any other, and the step simply measures the power it got.
+ *     any other, and the step simply measures the power it got -- marked
+ *     `throttled`;
+ *   - nothing is measured before the inverter has confirmed the step's power
+ *     (SWEEP_CONFIRM_MAX_S), and an order deye_ctrl refuses ends the sweep.
  * Within a direction only the power is rewritten (one register when
  * discharging, two when charging), so a whole sweep costs a few dozen
  * EEPROM writes in the inverter. The results live in RAM; a restart ends a
@@ -45,6 +48,15 @@
 #define SWEEP_PAUSE_S      60      /* Normal between the two directions      */
 #define SWEEP_OFFLINE_S    30      /* Deye silent this long -> abort         */
 #define SWEEP_DIR_MAX_S    (110 * 60)  /* under deye_ctrl's 2 h, with margin */
+/* A step is measured only once the inverter has CONFIRMED its power (the
+ * order's number, the current set-points, the power read back). Past the
+ * settling time the sweep waits this much longer for that -- three of
+ * deye_ctrl's 10-s retries -- then ends: a step measured under another power
+ * is worse than none. A power the inverter refuses ends it at once. */
+#define SWEEP_CONFIRM_MAX_S     30
+/* ... and the confirmation must be this old before measuring starts (the
+ * battery register lags by about three poll rounds). */
+#define SWEEP_CONFIRM_SETTLE_S  6
 
 #define SWEEP_DIR_DIS      0x01
 #define SWEEP_DIR_CHG      0x02
@@ -71,6 +83,12 @@ typedef struct {
     uint8_t  soc0, soc1;   /* at the start / end of the measuring window     */
     uint16_t n;            /* counted rounds in the measuring window         */
     uint16_t n_grid;       /* ... of those with a fresh grid reading         */
+    /* The SLS export guard held the power below target_w at some point of
+     * the step: its means belong to a lower power than the step is named
+     * for (rounds between a throttle and its confirmation are not counted). */
+    uint8_t  throttled;
+    uint16_t late_s;       /* measuring began this long after the settling
+                            * time, waiting for the inverter's confirmation  */
     /* Sums over the n counted rounds (W); the means are sum / n.
      * in/out as in the curve: discharge in = bat+PV, out = AC; charge
      * in = AC, out = bat+PV. ac is the Deye's AC power, + = delivers. */

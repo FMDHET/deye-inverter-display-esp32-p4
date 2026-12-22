@@ -11,7 +11,9 @@
 #include "ntp_client.h"
 #include "wg_client.h"
 #include "webauth.h"
+#include "em_cfg.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +95,18 @@ static lv_obj_t       *s_mb_kbd;
 static int             s_mb_edit_idx;
 static int             s_mb_devn;
 static mb_dev_cfg_t    s_mb_devs[MB_MAX_DEVICES];
+/* The STORED list as it was when s_mb_devs was loaded. The web page and
+ * /meter/gridsel write the same list; before this copy is saved it is compared
+ * with what is stored now, so a newer configuration is never overwritten by
+ * an older working copy (see mb_stored_changed). */
+static mb_dev_cfg_t    s_mb_base[MB_MAX_DEVICES];
+static int             s_mb_basen;
+static lv_obj_t       *s_mb_note;       /* tab: outcome of the last save / conflict */
+static lv_obj_t       *s_mb_dlg_title;  /* dialog bar: title, or why it did not save */
+/* The steering meter is about to change: the first tap names it, the second
+ * tap on the SAME button does it. */
+enum { MB_CONFIRM_NONE = 0, MB_CONFIRM_SAVE, MB_CONFIRM_DEL };
+static uint8_t         s_mb_confirm;
 
 /* Modbus-RTU tab: per-bus switch + role + slave-id + baud */
 static lv_obj_t       *s_rtu_status;
@@ -234,12 +248,33 @@ static void ssid_btn_cb(lv_event_t *e)
     open_pwd_dialog(ssid);
 }
 
+/* A note in the WLAN status line that stays for a while. The storage results
+ * of adding and forgetting a network used to go nowhere: the list just kept
+ * (or lost) an entry, and a network that could not be erased was back after
+ * the next restart without anyone having been told. */
+#define WIFI_NOTE_MS 20000
+static char     s_wifi_note[80];
+static uint32_t s_wifi_note_at;
+
+static void wifi_note(const char *txt)
+{
+    snprintf(s_wifi_note, sizeof(s_wifi_note), "%s", txt ? txt : "");
+    s_wifi_note_at = lv_tick_get();
+}
+
 static void pwd_connect_cb(lv_event_t *e)
 {
     (void)e;
     const char *psk = lv_textarea_get_text(s_pwd_ta);
     ESP_LOGI(TAG, "Connect attempt to %s", s_pending_ssid);
-    wifi_mgr_set_sta(s_pending_ssid, psk);
+    /* Connects in every case; the result says whether it is SAVED. */
+    esp_err_t r = wifi_mgr_set_sta(s_pending_ssid, psk);
+    if (r == ESP_ERR_NO_MEM)
+        wifi_note(LV_SYMBOL_WARNING " Liste voll \xe2\x80\x94 Netz NICHT gespeichert");
+    else if (r != ESP_OK)
+        wifi_note(LV_SYMBOL_WARNING " Speichern fehlgeschlagen \xe2\x80\x94 Netz NICHT gespeichert");
+    else
+        wifi_note("");
     close_pwd_dialog();
 }
 
@@ -276,7 +311,16 @@ static void saved_refresh_async(void *p)
 static void saved_remove_cb(lv_event_t *e)
 {
     const char *ssid = lv_event_get_user_data(e);
-    if (ssid && ssid[0]) wifi_mgr_remove_cred(ssid);
+    if (ssid && ssid[0]) {
+        esp_err_t r = wifi_mgr_remove_cred(ssid);
+        if (r != ESP_OK && r != ESP_ERR_NOT_FOUND) {
+            /* Not erased in flash: the entry stays in the list, and says why. */
+            ESP_LOGE(TAG, "WiFi network not forgotten: %s", esp_err_to_name(r));
+            wifi_note(LV_SYMBOL_WARNING " L\xc3\xb6schen fehlgeschlagen \xe2\x80\x94 Netz bleibt gespeichert");
+        } else {
+            wifi_note("");
+        }
+    }
     /* Rebuild AFTER this event finishes -- we'd otherwise free the very button
      * that is currently handling the click. */
     lv_async_call(saved_refresh_async, NULL);
@@ -364,8 +408,14 @@ static void wifi_refresh(void)
     default:                      state_str = "?";           state_col = COL_SUB;  break;
     }
 
-    char buf[96];
-    snprintf(buf, sizeof(buf), "Status: %s", state_str);
+    char buf[176];
+    if (s_wifi_note[0] && lv_tick_elaps(s_wifi_note_at) < WIFI_NOTE_MS) {
+        snprintf(buf, sizeof(buf), "Status: %s   %s", state_str, s_wifi_note);
+        state_col = COL_WARN;
+    } else {
+        s_wifi_note[0] = '\0';
+        snprintf(buf, sizeof(buf), "Status: %s", state_str);
+    }
     lv_label_set_text(s_wifi_status_lbl, buf);
     lv_obj_set_style_text_color(s_wifi_status_lbl, state_col, 0);
 
@@ -745,12 +795,20 @@ static void mb_refresh(void)
     modbus_tcp_status_t st;
     modbus_tcp_get_status(&st);
 
+    /* A quantity without a source right now is NAN (modbus_tcp.h): "--". */
+    char v[7][12];
+    const float val[7] = { st.pv_w, st.house_w, st.grid_w, st.deye_w, st.deye_soc,
+                           st.byd_w, st.byd_soc };
+    for (int i = 0; i < 7; i++) {
+        if (mb_val_ok(val[i])) snprintf(v[i], sizeof(v[i]), "%d", (int)lroundf(val[i]));
+        else                   snprintf(v[i], sizeof(v[i]), "--");
+    }
     char buf[200];
     snprintf(buf, sizeof(buf),
              "%u/%u verbunden   (Polls %u, Fehler %u)\n"
-             "PV %.0f W  Haus %.0f W  Netz %.0f W  Deye %.0f W (%.0f%%)  BYD %.0f W (%.0f%%)",
+             "PV %s W  Haus %s W  Netz %s W  Deye %s W (%s%%)  BYD %s W (%s%%)",
              st.connected, st.dev_count, (unsigned)st.poll_count, (unsigned)st.err_count,
-             st.pv_w, st.house_w, st.grid_w, st.deye_w, st.deye_soc, st.byd_w, st.byd_soc);
+             v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
     lv_label_set_text(s_mb_status, buf);
     lv_obj_set_style_text_color(s_mb_status,
         st.connected ? COL_OK : (st.dev_count ? COL_WARN : COL_SUB), 0);
@@ -778,7 +836,10 @@ static void mb_rebuild_list(void)
 {
     if (!s_mb_list) return;
     lv_obj_clean(s_mb_list);
+    memset(s_mb_devs, 0, sizeof(s_mb_devs));
     s_mb_devn = modbus_tcp_get_devices(s_mb_devs, MB_MAX_DEVICES);
+    memcpy(s_mb_base, s_mb_devs, sizeof(s_mb_base));
+    s_mb_basen = s_mb_devn;
     int act = mb_active_grid(s_mb_devs, s_mb_devn);
     for (int i = 0; i < s_mb_devn; i++) {
         char line[160];
@@ -817,7 +878,57 @@ static void dev_dialog_close(void)
         s_mb_dialog = NULL;
         s_mb_kbd    = NULL;
         s_active_ta = NULL;
+        s_mb_dlg_title = NULL;
     }
+    s_mb_confirm = MB_CONFIRM_NONE;
+}
+
+/* One line under the device list: what the last save did, or why it did not. */
+static void mb_note(const char *txt, bool warn)
+{
+    if (!s_mb_note) return;
+    lv_label_set_text(s_mb_note, txt ? txt : "");
+    lv_obj_set_style_text_color(s_mb_note, warn ? COL_WARN : COL_OK, 0);
+}
+
+/* The same inside the open dialog, where the title is. */
+static void mb_dlg_msg(const char *txt)
+{
+    if (!s_mb_dlg_title) return;
+    lv_obj_set_style_text_font(s_mb_dlg_title, F_SM, 0);
+    lv_obj_set_style_text_color(s_mb_dlg_title, COL_WARN, 0);
+    lv_label_set_text(s_mb_dlg_title, txt);
+    lv_obj_center(s_mb_dlg_title);
+}
+
+/* True when the stored list is no longer the one this screen loaded: somebody
+ * saved a newer one (web settings, the meter choice on /meter, a restored
+ * backup) while it was open. Compared by content, so it needs no counter that
+ * every writer would have to remember to bump. */
+static bool mb_stored_changed(void)
+{
+    static mb_dev_cfg_t now[MB_MAX_DEVICES];     /* LVGL task only */
+    memset(now, 0, sizeof(now));
+    int n = modbus_tcp_get_devices(now, MB_MAX_DEVICES);
+    return n != s_mb_basen ||
+           (n > 0 && memcmp(now, s_mb_base, (size_t)n * sizeof(now[0])) != 0);
+}
+
+/* Refuse to save over a newer list: drop the edit, show the current state. */
+static bool mb_conflict(void)
+{
+    if (!mb_stored_changed()) return false;
+    ESP_LOGW("ui_settings", "device list was changed elsewhere -- display edit not saved");
+    dev_dialog_close();
+    mb_rebuild_list();
+    mb_note(LV_SYMBOL_WARNING "  Die Ger\xc3\xa4teliste wurde inzwischen anderswo ge\xc3\xa4ndert "
+            "(Web). Nichts gespeichert \xe2\x80\x94 die Liste zeigt jetzt den aktuellen Stand.", true);
+    return true;
+}
+
+static const char *mb_dev_label(const mb_dev_cfg_t *d)
+{
+    return d->name[0] ? d->name : (d->ip[0] ? d->ip : "?");
 }
 
 static void dev_cancel_cb(lv_event_t *e) { (void)e; dev_dialog_close(); }
@@ -871,29 +982,119 @@ static void dev_save_cb(lv_event_t *e)
      * it away from every other device. Off on all of them = the first grid
      * meter in the list steers (mb_active_grid). */
     c.ctrl    = (c.role == MB_ROLE_GRID && lv_obj_has_state(s_mb_ctrl, LV_STATE_CHECKED)) ? 1 : 0;
-    if (c.ctrl)
-        for (int i = 0; i < s_mb_devn; i++) s_mb_devs[i].ctrl = 0;
 
-    if (s_mb_edit_idx >= 0 && s_mb_edit_idx < s_mb_devn) {
-        s_mb_devs[s_mb_edit_idx] = c;
-    } else if (s_mb_devn < MB_MAX_DEVICES) {
-        s_mb_devs[s_mb_devn++] = c;
+    /* Manufacturer and type together: not every driver delivers every type
+     * (a Deye never publishes a grid value). Same rule as the web settings. */
+    if (!mb_mfr_role_ok(c.mfr, c.role)) {
+        mb_dlg_msg(c.mfr == MB_MFR_DEYE   ? "Deye: nur Wechselrichter oder Batterie"
+                 : c.mfr == MB_MFR_ELTAKO ? "Eltako: nur als Z\xc3\xa4hler"
+                                          : "Fronius: nicht als Z\xc3\xa4hler vor dem Deye");
+        s_mb_confirm = MB_CONFIRM_NONE;
+        return;
     }
-    modbus_tcp_set_devices(s_mb_devs, s_mb_devn);
+    /* Somebody saved a newer list meanwhile: this copy must not go over it. */
+    if (mb_conflict()) return;
+
+    /* Build the new list in a copy; s_mb_devs stays what is stored until the
+     * write has succeeded. */
+    static mb_dev_cfg_t nl[MB_MAX_DEVICES];        /* LVGL task only */
+    int nn = s_mb_devn;
+    memcpy(nl, s_mb_devs, sizeof(nl));
+    if (c.ctrl)
+        for (int i = 0; i < nn; i++) nl[i].ctrl = 0;
+    if (s_mb_edit_idx >= 0 && s_mb_edit_idx < nn) {
+        nl[s_mb_edit_idx] = c;
+    } else if (nn < MB_MAX_DEVICES) {
+        nl[nn++] = c;
+    } else {
+        mb_dlg_msg("Ger\xc3\xa4teliste ist voll");
+        return;
+    }
+
+    /* The meter the Deye regulates on is about to change (another one takes
+     * over, or there is none left): say so and save only on the second tap. */
+    int was = mb_active_grid(s_mb_devs, s_mb_devn), now = mb_active_grid(nl, nn);
+    bool path = was != now;
+    if (!path && was >= 0)             /* same slot: is it still the same meter? */
+        path = strcmp(s_mb_devs[was].ip, nl[was].ip) != 0 ||
+               s_mb_devs[was].port   != nl[was].port ||
+               s_mb_devs[was].slave  != nl[was].slave ||
+               s_mb_devs[was].mfr    != nl[was].mfr ||
+               s_mb_devs[was].invert != nl[was].invert;
+    if (path && s_mb_confirm != MB_CONFIRM_SAVE) {
+        char m[120];
+        if (now < 0)
+            snprintf(m, sizeof(m), "Danach regelt KEIN Z\xc3\xa4hler den Deye. Nochmal Speichern");
+        else if (was != now)
+            snprintf(m, sizeof(m), "Deye regelt dann auf \"%.23s\". Nochmal Speichern",
+                     mb_dev_label(&nl[now]));
+        else
+            snprintf(m, sizeof(m), "\xc3\x84ndert den Z\xc3\xa4hler, auf den der Deye regelt. "
+                                   "Nochmal Speichern");
+        mb_dlg_msg(m);
+        s_mb_confirm = MB_CONFIRM_SAVE;
+        return;
+    }
+
+    esp_err_t sr = modbus_tcp_set_devices(nl, nn);
     dev_dialog_close();
-    mb_rebuild_list();
+    mb_rebuild_list();                 /* shows what is stored, saved or not */
+    if (sr != ESP_OK) {
+        ESP_LOGE("ui_settings", "device list not saved: %s", esp_err_to_name(sr));
+        mb_note(LV_SYMBOL_WARNING "  Speichern fehlgeschlagen \xe2\x80\x94 die Ger\xc3\xa4teliste "
+                "ist unver\xc3\xa4ndert.", true);
+    } else if (path) {
+        int act = mb_active_grid(s_mb_devs, s_mb_devn);
+        char m[120];
+        if (act >= 0) snprintf(m, sizeof(m), LV_SYMBOL_OK "  Gespeichert. Der Deye regelt jetzt auf \"%.23s\".",
+                               mb_dev_label(&s_mb_devs[act]));
+        else          snprintf(m, sizeof(m), LV_SYMBOL_WARNING "  Gespeichert. Kein Netzz\xc3\xa4hler regelt den Deye.");
+        mb_note(m, act < 0);
+    } else {
+        mb_note(LV_SYMBOL_OK "  Gespeichert.", false);
+    }
 }
 
 static void dev_del_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_mb_edit_idx >= 0 && s_mb_edit_idx < s_mb_devn) {
-        for (int i = s_mb_edit_idx; i < s_mb_devn - 1; i++) s_mb_devs[i] = s_mb_devs[i + 1];
-        s_mb_devn--;
-        modbus_tcp_set_devices(s_mb_devs, s_mb_devn);
+    if (mb_conflict()) return;
+    if (s_mb_edit_idx < 0 || s_mb_edit_idx >= s_mb_devn) {
+        dev_dialog_close();
+        mb_rebuild_list();
+        return;
     }
+    int idx = s_mb_edit_idx;
+    bool steers = idx == mb_active_grid(s_mb_devs, s_mb_devn);
+    if (steers && s_mb_confirm != MB_CONFIRM_DEL) {
+        mb_dlg_msg("Auf dieses Ger\xc3\xa4t regelt der Deye. Nochmal L\xc3\xb6schen");
+        s_mb_confirm = MB_CONFIRM_DEL;
+        return;
+    }
+    static mb_dev_cfg_t nl[MB_MAX_DEVICES];        /* LVGL task only */
+    memcpy(nl, s_mb_devs, sizeof(nl));
+    for (int i = idx; i < s_mb_devn - 1; i++) nl[i] = nl[i + 1];
+
+    /* The devices behind the deleted one move up; the PV planes that name
+     * their meter by position move with them -- planes first, then the list,
+     * and back again if the list cannot be saved (em_cfg.h). */
+    int8_t old_meter[EM_MAX_PLANES];
+    int planes = em_cfg_dev_removed(idx, old_meter);
+    esp_err_t r = planes < 0 ? ESP_FAIL : modbus_tcp_set_devices(nl, s_mb_devn - 1);
+    if (r != ESP_OK && planes > 0) em_cfg_restore_meters(old_meter);
+
     dev_dialog_close();
     mb_rebuild_list();
+    if (r != ESP_OK) {
+        ESP_LOGE("ui_settings", "device not deleted: %s", esp_err_to_name(r));
+        mb_note(LV_SYMBOL_WARNING "  L\xc3\xb6schen fehlgeschlagen \xe2\x80\x94 die Ger\xc3\xa4teliste "
+                "ist unver\xc3\xa4ndert.", true);
+    } else if (planes > 0) {
+        mb_note(LV_SYMBOL_OK "  Gel\xc3\xb6scht. PV-Felder des Energiemanagers wurden auf die "
+                "neue Reihenfolge umgestellt \xe2\x80\x94 bitte dort pr\xc3\xbc""fen.", false);
+    } else {
+        mb_note(LV_SYMBOL_OK "  Gel\xc3\xb6scht.", false);
+    }
 }
 
 /* German QWERTZ keyboard maps for the device name field.
@@ -927,6 +1128,12 @@ static const lv_btnmatrix_ctrl_t s_kb_ctrl_de_upper[] = {
 
 static void open_dev_dialog(int idx)
 {
+    /* The list on screen may be older than what is stored (changed in the web
+     * since it was drawn): then the tapped row is not necessarily that device
+     * any more. Reload instead of opening. */
+    if (mb_conflict()) return;
+    mb_note("", false);
+    s_mb_confirm  = MB_CONFIRM_NONE;
     s_mb_edit_idx = idx;
     mb_dev_cfg_t c;
     memset(&c, 0, sizeof(c));
@@ -969,7 +1176,13 @@ static void open_dev_dialog(int idx)
     lv_obj_t *title = lv_label_create(dbar);
     lv_label_set_text(title, idx < 0 ? "Neues Gerät" : "Gerät bearbeiten");
     lv_obj_set_style_text_font(title, F_LG, 0);
+    /* Also carries the reason when Speichern does not save (mb_dlg_msg):
+     * bounded to the space between the two buttons. */
+    lv_obj_set_style_max_width(title, 440, 0);
+    lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(title);
+    s_mb_dlg_title = title;
 
     lv_obj_t *save = lv_button_create(dbar);
     lv_obj_set_size(save, 170, 40);
@@ -1141,11 +1354,14 @@ static void modbus_tab_build(lv_obj_t *parent)
      * it is only shown while this tab is active. */
 
     s_mb_list = lv_list_create(parent);
-    lv_obj_set_size(s_mb_list, LV_PCT(100), 336);
+    lv_obj_set_size(s_mb_list, LV_PCT(100), 300);
     lv_obj_align(s_mb_list, LV_ALIGN_TOP_LEFT, 0, 52);
     lv_obj_set_style_bg_color(s_mb_list, COL_PANEL, 0);
     lv_obj_set_style_border_color(s_mb_list, COL_PANEL2, 0);
     lv_obj_set_style_border_width(s_mb_list, 1, 0);
+
+    /* Below the list: what the last save did (or why it was refused). */
+    s_mb_note = wrap_label(parent, LV_PCT(100), 0, 358, "");
 
     mb_rebuild_list();
     mb_refresh();
@@ -1188,9 +1404,12 @@ static void mb_rtu_refresh(void)
         } else {
             warn |= !b->online;
             o += snprintf(buf + o, sizeof(buf) - o,
-                          "%s%s: Master %s   Polls %u  Fehler %u   Akku %.0f W / %.0f %%",
+                          "%s%s: Master %s   Polls %u  Fehler %u   Akku %.0f W / ",
                           i ? "\n" : "", busn, b->online ? "online" : "offline",
-                          (unsigned)b->polls, (unsigned)b->errs, b->a, b->b);
+                          (unsigned)b->polls, (unsigned)b->errs, b->a);
+            /* No valid SoC (F04): a dash, not "nan %". */
+            o += isfinite(b->b) ? snprintf(buf + o, sizeof(buf) - o, "%.0f %%", b->b)
+                                : snprintf(buf + o, sizeof(buf) - o, "\xe2\x80\x93 %%");
         }
     }
     lv_label_set_text(s_rtu_status, buf);
@@ -1299,8 +1518,13 @@ static void rtu_save_cb(lv_event_t *e)
     }
     if (s_rtu_hold)
         c.slave_hold_s = (uint8_t)RTU_HOLDS[lv_dropdown_get_selected(s_rtu_hold)];
-    modbus_rtu_set_cfg(&c);
+    esp_err_t rc_set = modbus_rtu_set_cfg(&c);
     mb_rtu_refresh();
+    /* The widgets jump back without a word otherwise: say why. */
+    if (rc_set == ESP_ERR_INVALID_STATE && s_gw_status) {
+        lv_label_set_text(s_gw_status, "Nicht gespeichert: Steuerbus gesperrt (Deye-Zwang aktiv oder Ruecknahme offen)");
+        lv_obj_set_style_text_color(s_gw_status, COL_WARN, 0);
+    }
 }
 
 /* One bus row: title + on/off switch + Rolle + Slave-ID + Baud dropdowns. */
@@ -1902,6 +2126,9 @@ static void tab_select(tab_id_t id)
         if (id == TAB_MBTCP) lv_obj_remove_flag(s_mb_add_btn, LV_OBJ_FLAG_HIDDEN);
         else                 lv_obj_add_flag(s_mb_add_btn,    LV_OBJ_FLAG_HIDDEN);
     }
+    /* Coming back to the device list: show what is stored NOW, not the copy
+     * from when the screen was built (the web may have saved since). */
+    if (id == TAB_MBTCP && !s_mb_dialog && mb_stored_changed()) mb_rebuild_list();
     if (s_wifi_scan_bar) {
         if (id == TAB_WIFI) lv_obj_remove_flag(s_wifi_scan_bar, LV_OBJ_FLAG_HIDDEN);
         else                lv_obj_add_flag(s_wifi_scan_bar,    LV_OBJ_FLAG_HIDDEN);
@@ -2096,7 +2323,7 @@ static void web_pw_status(void)
         lv_obj_set_style_text_color(s_web_status, on ? COL_OK : COL_WARN, 0);
     }
     if (s_ap_status) {
-        char psk[64] = "";
+        char psk[NVS_AP_PSK_MAX] = "";
         nvs_store_get_ap_psk(psk, sizeof(psk));
         size_t n = strlen(psk);
         const char *txt;
@@ -2128,16 +2355,21 @@ static void web_pw_save_cb(lv_event_t *e)
         char cur[WEB_AUTH_PW_MAX] = "";
         web_auth_get(cur, sizeof(cur));
         const char *txt = lv_textarea_get_text(s_web_pw);
-        if (txt && strcmp(cur, txt) != 0) web_auth_set(txt);
+        if (txt && strcmp(cur, txt) != 0 && web_auth_set(txt) != ESP_OK)
+            ESP_LOGW("ui_settings", "web password not saved (too long or NVS error)");
     }
     if (s_ap_pw) {
-        char cur[64] = "";
+        char cur[NVS_AP_PSK_MAX] = "";
         nvs_store_get_ap_psk(cur, sizeof(cur));
         const char *txt = lv_textarea_get_text(s_ap_pw);
         if (txt && strcmp(cur, txt) != 0) {
-            nvs_store_set_ap_psk(txt);
-            ESP_LOGW("ui_settings", "AP password changed -- takes effect the next "
-                                    "time the emergency WiFi comes up");
+            /* 8..63 BYTES: the text area counts characters, an umlaut is two. */
+            if (nvs_store_set_ap_psk(txt) == ESP_OK)
+                ESP_LOGW("ui_settings", "AP password changed -- takes effect the next "
+                                        "time the emergency WiFi comes up");
+            else
+                ESP_LOGW("ui_settings", "AP password not saved (8..%d bytes needed)",
+                         NVS_AP_PSK_MAX - 1);
         }
     }
     web_pw_status();
@@ -2159,6 +2391,86 @@ static void web_kbd_ready_cb(lv_event_t *e)
     web_pw_save_cb(NULL);            /* the tick on the keyboard saves */
 }
 
+/* ---- Einstellungsspeicher im Wiederherstellungszustand ----
+ * Shown only when NVS could not be opened at start (nvs_store.h). The
+ * firmware no longer erases the partition by itself; this is where the
+ * operator can order it, standing at the device, in two taps, with the text
+ * that says what is lost in front of them. */
+#define NVS_ERASE_ARM_MS 10000
+static lv_obj_t *s_nvs_btn, *s_nvs_btn_lbl, *s_nvs_status;
+static bool      s_nvs_armed;
+static uint32_t  s_nvs_armed_at;
+
+static void nvs_erase_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!nvs_store_degraded()) return;
+    if (!s_nvs_armed || lv_tick_elaps(s_nvs_armed_at) > NVS_ERASE_ARM_MS) {
+        s_nvs_armed    = true;
+        s_nvs_armed_at = lv_tick_get();
+        lv_label_set_text(s_nvs_btn_lbl, LV_SYMBOL_WARNING
+                          "  Wirklich ALLES l\xc3\xb6schen? Innerhalb 10 s nochmal tippen");
+        return;
+    }
+    s_nvs_armed = false;
+    ESP_LOGW("ui_settings", "NVS erase ordered on the display");
+    esp_err_t r = nvs_store_erase_all();
+    if (r == ESP_OK) {
+        lv_obj_add_flag(s_nvs_btn, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_nvs_status, LV_SYMBOL_OK
+            "  Gel\xc3\xb6scht. Das Ger\xc3\xa4t l\xc3\xa4uft mit Werkseinstellungen weiter und kann wieder "
+            "speichern: neu einrichten oder die Sicherung einspielen (Web, /config). "
+            "Deye und Fronius am Ger\xc3\xa4t selbst auf Normalbetrieb pr\xc3\xbc""fen.");
+        lv_obj_set_style_text_color(s_nvs_status, COL_OK, 0);
+    } else {
+        lv_label_set_text(s_nvs_btn_lbl, "Einstellungsspeicher l\xc3\xb6schen ...");
+        lv_label_set_text(s_nvs_status, LV_SYMBOL_WARNING
+            "  L\xc3\xb6schen fehlgeschlagen \xe2\x80\x94 der Speicher ist weiter nicht benutzbar.");
+        lv_obj_set_style_text_color(s_nvs_status, COL_WARN, 0);
+    }
+}
+
+static void nvs_recovery_build(lv_obj_t *parent)
+{
+    lv_obj_t *h = lv_label_create(parent);
+    lv_label_set_text(h, LV_SYMBOL_WARNING "  Einstellungsspeicher nicht lesbar");
+    lv_obj_set_style_text_font(h, F_MD, 0);
+    lv_obj_set_style_text_color(h, COL_WARN, 0);
+
+    static char txt[640];                      /* LVGL task only; off the stack */
+    snprintf(txt, sizeof(txt),
+        "Grund: %s. Nichts wurde gel\xc3\xb6scht \xe2\x80\x94 die Daten liegen noch im Ger\xc3\xa4t. "
+        "Solange das so ist, l\xc3\xa4uft es mit Werkseinstellungen, kann nichts speichern, "
+        "nimmt keinen neuen Zwangsbetrieb an und nimmt von sich aus nichts zur\xc3\xbc""ck.\n"
+        "Ausweg 1: die Firmware zur\xc3\xbc""ckholen, die den Speicher geschrieben hat "
+        "(Web: /recovery) \xe2\x80\x94 dann ist alles wieder da.\n"
+        "Ausweg 2: l\xc3\xb6schen. Verloren gehen dann ALLE Einstellungen, WLAN und "
+        "Passw\xc3\xb6rter \xe2\x80\x94 und die R\xc3\xbc""cknahmedaten: ob der Deye in einem "
+        "Zwangsbetrieb steht und an welcher Adresse, und die Originalwerte des Fronius. "
+        "Vorher an beiden Wechselrichtern pr\xc3\xbc""fen, dass kein Zwangsbetrieb l\xc3\xa4uft.",
+        nvs_store_degraded_reason());
+    lv_obj_t *t = lv_label_create(parent);
+    lv_label_set_text(t, txt);
+    lv_obj_set_style_text_font(t, F_SM, 0);
+    lv_obj_set_style_text_color(t, COL_TEXT, 0);
+    lv_obj_set_width(t, 520);
+    lv_label_set_long_mode(t, LV_LABEL_LONG_WRAP);
+
+    s_nvs_btn = lv_button_create(parent);
+    lv_obj_set_style_bg_color(s_nvs_btn, COL_WARN, 0);
+    lv_obj_add_event_cb(s_nvs_btn, nvs_erase_cb, LV_EVENT_CLICKED, NULL);
+    s_nvs_btn_lbl = lv_label_create(s_nvs_btn);
+    lv_label_set_text(s_nvs_btn_lbl, "Einstellungsspeicher l\xc3\xb6schen ...");
+    lv_obj_set_style_text_font(s_nvs_btn_lbl, F_SM, 0);
+    lv_obj_set_style_text_color(s_nvs_btn_lbl, COL_BG, 0);
+
+    s_nvs_status = lv_label_create(parent);
+    lv_label_set_text(s_nvs_status, "");
+    lv_obj_set_style_text_font(s_nvs_status, F_SM, 0);
+    lv_obj_set_width(s_nvs_status, 520);
+    lv_label_set_long_mode(s_nvs_status, LV_LABEL_LONG_WRAP);
+}
+
 static void system_tab_build(lv_obj_t *parent)
 {
     lv_obj_set_style_bg_opa(parent, LV_OPA_TRANSP, 0);
@@ -2172,6 +2484,9 @@ static void system_tab_build(lv_obj_t *parent)
     lv_obj_set_flex_align(parent, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
     lv_obj_set_style_pad_row(parent, 12, 0);
+
+    /* First on the page when it applies: nothing below can be saved then. */
+    if (nvs_store_degraded()) nvs_recovery_build(parent);
 
     lv_obj_t *hdr = lv_label_create(parent);
     lv_label_set_text(hdr, "Netzanschluss (SLS-Schalter)");
@@ -2254,12 +2569,12 @@ static void system_tab_build(lv_obj_t *parent)
     lv_obj_set_width(as, 560);
     lv_label_set_long_mode(as, LV_LABEL_LONG_WRAP);
 
-    char apsk[64] = "";
+    char apsk[NVS_AP_PSK_MAX] = "";
     nvs_store_get_ap_psk(apsk, sizeof(apsk));
     s_ap_pw = lv_textarea_create(parent);
     lv_textarea_set_one_line(s_ap_pw, true);
     lv_textarea_set_password_mode(s_ap_pw, true);
-    lv_textarea_set_max_length(s_ap_pw, 63);
+    lv_textarea_set_max_length(s_ap_pw, NVS_AP_PSK_MAX - 1);
     lv_textarea_set_placeholder_text(s_ap_pw, "mindestens 8 Zeichen");
     if (apsk[0]) lv_textarea_set_text(s_ap_pw, apsk);
     lv_obj_set_width(s_ap_pw, 320);
@@ -2407,5 +2722,12 @@ void ui_settings_open(void)
     if (!s_screen) return;     /* not built yet (early boot) -> ignore the tap */
     if (s_refresh_timer) lv_timer_resume(s_refresh_timer);
     wifi_refresh();
+    /* The device list is a copy of the stored one, taken when the screen was
+     * built at boot. Opening the settings again must not edit that old copy:
+     * a meter chosen in the web meanwhile would be written back by the next
+     * save here. A dialog left open belongs to the old copy as well. */
+    dev_dialog_close();
+    mb_rebuild_list();
+    mb_note("", false);
     lv_screen_load_anim(s_screen, LV_SCR_LOAD_ANIM_MOVE_LEFT, 220, 0, false);
 }

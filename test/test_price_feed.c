@@ -491,6 +491,56 @@ static void test_ec_fills_a_late_tomorrow(void)
     CHECK(isnan(ps.total.v[101 + 3]) == (((101 + 3) % 7) == 3));   /* its null stays a gap */
 }
 
+/* B3: the published series has a version. Energy-Charts fills in tomorrow
+ * while Tibber's stamp stays -- neither `fetched` nor `fc_fetched` moves, the
+ * version does. An answer that changes nothing leaves it alone. */
+static void test_rev_follows_the_content(void)
+{
+    reset(true);
+    int64_t t0 = lt(2026, 10, 21, 0, 0);
+    s_mixj.day = t0; s_mixj.last_ok = s_mixj.last_try = lt(2026, 10, 21, 23, 0);  /* mix quiet */
+    uint32_t r0 = price_feed_rev();
+    f_push(200, tibber_body(b1, sizeof(b1), t0, 96, 0, 0, 900, false));
+    price_feed_tick(lt(2026, 10, 21, 10, 0));
+    uint32_t r1 = price_feed_rev();
+    CHECK(r1 != r0);                                      /* today's prices arrived */
+    price_feed_get(&ps);
+    int64_t fetched = ps.fetched, fc = ps.fc_fetched;
+    CHECK_I(ps.total.n, 96);
+
+    /* quiet ticks: nothing fetched, nothing changes */
+    price_feed_tick(lt(2026, 10, 21, 12, 59));
+    CHECK_I(price_feed_rev(), r1);
+
+    /* 13:00: Tibber fails (stamp stays), Energy-Charts brings tomorrow */
+    f_push(503, "");
+    f_push(200, ec_body(b2, sizeof(b2), t0, 192, 900));
+    price_feed_tick(lt(2026, 10, 21, 13, 0));
+    CHECK_I(price_feed_rev(), r1);                        /* a failure is no new series */
+    price_feed_tick(lt(2026, 10, 21, 13, 0) + 10);
+    price_feed_get(&ps);
+    CHECK_I(ps.total.n, 192);
+    CHECK(ps.fetched == fetched);                         /* still Tibber's stamp ...   */
+    CHECK(ps.fc_fetched == fc);
+    uint32_t r2 = price_feed_rev();
+    CHECK(r2 != r1);                                      /* ... but a new version      */
+
+    /* composing the same content again is not a change */
+    compose(lt(2026, 10, 21, 13, 1), true);
+    CHECK_I(price_feed_rev(), r2);
+    /* one price moves: a change */
+    s_big->ecp.total.v[100] += 1.0f;
+    compose(lt(2026, 10, 21, 13, 2), true);
+    CHECK(price_feed_rev() != r2);
+    /* the day roll moves the series */
+    uint32_t r3 = price_feed_rev();
+    day_roll(lt(2026, 10, 22, 0, 6));
+    CHECK(price_feed_rev() != r3);
+    uint32_t r4 = price_feed_rev();
+    day_roll(lt(2026, 10, 22, 0, 7));                     /* already rolled */
+    CHECK_I(price_feed_rev(), r4);
+}
+
 static void test_mix(void)
 {
     reset(false);
@@ -1004,6 +1054,7 @@ int main(void)
     RUN(test_energy_charts);
     RUN(test_fallback);
     RUN(test_ec_fills_a_late_tomorrow);
+    RUN(test_rev_follows_the_content);
     RUN(test_mix);
     RUN(test_schedule_price);
     RUN(test_schedule_mix);

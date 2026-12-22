@@ -62,7 +62,9 @@ def main():
           f"dma_min {ota['dma_min'] // 1024} kB")
     print(f"Zähler  {'frisch' if served['fresh'] else 'VERALTET'}"
           f"{', STUMM' if served.get('quiet') else ''}, "
-          f"{served['req']} Antworten, letzte vor {served['age']} ms, "
+          f"{served['req']} Anfragen (letzte vor {served['age']} ms), "
+          f"{served.get('ans', '?')} beantwortet, "
+          f"{served.get('skip', 0)} bewusst ausgelassen, "
           f"Sollwert {served['sp']} W")
     print(f"Geräte  {live['conn']}/{live['dev']} verbunden, "
           f"{live['polls']} Abfragen, {live['err']} Fehler")
@@ -83,12 +85,25 @@ def main():
     if ota["dma_min"] < DMA_MIN_WARN:
         notes.append(f"dma_min bei {ota['dma_min'] // 1024} kB -- OTA wird riskant, "
                      f"etwas belegt internen DMA-Speicher")
-    if served["age"] > AGE_WARN_MS and served["req"] > 0:
+    # req/age zaehlen seit der Trennung von Anfragen und Antworten die GUELTIGEN
+    # ANFRAGEN des Deye. Eine aeltere Firmware (ohne 'ans') zaehlt dort nur ihre
+    # Antworten: schweigt sie absichtlich (quiet), sagt das Alter nichts ueber
+    # den Bus -- dann nicht auf einen Busfehler schliessen.
+    counts_requests = "ans" in served
+    if served["age"] > AGE_WARN_MS and served["req"] > 0 \
+            and (counts_requests or not served.get("quiet")):
         notes.append(f"der Deye hat seit {served['age'] // 1000} s nichts gefragt "
                      f"-- Zähler-Bus prüfen, notfalls Gerät stromlos machen")
-    if not served["fresh"]:
+    if served.get("quiet"):
+        notes.append(f"kein Netzmesswert seit {served.get('stale', '?')} s -- die Emulation "
+                     f"antwortet absichtlich nicht mehr, der Deye regelt mit seinem "
+                     f"eigenen Wandler (Netz-Zähler prüfen, nicht den RS485-Bus)")
+    elif not served["fresh"]:
         notes.append("kein frischer Netzmesswert -- die Emulation liefert 0 W "
                      "und verstummt nach der eingestellten Überbrückung")
+    if served.get("est"):
+        notes.append("Phasenaufteilung geschätzt -- der Phasenblock der letzten "
+                     "Messung fehlt, die Summe stimmt")
     if live["conn"] < live["dev"]:
         notes.append(f"{live['dev'] - live['conn']} Gerät(e) antworten nicht "
                      f"-- die angezeigten Summen sind unvollständig")

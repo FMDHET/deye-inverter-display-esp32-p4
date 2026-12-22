@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -19,7 +20,9 @@ _Static_assert(EM_CFG_SIZE_V3 == EM_CFG_SIZE_V2 + 12, "em_cfg_t v3 layout");
 _Static_assert(offsetof(em_cfg_t, v3) == EM_CFG_SIZE_V3, "em_cfg_t v4 fields start where v3 ended");
 _Static_assert(EM_CFG_SIZE_V4 == EM_CFG_SIZE_V3 + 20, "em_cfg_t v4 layout");
 _Static_assert(offsetof(em_cfg_t, inv_eur) == EM_CFG_SIZE_V4, "em_cfg_t v5 fields start where v4 ended");
-_Static_assert(sizeof(em_cfg_t) == EM_CFG_SIZE_V4 + 12, "em_cfg_t layout");
+_Static_assert(EM_CFG_SIZE_V5 == EM_CFG_SIZE_V4 + 12, "em_cfg_t v5 layout");
+_Static_assert(offsetof(em_cfg_t, rsv_until) == EM_CFG_SIZE_V5, "em_cfg_t v6 fields start where v5 ended");
+_Static_assert(sizeof(em_cfg_t) == EM_CFG_SIZE_V5 + 8, "em_cfg_t layout");
 
 static em_cfg_t     s_cfg = { .ver = EM_CFG_VER, .charge_kw = EM_DEF_CHARGE_KW,
                               .min_spread_ct = EM_DEF_MIN_SPREAD, .cycle_cost_ct = EM_DEF_CYCLE_COST,
@@ -132,6 +135,20 @@ static esp_err_t check(em_cfg_t *c, char *err, size_t len)
         if (c->cycles[b] > 50000)
             return refuse(err, len, "Zyklen 0 (nicht gesetzt) bis 50 000");
     }
+    /* The one-time reserve. Only what holds without a clock; whether the
+     * deadline is still ahead is em_cfg_rsv_check's (the form) and
+     * em_cfg_rsv_expired's (the energy manager). A target above the BYD's
+     * upper limit is not refused here: lowering that limit later must not
+     * fail on a reserve entered before -- the plan then says "not reachable". */
+    c->rsv_on = c->rsv_on ? 1 : 0;
+    if (c->rsv_soc > 100) return refuse(err, len, "Reserve-Ziel 10 bis 100 %");
+    if (c->rsv_on) {
+        if (c->rsv_soc < EM_RSV_SOC_MIN) return refuse(err, len, "Reserve-Ziel 10 bis 100 %");
+        if (c->rsv_until == 0)           return refuse(err, len, "Reserve: Termin fehlt");
+    } else {
+        c->rsv_until = 0;                /* no deadline without a reserve */
+    }
+    memset(c->_rsv4, 0, sizeof(c->_rsv4));
     c->v3 = 1;
     memset(c->_rsv3, 0, sizeof(c->_rsv3));
     c->epex_off = c->epex_off ? 1 : 0;
@@ -219,6 +236,91 @@ esp_err_t em_cfg_set(const em_cfg_t *in, char *err, size_t len)
     e = store(&c, err, len);
     if (e == ESP_OK)
         ESP_LOGI(TAG, "settings saved: %u PV planes, %.4f/%.4f", c.nplanes, c.lat, c.lon);
+    return e;
+}
+
+esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t len)
+{
+    if (!in) return refuse(err, len, "keine Angaben");
+    /* Heap, not stack: called from the httpd task below a JSON parse. */
+    em_cfg_t *c = malloc(sizeof(*c));
+    if (!c) return refuse(err, len, "kein Speicher");
+    *c = *in;
+    defaults(c);
+    esp_err_t e = check(c, err, len);
+    /* Everything is judged before anything is taken: a token that is
+     * refused must not leave the other fields saved behind it. */
+    if (e == ESP_OK && tok && !token_ok(tok))
+        e = refuse(err, len, "Tibber-Token: nur Buchstaben, Ziffern, - _ . (höchstens 95 Zeichen)");
+    if (e == ESP_OK) {
+        if (tok) {
+            memset(c->tibber_token, 0, sizeof(c->tibber_token));
+            memcpy(c->tibber_token, tok, strlen(tok));
+        } else {
+            portENTER_CRITICAL(&s_mux);
+            memcpy(c->tibber_token, s_cfg.tibber_token, sizeof(c->tibber_token));   /* kept */
+            portEXIT_CRITICAL(&s_mux);
+        }
+        e = store(c, err, len);             /* one write, then one swap */
+        if (e == ESP_OK)
+            ESP_LOGI(TAG, "settings saved: %u PV planes, %.4f/%.4f%s", c->nplanes, c->lat, c->lon,
+                     !tok ? "" : tok[0] ? ", Tibber token stored" : ", Tibber token deleted");
+    }
+    free(c);
+    return e;
+}
+
+int em_cfg_dev_removed(int removed, int8_t old[EM_MAX_PLANES])
+{
+    em_cfg_t c;
+    em_cfg_get(&c);
+    if (old) for (int i = 0; i < EM_MAX_PLANES; i++) old[i] = c.plane[i].meter;
+    int n = em_planes_dev_removed(c.plane, c.nplanes, removed);
+    if (n == 0) return 0;
+    if (store(&c, NULL, 0) != ESP_OK) return -1;
+    ESP_LOGW(TAG, "device %d removed: meter of %d PV plane(s) re-pointed", removed, n);
+    return n;
+}
+
+esp_err_t em_cfg_restore_meters(const int8_t old[EM_MAX_PLANES])
+{
+    if (!old) return ESP_ERR_INVALID_ARG;
+    em_cfg_t c;
+    em_cfg_get(&c);
+    for (int i = 0; i < EM_MAX_PLANES; i++) c.plane[i].meter = old[i];
+    return store(&c, NULL, 0);
+}
+
+esp_err_t em_cfg_rsv_check(const em_cfg_t *c, int64_t now, char *err, size_t len)
+{
+    if (!c) return refuse(err, len, "keine Angaben");
+    if (!c->rsv_on) return ESP_OK;
+    if (c->rsv_soc < EM_RSV_SOC_MIN || c->rsv_soc > 100)
+        return refuse(err, len, "Reserve-Ziel 10 bis 100 %");
+    if (now < EM_RSV_CLOCK_OK)
+        return refuse(err, len, "Reserve: Uhrzeit noch nicht bekannt");
+    if ((int64_t)c->rsv_until <= now)
+        return refuse(err, len, "Reserve: Termin liegt in der Vergangenheit");
+    if ((int64_t)c->rsv_until > now + EM_RSV_MAX_AHEAD_S)
+        return refuse(err, len, "Reserve: Termin höchstens 6 Tage voraus");
+    if (!(c->byd_kwh > 0.0f))
+        return refuse(err, len, "Reserve: Kapazität des BYD fehlt");
+    if (!c->byd_ctrl)
+        return refuse(err, len, "Reserve: BYD-Steuerung ist ausgeschaltet");
+    if (c->byd_max_soc && c->rsv_soc > c->byd_max_soc)
+        return refuse(err, len, "Reserve-Ziel liegt über der oberen Ladegrenze des BYD");
+    return ESP_OK;
+}
+
+esp_err_t em_cfg_rsv_clear(void)
+{
+    em_cfg_t c;
+    em_cfg_get(&c);
+    if (!c.rsv_on && c.rsv_until == 0) return ESP_OK;
+    c.rsv_on    = 0;
+    c.rsv_until = 0;
+    esp_err_t e = store(&c, NULL, 0);
+    if (e == ESP_OK) ESP_LOGI(TAG, "one-time reserve deleted");
     return e;
 }
 

@@ -44,7 +44,17 @@ void app_main(void)
     ESP_LOGI(TAG, "Firmware build %s  (#%d, %s)",
              DEYE_BUILD_VERSION_FULL, DEYE_BUILD_NUMBER, DEYE_BUILD_TIMESTAMP);
 
-    ESP_ERROR_CHECK(nvs_store_init());
+    /* No ESP_ERROR_CHECK and no erase: a partition this firmware cannot
+     * open keeps its data (the undo records of both inverters are in there),
+     * and the device comes up on defaults in the store's recovery state --
+     * see nvs_store.c. It is a failed start for a new image, and the control
+     * code asks nvs_store_degraded() before it sends anything on its own. */
+    esp_err_t nvs_err = nvs_store_init();
+    if (nvs_err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS: %s (%s) -- recovery state, nothing erased",
+                 esp_err_to_name(nvs_err), nvs_store_degraded_reason());
+        ota_note_start_failure("nvs");
+    }
 
     /* Mount the versioned asset FS and confirm it was flashed in lockstep
      * with this firmware (same build number). Non-fatal if absent. */
@@ -97,14 +107,27 @@ void app_main(void)
     err = wifi_mgr_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "wifi_mgr_init failed: %s", esp_err_to_name(err));
+        /* A failure of THIS start, not a router that is off: on record, so a
+         * new image is not confirmed after ten minutes as if only the network
+         * were missing. Nothing below this branch exists either -- no HTTP
+         * server, and no energy manager, which also means no automatic undo
+         * at the Fronius; that gets its own name on the record. */
+        ota_note_start_failure("wifi_init");
+        ota_note_start_failure("energy_mgr_not_started");
         /* No network -- but the RS485 side must run regardless: the Eastron
          * emulation is the inverter's meter. */
         err = modbus_rtu_start();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "modbus_rtu_start failed: %s", esp_err_to_name(err));
+            ota_note_start_failure("modbus_rtu");
         }
         deye_ctrl_start();
+        if (!deye_ctrl_started()) ota_note_start_failure("deye_ctrl");
     } else {
+        /* Radio up, but the task that reconnects and opens the fallback AP
+         * is missing: reachable now, gone for good after the first drop. */
+        if (wifi_mgr_start_result() == WIFI_MGR_START_NO_WORKER)
+            ota_note_start_failure("wifi_worker");
         /* Live web mirror of the display (MJPEG stream + touch) and the
          * captive portal that auto-opens it when joining the SoftAP. */
         err = web_mirror_init(panel);
@@ -114,11 +137,13 @@ void app_main(void)
         err = captive_start();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "captive_start failed: %s", esp_err_to_name(err));
+            ota_note_start_failure("http_server");   /* carries /ota itself */
         }
         /* Poll the Deye inverter over Modbus-TCP and feed the energy-flow UI. */
         err = modbus_tcp_start();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "modbus_tcp_start failed: %s", esp_err_to_name(err));
+            ota_note_start_failure("modbus_tcp");
         }
         /* Modbus-RTU: emulate an Eastron meter for the Deye + read the Deye.
          * Deliberately AFTER wifi_mgr_init: started before it, the slave bus
@@ -126,11 +151,14 @@ void app_main(void)
         err = modbus_rtu_start();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "modbus_rtu_start failed: %s", esp_err_to_name(err));
+            ota_note_start_failure("modbus_rtu");
         }
         deye_ctrl_start();   /* async writer task (needs modbus_rtu running) */
+        if (!deye_ctrl_started()) ota_note_start_failure("deye_ctrl");
         eff_sweep_init();    /* efficiency sweep, idle until started from /deye */
         em_cfg_init();       /* energy manager settings (Energie tab)          */
         em_mgr_start();      /* energy manager task: feeds, plan, actions      */
+        if (!em_mgr_started(0)) ota_note_start_failure("energy_mgr");
         /* Modbus-TCP <-> RTU bridge: serve the RS485 buses (i.e. the Deye's
          * registers) to LAN clients on port 502. Needs modbus_rtu running. */
         err = modbus_gw_start();
@@ -155,8 +183,9 @@ void app_main(void)
     }
     /* A freshly OTA'd image runs on probation. It is confirmed once the device
      * has been up a while and is reachable over the network -- not here, where
-     * nothing has run yet -- and after ten minutes regardless, so a failed
-     * WiFi init cannot leave a good image unconfirmed. See ota.c. */
+     * nothing has run yet -- and after ten minutes regardless when only the
+     * router is missing. A WiFi init that FAILED is on the record above and
+     * keeps the image unconfirmed. See ota.c / ota_probation.h. */
     ota_arm_confirm();
 #else
     ESP_LOGW(TAG, "WiFi disabled");

@@ -1,0 +1,43 @@
+# Flacher Preis: 30 ct, keine PV, 1 kW Hausverbrauch, 10-kWh-Akku bei 50 %.
+# A: Reserve 10 %, B: Reserve 40 %. Von Hand nachgerechnet (Verlustmodell des
+# Planers: Entladen kostet 0,09 + 0,004*P^2 kW, Leerlauf 0,05 kW):
+#  * Bei einem einzigen Preis lohnt keine Netzladung und kein Halten:
+#    laden_slots = 0, halten_slots = 0.
+#  * 1 kW ins Haus zieht 1,094 kW aus dem Akku = 0,2735 kWh je Viertelstunde.
+#    A hat 4 kWh ueber der Reserve: 14 volle Viertelstunden (3,829 kWh), in der
+#    15. reicht der Rest (0,171 kWh) noch fuer 0,593 kW, 0,407 kW kommen aus dem
+#    Netz. Danach 81 Viertelstunden 1 kW + 0,05 kW Leerlauf aus dem Netz:
+#    0,407*0,25 + 81*1,05*0,25 = 21,36 kWh, mal 30 ct = 6,41 EUR.
+#  * B hat 1 kWh: 3 volle Viertelstunden, in der 4. noch 0,626 kW, danach 92
+#    mit 1,05 kW: 0,374*0,25 + 92*0,2625 = 24,24 kWh = 7,27 EUR.
+#  * Unterschied: 2,88 kWh und 0,86 EUR mehr -- dafuer bleiben 3 kWh im Akku.
+tag=2026-06-02
+viertelstunden=96
+luecken=0
+messzeit_kurz=0
+messzeit_unbekannt=0
+start_soc=50.0
+a.bezug_kwh=21.36
+a.einspeisung_kwh=0.00
+a.kosten_eur=6.41
+a.erloes_eur=0.00
+a.netzladung_kwh=0.00
+a.laden_slots=0
+a.halten_slots=0
+a.soc_ende=10.0
+a.soc_min=10.0
+a.ohne_plan_eur=6.41
+b.bezug_kwh=24.24
+b.einspeisung_kwh=0.00
+b.kosten_eur=7.27
+b.erloes_eur=0.00
+b.netzladung_kwh=0.00
+b.laden_slots=0
+b.halten_slots=0
+b.soc_ende=40.0
+b.soc_min=40.0
+b.ohne_plan_eur=7.27
+diff.bezug_kwh=2.88
+diff.saldo_eur=0.86
+diff.endbestand_kwh=3.00
+exit=0

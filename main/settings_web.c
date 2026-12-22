@@ -5,7 +5,11 @@
  *
  *   GET  /api/cfg            everything, one JSON document
  *   POST /api/cfg/<section>  JSON body, section = dev | rtu | mqtt | ntp |
- *                            disp | wg | wifi
+ *                            disp | wg | wifi | nvs_erase
+ *
+ * nvs_erase is not a setting: it is the operator's explicit order to erase
+ * the whole settings partition, accepted only while the store is in its
+ * recovery state (nvs_store.h) and only with {"confirm":"ALLES LOESCHEN"}.
  *
  * Each section goes through the same setter the on-screen tab uses, so
  * clamping, NVS layout and "apply now" behave identically and stay in one
@@ -18,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cJSON.h"
 #include "esp_heap_caps.h"
@@ -25,6 +30,7 @@
 #include "lwip/sockets.h"
 
 #include "display.h"
+#include "em_cfg.h"
 #include "lvgl_port.h"
 #include "modbus_rtu.h"
 #include "modbus_tcp.h"
@@ -66,6 +72,51 @@ static esp_err_t send_ok(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+/* ------------------- which device does the browser mean? -------------------
+ * The page names a device by its position in the list. A second browser (or
+ * the touch display) may have changed the list since the page loaded it:
+ * with "Netz, Ost, West" on screen and "Netz" deleted elsewhere, "delete
+ * position 1" would hit West instead of Ost -- and re-point the PV planes for
+ * the wrong device. So GET hands out a fingerprint per entry ("key") and one
+ * of the whole list ("dev_rev"); a POST that edits or deletes an existing
+ * entry must return both, and is refused when either no longer matches. */
+static uint32_t fnv_add(uint32_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return h;
+}
+
+/* Field by field (never the struct's padding), strings up to their NUL. */
+static uint32_t dev_key(const mb_dev_cfg_t *d)
+{
+    uint32_t h = 2166136261u;
+    h = fnv_add(h, d->ip, strnlen(d->ip, sizeof(d->ip)));
+    h = fnv_add(h, "|", 1);
+    h = fnv_add(h, d->name, strnlen(d->name, sizeof(d->name)));
+    h = fnv_add(h, "|", 1);
+    const uint16_t w[3] = { d->port, d->poll_ms, d->timeout_ms };
+    const uint8_t  b[6] = { d->slave, d->mfr, d->role, d->enabled, d->invert, d->ctrl };
+    h = fnv_add(h, w, sizeof(w));
+    return fnv_add(h, b, sizeof(b));
+}
+
+static uint32_t dev_list_rev(const mb_dev_cfg_t *d, int n)
+{
+    uint32_t h = fnv_add(2166136261u, &n, sizeof(n));
+    for (int i = 0; i < n; i++) {
+        uint32_t k = dev_key(&d[i]);
+        h = fnv_add(h, &k, sizeof(k));
+    }
+    return h;
+}
+
+static void hex8(uint32_t v, char out[9]) { snprintf(out, 9, "%08lx", (unsigned long)v); }
+
+static bool s_post_stale;      /* the last post_dev() refused a stale list (single httpd task) */
+static const char DEV_STALE_MSG[] =
+    "Die Geräteliste wurde inzwischen geändert (anderer Browser oder Display) – bitte neu laden. Es wurde nichts geändert.";
+
 /* ------------------------------ GET ----------------------------------- */
 
 static void add_devices(cJSON *root)
@@ -89,8 +140,14 @@ static void add_devices(cJSON *root)
         cJSON_AddNumberToObject(o, "tmo", d[i].timeout_ms ? d[i].timeout_ms : MB_DEFAULT_TIMEOUT_MS);
         cJSON_AddNumberToObject(o, "inv", d[i].invert ? 1 : 0);
         cJSON_AddNumberToObject(o, "ctrl", i == act ? 1 : 0);
+        char hx[9];
+        hex8(dev_key(&d[i]), hx);
+        cJSON_AddStringToObject(o, "key", hx);
         cJSON_AddItemToArray(arr, o);
     }
+    char rv[9];
+    hex8(dev_list_rev(d, n), rv);
+    cJSON_AddStringToObject(root, "dev_rev", rv);
     free(d);
 
     cJSON *lim = cJSON_AddObjectToObject(root, "dev_lim");
@@ -109,6 +166,11 @@ static void add_devices(cJSON *root)
 static esp_err_t get_handler(httpd_req_t *req)
 {
     cJSON *root = cJSON_CreateObject();
+    /* The store's recovery state: what is shown below is then defaults, not
+     * the stored settings, and nothing can be saved (nvs_store.h). */
+    cJSON *nv = cJSON_AddObjectToObject(root, "nvs");
+    cJSON_AddBoolToObject(nv, "degraded", nvs_store_degraded());
+    cJSON_AddStringToObject(nv, "reason", nvs_store_degraded_reason());
     add_devices(root);
 
     mb_rtu_cfg_t rc;
@@ -231,11 +293,41 @@ static const char *post_dev(const cJSON *b)
     int n = modbus_tcp_get_devices(d, MB_MAX_DEVICES);
     int idx = jint(b, "idx", -1);
 
+    /* An existing entry is only touched when the caller proves it means the
+     * one stored at that position now: "key" and "rev" as GET /api/cfg gave
+     * them (see dev_key above). A new entry (idx < 0) needs neither. */
+    s_post_stale = false;
+    if (idx >= 0) {
+        const cJSON *jk = cJSON_GetObjectItem(b, "key"), *jr = cJSON_GetObjectItem(b, "rev");
+        char want_k[9] = "", want_r[9];
+        if (idx < n) hex8(dev_key(&d[idx]), want_k);
+        hex8(dev_list_rev(d, n), want_r);
+        if (!cJSON_IsString(jk) || !cJSON_IsString(jr)) {
+            free(d);
+            return "idx braucht key und rev aus GET /api/cfg (Seite neu laden)";
+        }
+        if (idx >= n || strcasecmp(jk->valuestring, want_k) || strcasecmp(jr->valuestring, want_r)) {
+            ESP_LOGW(TAG, "device %s refused: list changed since the page loaded it (idx %d of %d)",
+                     jint(b, "del", 0) ? "delete" : "edit", idx, n);
+            s_post_stale = true;
+            free(d);
+            return DEV_STALE_MSG;
+        }
+    }
+
+    /* A deleted device moves the ones behind it up by one. The PV planes of
+     * the energy manager name their meter by that position, so they are
+     * re-pointed in the same step (em_cfg.h) -- first the planes, then the
+     * list, and back again if the list cannot be saved. */
+    int    removed = -1, planes = 0;
+    int8_t old_meter[EM_MAX_PLANES];
+
     if (jint(b, "del", 0)) {
         if (idx < 0 || idx >= n) err = "Gerät gibt es nicht";
         else {
             for (int i = idx; i < n - 1; i++) d[i] = d[i + 1];
             n--;
+            removed = idx;
         }
     } else {
         if (idx >= n) err = "Gerät gibt es nicht";
@@ -261,6 +353,11 @@ static const char *post_dev(const cJSON *b)
             if (!err && (slave < 1 || slave > 247)) err = "Slave-ID 1…247";
             if (!err && (mfr < 0 || mfr >= MB_MFR_COUNT)) err = "Hersteller unbekannt";
             if (!err && (role < 0 || role >= MB_ROLE_COUNT)) err = "Geräte-Typ unbekannt";
+            /* Both together: not every driver delivers every type. */
+            if (!err && !mb_mfr_role_ok((uint8_t)mfr, (uint8_t)role))
+                err = mfr == MB_MFR_DEYE   ? "Ein Deye kann nur Wechselrichter oder Batterie sein, kein Zähler"
+                    : mfr == MB_MFR_ELTAKO ? "Ein Eltako ist ein Zähler, kein Wechselrichter und keine Batterie"
+                                           : "Fronius: nicht als Zähler vor dem Deye-WR";
             if (!err && poll && (poll < MB_MIN_POLL_MS || poll > MB_MAX_POLL_MS)) err = "Poll 200…60000 ms";
             if (!err && tmo && (tmo < MB_MIN_TIMEOUT_MS || tmo > MB_MAX_TIMEOUT_MS)) err = "Timeout 100…10000 ms";
             if (!err) {
@@ -279,8 +376,16 @@ static const char *post_dev(const cJSON *b)
             }
         }
     }
-    if (!err && modbus_tcp_set_devices(d, n) != ESP_OK) err = "Speichern fehlgeschlagen";
-    if (!err) ESP_LOGW(TAG, "device list changed via web (%d devices)", n);
+    if (!err && removed >= 0) {
+        planes = em_cfg_dev_removed(removed, old_meter);
+        if (planes < 0) err = "PV-Felder konnten nicht umgestellt werden, nichts gelöscht";
+    }
+    if (!err && modbus_tcp_set_devices(d, n) != ESP_OK) {
+        err = "Speichern fehlgeschlagen";
+        if (planes > 0) em_cfg_restore_meters(old_meter);
+    }
+    if (!err) ESP_LOGW(TAG, "device list changed via web (%d devices, %d PV plane refs moved)",
+                       n, planes);
     free(d);
     return err;
 }
@@ -306,7 +411,10 @@ static const char *post_rtu(const cJSON *b)
     int hold = jint(b, "hold", c.slave_hold_s);
     if (hold < 0 || hold > 255) return "Überbrückung 0…255";
     c.slave_hold_s = (uint8_t)hold;
-    if (modbus_rtu_set_cfg(&c) != ESP_OK) return "Speichern fehlgeschlagen";
+    esp_err_t se = modbus_rtu_set_cfg(&c);
+    if (se == ESP_ERR_INVALID_STATE)
+        return "Steuerbus, Adresse und Baudrate sind gesperrt: Deye-Zwangsbetrieb aktiv oder Rücknahme offen";
+    if (se != ESP_OK) return "Speichern fehlgeschlagen";
     ESP_LOGW(TAG, "Modbus-RTU settings changed via web");
     return NULL;
 }
@@ -425,7 +533,13 @@ static const char *post_wifi(const cJSON *b)
         if (!jstr(v, "psk", psk, sizeof(psk))) return "Passwort zu lang";
         if (psk[0] && strlen(psk) < 8) return "Passwort: mindestens 8 Zeichen";
         ESP_LOGW(TAG, "WiFi '%s' added via web -- connecting", ssid);
-        return wifi_mgr_set_sta(ssid, psk) == ESP_OK ? NULL : "Speichern fehlgeschlagen";
+        /* The connect attempt runs in every case; the answer says whether
+         * the network will still be known after a restart. */
+        esp_err_t e = wifi_mgr_set_sta(ssid, psk);
+        if (e == ESP_OK) return NULL;
+        if (e == ESP_ERR_NO_MEM)
+            return "Liste voll: Verbindung wird versucht, das Netz ist aber NICHT gespeichert";
+        return "Speichern fehlgeschlagen: Verbindung wird versucht, das Netz ist aber NICHT gespeichert";
     }
     if (cJSON_IsString(v = cJSON_GetObjectItem(b, "connect"))) {
         ESP_LOGW(TAG, "WiFi switch to '%s' via web", v->valuestring);
@@ -436,9 +550,35 @@ static const char *post_wifi(const cJSON *b)
         wifi_mgr_get_active_ssid(cur, sizeof(cur));
         if (!strcmp(cur, v->valuestring)) return "Das ist das Netz, über das du gerade verbunden bist";
         ESP_LOGW(TAG, "WiFi '%s' forgotten via web", v->valuestring);
-        return wifi_mgr_remove_cred(v->valuestring) == ESP_OK ? NULL : "Netz ist nicht gespeichert";
+        esp_err_t e = wifi_mgr_remove_cred(v->valuestring);
+        if (e == ESP_OK) return NULL;
+        if (e == ESP_ERR_NOT_FOUND) return "Netz ist nicht gespeichert";
+        /* Not erased in flash = still saved, and it says so: it would be
+         * back after the next restart otherwise. */
+        return "L\xc3\xb6schen fehlgeschlagen (Speicherfehler): das Netz ist weiterhin gespeichert";
     }
     return "add, connect oder del erwartet";
+}
+
+/* {"confirm":"ALLES LOESCHEN"} -- the way out of the store's recovery state.
+ * What goes: every setting, the WiFi networks and all passwords, and the
+ * records this device needs to undo its own interventions (Deye forced mode
+ * and its target, the Fronius values to put back). The inverters are not
+ * touched by this. No restart from here; the page offers it. */
+#define NVS_ERASE_CONFIRM "ALLES LOESCHEN"
+static const char *post_nvs_erase(const cJSON *b)
+{
+    if (!nvs_store_degraded())
+        return "Der Einstellungsspeicher ist in Ordnung -- hier wird nur im "
+               "Wiederherstellungszustand gel\xc3\xb6scht";
+    char c[24] = "";
+    if (!jstr(b, "confirm", c, sizeof(c)) || strcmp(c, NVS_ERASE_CONFIRM) != 0)
+        return "Best\xc3\xa4tigung fehlt: confirm muss \"" NVS_ERASE_CONFIRM "\" sein. Gel\xc3\xb6scht werden "
+               "alle Einstellungen, WLAN und Passw\xc3\xb6rter sowie die R\xc3\xbc""cknahmedaten "
+               "f\xc3\xbcr Deye und Fronius";
+    ESP_LOGW(TAG, "NVS erase ordered via web");
+    if (nvs_store_erase_all() != ESP_OK) return "L\xc3\xb6schen fehlgeschlagen -- Speicher unver\xc3\xa4ndert unbrauchbar";
+    return NULL;
 }
 
 static esp_err_t post_handler(httpd_req_t *req)
@@ -461,6 +601,7 @@ static esp_err_t post_handler(httpd_req_t *req)
     if (!cJSON_IsObject(b)) { cJSON_Delete(b); return send_err(req, "kein JSON"); }
 
     const char *err;
+    s_post_stale = false;
     if      (!strncmp(sec, "dev", 3))  err = post_dev(b);
     else if (!strncmp(sec, "rtu", 3))  err = post_rtu(b);
     else if (!strncmp(sec, "mqtt", 4)) err = post_mqtt(b);
@@ -468,8 +609,16 @@ static esp_err_t post_handler(httpd_req_t *req)
     else if (!strncmp(sec, "disp", 4)) err = post_disp(b);
     else if (!strncmp(sec, "wg", 2))   err = post_wg(b);
     else if (!strncmp(sec, "wifi", 4)) err = post_wifi(b);
+    else if (!strcmp(sec, "nvs_erase")) err = post_nvs_erase(b);
     else                               err = "Bereich unbekannt";
     cJSON_Delete(b);
+    if (err && s_post_stale) {         /* tells the page to reload its list */
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddBoolToObject(r, "ok", false);
+        cJSON_AddBoolToObject(r, "stale", true);
+        cJSON_AddStringToObject(r, "err", err);
+        return send_json(req, r);
+    }
     return err ? send_err(req, err) : send_ok(req);
 }
 

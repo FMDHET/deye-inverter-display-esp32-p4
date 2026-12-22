@@ -35,6 +35,26 @@ Was du brauchst: einen Broker im Netz. Meistens ist das **Mosquitto**, oft schon
 
 **HA Discovery**: siehe nächster Abschnitt.
 
+**Gespeicherte (retained) Befehle wirken nicht.** Der Broker stellt eine retained Nachricht bei jedem Abonnieren erneut zu, also nach jedem WLAN-Abriss. Sie sagt deshalb nichts darüber, was *jetzt* gewollt ist: Was inzwischen im Web, am Display oder vom Ladeplan entschieden wurde, ist neuer. Das Gerät ignoriert darum **jeden** retained Befehl, auf allen Kommando-Fächern:
+
+* `deye/mode/set` und `deye/power/set`,
+* alles unter `em/…/set`: der Zwangsbetrieb von BYD und Deye samt Leistung, Dauer und Ziel-SoC, die Akkusperren, die Betriebsart des Energiemanagers, seine Einstellungen (Ladeleistung, SoC-Grenze, Mindestvorteil, BYD-Steuerung) und „Preise neu holen“ / „Neu planen“.
+
+Das gilt ausdrücklich auch für ein gespeichertes **„Aus“**: Ein alter Stopp, der nach dem Wiederverbinden erneut zugestellt wird, beendet keinen Zwangsbetrieb, den inzwischen jemand im Web gestartet hat oder den der Ladeplan fährt. Und ein alter Brokerwert für Betriebsart oder Einstellungen überschreibt keine Änderung, die seither am Gerät gemacht wurde; die Einstellungen liegen ohnehin im Gerät und brauchen den Broker nicht als Gedächtnis. Ein Stopp, der gemeint ist, wird neu gesendet (ohne Retain) und wirkt sofort. Home Assistant sendet Befehle von sich aus ohne Retain.
+
+Eine einzige Ausnahme ist festgelegt: Ein retained „Normal“ auf `deye/mode/set` darf den Zwangsmodus beenden, den die klassische MQTT-Auswahl („Deye Modus“) selbst gestartet hat, und sonst keinen. Maßgeblich ist dabei die **Auftragsnummer**, nicht die Quelle „MQTT“: Das Gerät merkt sich die Nummer des Auftrags, den die Auswahl mit „Laden“ oder „Entladen“ gestartet hat. Das gespeicherte „Normal“ beendet genau diesen Auftrag, und nur solange er noch der laufende ist. Sobald irgendein anderer Auftrag dazwischenkam, ist die Ausnahme verfallen:
+
+* ein Auftrag vom Display, aus dem Web, vom Ladeplan oder der Preisschwelle, ebenso das Ende durch die Zeitbegrenzung,
+* ein **zeitgesteuerter MQTT-Auftrag** (`em/deye_force/set`) und die Übernahme eines Automatik-Auftrags über `deye/power/set`. Beide laufen ebenfalls unter der Quelle „MQTT“, sind aber nicht der Auftrag der Auswahl. Ein gespeichertes „Normal“ beendet sie nicht; den zeitgesteuerten Auftrag beendet ein neu gesendetes „Aus“ auf `em/deye_force/set`.
+
+Eine neue Leistung für den eigenen Auftrag der Auswahl (`deye/power/set`) ist kein neuer Auftrag, die Ausnahme bleibt bestehen. Nach einem Neustart gibt es keinen gemerkten Auftrag mehr. Greift die Ausnahme, steht das im Steuerprotokoll und als „Deye Normal (retained) angenommen …“ in `cmd_result`. Ein „Normal“, das jetzt jemand wählt (ohne Retain), beendet wie bisher jeden laufenden Zwangsmodus.
+
+Zustandsmeldungen bleiben retained. Der erste ignorierte retained Befehl seit dem Start steht im Steuerprotokoll (`GET /api/em/who`), damit auffällt, dass er am Broker liegt; löschen lässt er sich mit einer leeren retained Nachricht auf dasselbe Topic.
+
+**Ein abgelehnter Befehl bleibt nicht unsichtbar.** Nimmt das Gerät einen MQTT-Befehl nicht an (unbekannter Wert, Bereich überschritten, BYD-Steuerung nicht erlaubt, Uhr nicht gestellt, kein aktueller Ladestand, Rücknahme am früheren Gerät noch offen …), steht der Grund in der `state`-Nachricht (`cmd_result`, `cmd_refused`, `cmd_at`, siehe unten) und als Zeile mit der Quelle „MQTT“ im Steuerprotokoll. Vorher sprang in Home Assistant nur das Bedienelement kommentarlos zurück.
+
+**Ein Leistungsbefehl ändert nur die Leistung.** Im Normalbetrieb setzt `deye/power/set` nur den Vorwahlwert für den nächsten Zwangsmodus und schreibt kein Register. Läuft ein von Hand gestarteter Zwangsmodus, ändert sich die Leistung, die Laufzeit beginnt nicht neu. Läuft ein Auftrag der Automatik, übernimmt MQTT ihn als neuen Auftrag.
+
 **Steuerung erlauben**: Wer den Broker erreicht, kann sonst den Akku umschalten — MQTT kennt kein zweites Passwort neben dem des Brokers, und das [Passwort für die Web-Zugriffe](Einstellungen#system) hilft hier nicht. Ausgeschaltet passiert dreierlei: das Gerät abonniert die Kommando-Fächer gar nicht erst, ein trotzdem eintreffendes Kommando (etwa eine retained Nachricht aus einer früheren Sitzung) wird abgewiesen und der echte Zustand neu gemeldet, und die zwei Bedienelemente werden in Home Assistant **gelöscht** statt nur nicht mehr angeboten. Das Melden läuft unverändert weiter.
 
 > [!NOTE]
@@ -65,11 +85,18 @@ Der Inhalt von `state`:
   "deye_w": -3547,
   "deye_soc": 91,
   "deye_mode": "Normal",
-  "deye_power": 5000
+  "deye_power": 5000,
+  "cmd_result": "Deye Laden 5000 W abgelehnt – Steuerung derzeit nicht möglich (0x103)",
+  "cmd_refused": 1,
+  "cmd_at": "2026-12-21T18:04:11+0100"
 }
 ```
 
+Die letzten drei Felder beschreiben den **letzten MQTT-Befehl**: `cmd_result` ist ein Satz („… angenommen“ oder „… abgelehnt – Grund“; vor dem ersten Befehl „noch kein Befehl“), `cmd_refused` ist 1, solange der letzte Befehl abgelehnt wurde (der nächste angenommene setzt es auf 0), `cmd_at` der Zeitpunkt (`null` vor dem ersten Befehl oder ohne gestellte Uhr). Sie gelten für alle Kommando-Fächer, auch für die des Energiemanagers. Ein ignorierter retained Befehl zählt nicht als Befehl und ändert sie nicht.
+
 Vorzeichen: `grid_w` positiv heißt Bezug aus dem Netz, negativ heißt Einspeisung. Bei den Akkus heißt positiv entladen, negativ laden. Hier lädt der Deye also mit 3547 Watt und ist zu 91 Prozent voll.
+
+Eine Größe, deren Quelle gerade nicht antwortet (der Fronius mit dem BYD ist ausgefallen, der Deye-Bus schweigt), wird als `null` gesendet. Home Assistant zeigt dann „unbekannt“ statt des letzten Werts.
 
 ### Zählerstände der Eltako-Zähler
 
@@ -129,6 +156,8 @@ Diese Anzeigen entstehen:
 | Deye SoC | % | Batterie |
 
 Alle sind als Messwerte gekennzeichnet, also direkt für Verläufe und Statistiken brauchbar.
+
+Dazu drei Diagnose-Anzeigen zum letzten MQTT-Befehl (aus `cmd_result`, `cmd_refused`, `cmd_at`): **MQTT letzter Befehl** (Text), **MQTT-Befehl abgelehnt** (Problem-Anzeige, an solange der letzte Befehl abgelehnt wurde; taugt als Auslöser für eine Benachrichtigung) und **MQTT letzter Befehl um** (Zeitstempel).
 
 Für jeden Eltako-Zähler kommen zwei Energie-Anzeigen dazu, beim Netz-Zähler **Netz Bezug** und **Netz Einspeisung** (beim Erzeugungs- und Deye-Zähler heißen sie „… Bezug“ und „… Lieferung“). Sie sind in kWh und als stetig steigende Zählerstände gekennzeichnet (`total_increasing`). Genau das verlangt das **Energie-Dashboard** von Home Assistant: unter *Stromnetz* „Netz Bezug“ als Netzbezug und „Netz Einspeisung“ als Rückspeisung eintragen. Wird ein Zähler aus der Geräteliste entfernt, löscht das Gerät seine beiden Anzeigen wieder.
 

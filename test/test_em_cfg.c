@@ -122,6 +122,72 @@ static void test_the_token_only_changes_on_purpose(void)
     CHECK(!em_cfg_has_token());
 }
 
+/* C4: settings and token are one save. A refused token leaves the other
+ * fields as they were, a refused field leaves the token -- in RAM and in NVS. */
+static void test_settings_and_token_are_one_save(void)
+{
+    reset();
+    char err[100] = "";
+    em_cfg_t c = base();
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    CHECK_I(em_cfg_set_token("old-token", err, sizeof(err)), ESP_OK);
+
+    /* good fields, bad token: nothing is taken */
+    em_cfg_t n = base();
+    n.charge_kw = 4.5f; n.soc_max_pct = 80;
+    err[0] = '\0';
+    CHECK(em_cfg_set_all(&n, "bad token", err, sizeof(err)) != ESP_OK);
+    CHECK(strstr(err, "Tibber-Token") != NULL);
+    em_cfg_t g;
+    em_cfg_get(&g);
+    CHECK_F(g.charge_kw, 3.0, 1e-6);
+    CHECK_I(g.soc_max_pct, 95);
+    CHECK(strcmp(g.tibber_token, "old-token") == 0);
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();                               /* the restart: NVS says the same */
+    em_cfg_get(&g);
+    CHECK_F(g.charge_kw, 3.0, 1e-6);
+    CHECK(strcmp(g.tibber_token, "old-token") == 0);
+
+    /* bad field, good token: the token is not taken either */
+    n = base();
+    n.soc_min_pct = 90; n.soc_max_pct = 20;
+    CHECK(em_cfg_set_all(&n, "new-token", err, sizeof(err)) != ESP_OK);
+    em_cfg_get(&g);
+    CHECK(strcmp(g.tibber_token, "old-token") == 0);
+    CHECK_I(g.soc_max_pct, 95);
+
+    /* both good: both taken, with one write */
+    n = base();
+    n.charge_kw = 4.5f;
+    CHECK_I(em_cfg_set_all(&n, "new-token", err, sizeof(err)), ESP_OK);
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_get(&g);
+    CHECK_F(g.charge_kw, 4.5, 1e-6);
+    CHECK(strcmp(g.tibber_token, "new-token") == 0);
+
+    /* NULL keeps the token whatever stands in the candidate; "" deletes */
+    n = base();
+    snprintf(n.tibber_token, sizeof(n.tibber_token), "garbage in the field");
+    CHECK_I(em_cfg_set_all(&n, NULL, err, sizeof(err)), ESP_OK);
+    em_cfg_get(&g);
+    CHECK(strcmp(g.tibber_token, "new-token") == 0);
+    CHECK_F(g.charge_kw, 3.0, 1e-6);
+    CHECK_I(em_cfg_set_all(&n, "", err, sizeof(err)), ESP_OK);
+    CHECK(!em_cfg_has_token());
+
+    /* the write fails: nothing changes in RAM */
+    CHECK_I(em_cfg_set_token("kept", err, sizeof(err)), ESP_OK);
+    fake_nvs_fail = true;
+    n = base(); n.charge_kw = 6.0f;
+    CHECK(em_cfg_set_all(&n, "lost", err, sizeof(err)) != ESP_OK);
+    fake_nvs_fail = false;
+    em_cfg_get(&g);
+    CHECK_F(g.charge_kw, 3.0, 1e-6);
+    CHECK(strcmp(g.tibber_token, "kept") == 0);
+}
+
 static void test_defaults_for_an_old_record(void)
 {
     reset();
@@ -337,12 +403,180 @@ static void test_the_battery_prices(void)
     CHECK(em_cfg_set(&c, err, sizeof(err)) != ESP_OK);
 }
 
+/* The one-time reserve: "tomorrow at 07:00 at least 60 % in the BYD". A
+ * record from before has none; what is stored is checked without a clock,
+ * what is entered against one; after its deadline it is deleted. */
+static void test_the_one_time_reserve(void)
+{
+    const int64_t now = 1798000000LL;
+    reset();
+    em_cfg_t c = base();
+    c.byd_ctrl = 1;
+    char err[100] = "";
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    em_cfg_t old;
+    em_cfg_get(&old);
+    CHECK_I(sizeof(em_cfg_t), EM_CFG_SIZE_V5 + 8);
+    nvs_store_set_em_cfg(&old, EM_CFG_SIZE_V5);          /* what the build before left behind */
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_get(&c);
+    CHECK_I(c.nplanes, 2);                               /* the old record loads ... */
+    CHECK_I(c.byd_ctrl, 1);
+    CHECK_I(c.rsv_on, 0);                                /* ... without a reserve */
+    CHECK_I(c.rsv_until, 0);
+    CHECK(!em_cfg_rsv_expired(&c, now));
+    CHECK_I(em_cfg_rsv_check(&c, now, err, sizeof(err)), ESP_OK);   /* off: nothing to refuse */
+
+    c.rsv_on = 1; c.rsv_soc = 60; c.rsv_until = (uint32_t)(now + 18 * 3600);
+    CHECK_I(em_cfg_rsv_check(&c, now, err, sizeof(err)), ESP_OK);
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();                                       /* the restart */
+    em_cfg_get(&c);
+    CHECK_I(c.rsv_on, 1);
+    CHECK_I(c.rsv_soc, 60);
+    CHECK_I(c.rsv_until, now + 18 * 3600);
+    CHECK(!em_cfg_rsv_expired(&c, now));
+    CHECK(!em_cfg_rsv_expired(&c, now + 18 * 3600 - 1));
+    CHECK(em_cfg_rsv_expired(&c, now + 18 * 3600));      /* from the deadline on */
+    CHECK(!em_cfg_rsv_expired(&c, 0));                   /* never by a clock that is not set */
+    CHECK(!em_cfg_rsv_expired(&c, 86400));
+
+    /* Stored without a clock: only the target and "a deadline at all". */
+    for (int i = 0; i < 4; i++) {
+        em_cfg_t b;
+        em_cfg_get(&b);
+        switch (i) {
+        case 0: b.rsv_soc = 9; break;
+        case 1: b.rsv_soc = 101; break;
+        case 2: b.rsv_until = 0; break;
+        case 3: b.rsv_on = 0; b.rsv_soc = 150; break;    /* nonsense stays out even when off */
+        }
+        err[0] = '\0';
+        CHECK(em_cfg_set(&b, err, sizeof(err)) != ESP_OK);
+        CHECK(err[0] != '\0');
+    }
+    em_cfg_get(&c);
+    CHECK_I(c.rsv_soc, 60);                              /* nothing changed */
+
+    /* Entered against the clock. */
+    for (int i = 0; i < 7; i++) {
+        em_cfg_t b;
+        em_cfg_get(&b);
+        int64_t t = now;
+        switch (i) {
+        case 0: b.rsv_until = (uint32_t)now; break;                          /* now is past */
+        case 1: b.rsv_until = (uint32_t)(now + EM_RSV_MAX_AHEAD_S + 1); break;  /* beyond any horizon */
+        case 2: b.byd_kwh = 0.0f; break;
+        case 3: b.byd_ctrl = 0; break;
+        case 4: b.byd_max_soc = 55; break;                                   /* target above the limit */
+        case 5: t = 1000; break;                                             /* clock not set */
+        case 6: b.rsv_soc = 5; break;
+        }
+        err[0] = '\0';
+        CHECK(em_cfg_rsv_check(&b, t, err, sizeof(err)) != ESP_OK);
+        CHECK(err[0] != '\0');
+    }
+    em_cfg_get(&c);
+    c.rsv_until = (uint32_t)(now + EM_RSV_MAX_AHEAD_S);  /* six days: the limit itself is fine */
+    c.byd_max_soc = 60;
+    CHECK_I(em_cfg_rsv_check(&c, now, err, sizeof(err)), ESP_OK);
+
+    /* Lowering the BYD's upper limit later is not blocked by the reserve. */
+    em_cfg_get(&c);
+    c.byd_max_soc = 55;
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+
+    /* Deleted: gone after a restart too; the target stays as a suggestion. */
+    CHECK_I(em_cfg_rsv_clear(), ESP_OK);
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_get(&c);
+    CHECK_I(c.rsv_on, 0);
+    CHECK_I(c.rsv_until, 0);
+    CHECK_I(c.rsv_soc, 60);
+    CHECK_I(c.byd_max_soc, 55);                          /* the rest is untouched */
+    CHECK_I(c.nplanes, 2);
+    CHECK_I(em_cfg_rsv_clear(), ESP_OK);                 /* none: fine, nothing written */
+
+    /* Switched off by the form: the deadline goes with it. */
+    c.rsv_on = 1; c.rsv_until = (uint32_t)(now + 3600);
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    c.rsv_on = 0;
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    em_cfg_get(&c);
+    CHECK_I(c.rsv_until, 0);
+
+    /* A failed write keeps the reserve. */
+    c.rsv_on = 1; c.rsv_until = (uint32_t)(now + 3600);
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    fake_nvs_fail = true;
+    CHECK(em_cfg_rsv_clear() != ESP_OK);
+    fake_nvs_fail = false;
+    em_cfg_get(&c);
+    CHECK_I(c.rsv_on, 1);
+}
+
+/* "Netz, Ost, West" minus "Netz": the planes follow their devices. */
+static void test_deleting_a_device_moves_every_plane_reference(void)
+{
+    reset();
+    em_cfg_t c = base();
+    c.nplanes = 4;
+    c.plane[0].meter = 1;                     /* Ost  -> device 1 */
+    c.plane[1].meter = 2;                     /* West -> device 2 */
+    c.plane[2] = c.plane[1]; c.plane[2].meter = EM_METER_DEYE;
+    c.plane[3] = c.plane[1]; c.plane[3].meter = 0;           /* on the one that goes */
+    char err[100] = "";
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    CHECK_I(em_cfg_set_token("tok-123", err, sizeof(err)), ESP_OK);
+
+    int8_t old[EM_MAX_PLANES];
+    CHECK_I(em_cfg_dev_removed(0, old), 3);
+    em_cfg_t g;
+    em_cfg_get(&g);
+    CHECK_I(g.plane[0].meter, 0);             /* still Ost's inverter  */
+    CHECK_I(g.plane[1].meter, 1);             /* still West's inverter */
+    CHECK_I(g.plane[2].meter, EM_METER_DEYE);
+    CHECK_I(g.plane[3].meter, EM_METER_NONE); /* its device is gone    */
+    CHECK(strcmp(g.tibber_token, "tok-123") == 0);
+    CHECK_I(old[0], 1); CHECK_I(old[1], 2); CHECK_I(old[3], 0);
+
+    /* It is stored, not only in RAM. */
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    em_cfg_init();
+    em_cfg_get(&g);
+    CHECK_I(g.plane[0].meter, 0);
+    CHECK_I(g.plane[3].meter, EM_METER_NONE);
+
+    /* Deleting the LAST device touches nobody in front of it. */
+    CHECK_I(em_cfg_dev_removed(5, NULL), 0);
+    CHECK_I(em_cfg_dev_removed(-1, NULL), 0);
+
+    /* The device list could not be saved after all: back to what it was. */
+    CHECK_I(em_cfg_restore_meters(old), ESP_OK);
+    em_cfg_get(&g);
+    CHECK_I(g.plane[0].meter, 1);
+    CHECK_I(g.plane[1].meter, 2);
+    CHECK_I(g.plane[3].meter, 0);
+
+    /* A failed write changes nothing and says so. */
+    fake_nvs_fail = true;
+    CHECK_I(em_cfg_dev_removed(0, NULL), -1);
+    fake_nvs_fail = false;
+    em_cfg_get(&g);
+    CHECK_I(g.plane[0].meter, 1);
+    CHECK_I(g.plane[3].meter, 0);
+}
+
 int main(void)
 {
     RUN(test_a_good_record_is_stored_and_loaded);
     RUN(test_out_of_range_is_refused_and_changes_nothing);
     RUN(test_names_are_tidied);
     RUN(test_the_token_only_changes_on_purpose);
+    RUN(test_settings_and_token_are_one_save);
     RUN(test_the_byd_charge_cap);
     RUN(test_defaults_for_an_old_record);
     RUN(test_a_failed_write_keeps_the_old_settings);
@@ -350,5 +584,7 @@ int main(void)
     RUN(test_the_six_day_fields);
     RUN(test_the_price_thresholds);
     RUN(test_the_battery_prices);
+    RUN(test_the_one_time_reserve);
+    RUN(test_deleting_a_device_moves_every_plane_reference);
     return t_report("em_cfg");
 }

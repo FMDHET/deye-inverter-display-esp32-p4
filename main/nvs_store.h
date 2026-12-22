@@ -9,9 +9,23 @@
 extern "C" {
 #endif
 
-/* Initialises NVS (call once from app_main). Handles full-flash by
- * erasing the partition and re-initialising. */
+/* Initialises NVS (call once from app_main). NEVER erases: when the partition
+ * cannot be opened (no free page, format of a newer firmware, ...) the error
+ * is returned, the data stays in flash and the store is in its recovery state
+ * -- every getter answers its default, every setter fails. */
 esp_err_t nvs_store_init(void);
+/* True in that recovery state. "Nothing stored" is then NOT a fact: the Deye
+ * forced-mode marker and the Fronius values to put back may well be in flash,
+ * unread. Control code asks this before it sends an automatic order or an
+ * undo (which would go to a merely assumed device). */
+bool        nvs_store_degraded(void);
+esp_err_t   nvs_store_init_error(void);        /* what nvs_flash_init said   */
+const char *nvs_store_degraded_reason(void);   /* German, "" when healthy    */
+/* The operator's explicit way out of the recovery state: erase the whole
+ * partition and open it empty. Everything is lost -- settings, WiFi keys,
+ * passwords, and the undo records of both inverters. ESP_ERR_INVALID_STATE
+ * when the store is healthy (nothing is erased then). */
+esp_err_t   nvs_store_erase_all(void);
 
 /* ------------- WiFi STA credentials ------------- */
 /* On success, ssid/psk are filled and ESP_OK is returned.
@@ -34,6 +48,13 @@ esp_err_t nvs_store_set_wifi_good(const void *buf, size_t len);
 /* ------------- WiFi AP password (optional override) -------- */
 /* AP SSID is always "DeyeDisplay-XXYYZZ" (MAC suffix); only the
  * passphrase is configurable. Default falls back to "deyedisplay". */
+/* The ONE length limit for the AP passphrase, in BYTES including the
+ * terminator (WPA2: 8..63 bytes). Every buffer that holds it uses this -- the
+ * settings export once reserved 32 and lost every longer password.
+ * get: a missing key yields the default and ESP_OK; any other read failure
+ * also fills the default but returns the error. set: refuses <8 and >63 bytes. */
+#define NVS_AP_PSK_MAX     64
+#define NVS_AP_PSK_DEFAULT "deyedisplay"
 esp_err_t nvs_store_get_ap_psk(char *psk, size_t psk_sz);
 esp_err_t nvs_store_set_ap_psk(const char *psk);
 
@@ -41,6 +62,8 @@ esp_err_t nvs_store_set_ap_psk(const char *psk);
  * mirror's pointer injection, config export). Empty = no password, which is the
  * behaviour every device had before this existed. Set on the display, see
  * webauth.h for why. */
+/* get: nothing stored reads as "" with ESP_OK; a read failure reads as "" with
+ * the error. */
 esp_err_t nvs_store_get_web_pw(char *pw, size_t pw_sz);
 esp_err_t nvs_store_set_web_pw(const char *pw);
 
@@ -179,6 +202,18 @@ uint8_t   nvs_store_get_deye_mode(void);
 esp_err_t nvs_store_set_deye_mode(uint8_t mode);
 uint16_t  nvs_store_get_deye_power(void);
 esp_err_t nvs_store_set_deye_power(uint16_t w);
+/* The device a stored forced mode was written to: RTU bus index and slave id
+ * (0xFF/0xFF = never stored). */
+void      nvs_store_get_deye_target(uint8_t *bus, uint8_t *slave);
+esp_err_t nvs_store_set_deye_target(uint8_t bus, uint8_t slave);
+/* The operator's own Normal profile (deye_ctrl.c): one small blob whose first
+ * byte is its version. Its own key ("dnprof"), so a firmware that does not
+ * know it never opens it and keeps writing the fixed profile. get answers
+ * ESP_ERR_NVS_NOT_FOUND when none is stored; a longer record of a newer
+ * firmware is cut to `len` (the version byte tells). */
+esp_err_t nvs_store_get_deye_nprof(void *buf, size_t len);
+esp_err_t nvs_store_set_deye_nprof(const void *buf, size_t len);
+esp_err_t nvs_store_erase_deye_nprof(void);     /* ESP_OK also when none was stored */
 
 #ifdef __cplusplus
 }

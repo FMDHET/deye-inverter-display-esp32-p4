@@ -20,6 +20,8 @@
 #include "bat_cost.h"
 #include "load_weather.h"
 #include "em_savings.h"
+#include "ctl_log.h"
+#include "ctl_who.h"
 #include "cJSON.h"
 #include "esp_heap_caps.h"
 #include "esp_attr.h"
@@ -87,12 +89,30 @@ static esp_err_t read_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, buf);
 }
 
-/* GET /deye/write?addr=&val= -> {"ok":bool,"rc":N} (FC06 single register) */
+/* These endpoints CHANGE something and were reachable with GET only. A GET is
+ * supposed to be safe to repeat and to fetch ahead: a link preview, a browser
+ * prefetch or a crawler on the LAN could write a register (RFC 9110, 9.2.1).
+ * They are registered for POST now, with the same parameters in the query
+ * string and the same password check. GET keeps working in this release so
+ * existing home-automation calls do not break -- it leaves one warning per
+ * endpoint in the log and will be removed. */
+static void get_deprecated(httpd_req_t *req, bool *warned, const char *uri)
+{
+    if (req->method != HTTP_GET || *warned) return;
+    *warned = true;
+    ESP_LOGW(TAG, "GET %s changes state -- deprecated, use POST with the same "
+                  "parameters; GET will be removed in a later release", uri);
+}
+
+/* POST /deye/write?addr=&val=[&n=] -> {"ok":bool,"rc":N} (FC06 single register).
+ * GET: deprecated, see above. */
 static esp_err_t write_handler(httpd_req_t *req)
 {
     /* Writing arbitrary registers into the inverter -- the most dangerous
      * endpoint on the device. */
     if (!web_auth_ok(req)) return ESP_OK;
+    static bool warned;
+    get_deprecated(req, &warned, "/deye/write");
 
     int addr = qparam_int(req, "addr", -1);
     int val  = qparam_int(req, "val",  -1);
@@ -125,7 +145,7 @@ static esp_err_t write_handler(httpd_req_t *req)
 
 /* esp_http_server dispatches from a single task, so handlers never run
  * concurrently -- a static buffer keeps ~1.5 kB off the (6 kB) server stack. */
-#define LIVE_CAP 2048
+#define LIVE_CAP 3072
 static EXT_RAM_BSS_ATTR char s_live_json[LIVE_CAP];
 
 /* Append, saturating at cap-1. snprintf returns what it WOULD have written, so
@@ -189,11 +209,19 @@ static esp_err_t live_handler(httpd_req_t *req)
 
     int o = 0;
     o = jcat(s_live_json, LIVE_CAP, o,
-             "{\"valid\":%d,\"online\":%d,\"blocks\":%u,\"age\":%u,",
-             l.valid ? 1 : 0, l.online ? 1 : 0, l.blocks, (unsigned)l.age_ms);
+             "{\"valid\":%d,\"online\":%d,\"blocks\":%u,\"age\":%u,\"bus\":%d,",
+             l.valid ? 1 : 0, l.online ? 1 : 0, l.blocks, (unsigned)l.age_ms,
+             modbus_rtu_deye_bus());   /* the control bus these values and every
+                                        * Deye write belong to, -1 = none */
     o = jcat(s_live_json, LIVE_CAP, o,
-             "\"bat\":{\"soc\":%.0f,\"p\":%.0f,\"v\":%.2f,\"i\":%.2f,\"t\":%.1f},",
-             l.bat_soc, l.bat_p, l.bat_v, l.bat_i, l.bat_temp);
+             "\"bat\":{\"soc\":");
+    /* No valid SoC (register 588 not a percentage, F04): null, never "nan". */
+    o = (l.bat_soc_ok && isfinite(l.bat_soc))
+        ? jcat(s_live_json, LIVE_CAP, o, "%.0f", l.bat_soc)
+        : jcat(s_live_json, LIVE_CAP, o, "null");
+    o = jcat(s_live_json, LIVE_CAP, o,
+             ",\"p\":%.0f,\"v\":%.2f,\"i\":%.2f,\"t\":%.1f},",
+             l.bat_p, l.bat_v, l.bat_i, l.bat_temp);
     o = jcat(s_live_json, LIVE_CAP, o,
              "\"pv\":{\"total\":%.0f,\"p\":[%.0f,%.0f,%.0f,%.0f],"
              "\"v\":[%.1f,%.1f,%.1f,%.1f],\"i\":[%.1f,%.1f,%.1f,%.1f]},",
@@ -246,10 +274,21 @@ static esp_err_t live_handler(httpd_req_t *req)
     deye_ctrl_get_status(&cs);
     o = jcat(s_live_json, LIVE_CAP, o,
              "\"ctrl\":{\"mode\":%d,\"mode_name\":\"%s\",\"power\":%d,\"user_power\":%d,"
-             "\"age\":%u,\"left\":%u,\"checked\":%u,\"failed\":%u,\"writes\":%u}}",
+             "\"age\":%u,\"left\":%u,\"checked\":%u,\"failed\":%u,\"writes\":%u,"
+             "\"src\":%u,\"src_name\":\"%s\",\"seq\":%u,\"confirmed\":%u,\"pending\":%u,"
+             "\"confirmed_w\":%d,\"fail_reg\":%u,\"owed\":%u,\"owed_mode\":%u,\"owed_tries\":%u,"
+             "\"owed_s\":%u,\"retry_in\":%u,\"state\":%u,\"rev\":%u,\"confirmed_soc\":%u,"
+             "\"target_moved\":%u,\"tgt_bus\":%u,\"tgt_slave\":%u,"
+             "\"unchecked\":%u,\"unchecked_txt\":\"%s\",\"writer_ok\":%u}}",
              (int)cs.mode, deye_ctrl_mode_name(cs.mode), cs.power_w, cs.user_power_w,
              (unsigned)cs.age_s, (unsigned)cs.left_s,
-             (unsigned)cs.checked, (unsigned)cs.failed, (unsigned)cs.writes);
+             (unsigned)cs.checked, (unsigned)cs.failed, (unsigned)cs.writes,
+             (unsigned)cs.src, deye_ctrl_src_name((deye_src_t)cs.src), (unsigned)cs.seq,
+             (unsigned)cs.confirmed, (unsigned)cs.pending, cs.confirmed_w, (unsigned)cs.fail_reg,
+             (unsigned)cs.owed, (unsigned)cs.owed_mode, (unsigned)cs.owed_tries,
+             (unsigned)cs.owed_s, (unsigned)cs.retry_in_s, (unsigned)cs.state, (unsigned)cs.rev,
+             (unsigned)cs.confirmed_soc, (unsigned)cs.target_moved, (unsigned)cs.tgt_bus, (unsigned)cs.tgt_slave,
+             (unsigned)cs.unchecked, deye_ctrl_unchecked_de(cs.unchecked), (unsigned)cs.writer_ok);
     (void)o;
 
     httpd_resp_set_type(req, "application/json");
@@ -319,10 +358,12 @@ static esp_err_t curve_get_handler(httpd_req_t *req)
         float n = p->n ? (float)p->n : 1.0f, ng = p->n_grid ? (float)p->n_grid : 1.0f;
         o = jcat(b, CURVE_CAP, o,
                  "%s{\"m\":%u,\"st\":%u,\"t\":%u,\"n\":%u,\"ng\":%u,\"in\":%.1f,\"out\":%.1f,"
-                 "\"ac\":%.1f,\"pv\":%.0f,\"grid\":%.1f,\"acg\":%.1f,\"soc0\":%u,\"soc1\":%u}",
+                 "\"ac\":%.1f,\"pv\":%.0f,\"grid\":%.1f,\"acg\":%.1f,\"soc0\":%u,\"soc1\":%u,"
+                 "\"thr\":%u,\"late\":%u}",
                  i ? "," : "", p->mode, p->state, p->target_w, p->n, p->n_grid,
                  p->in_sum / n, p->out_sum / n, p->ac_sum / n, p->pv_sum / n,
-                 p->grid_sum / ng, p->ac_g_sum / ng, p->soc0, p->soc1);
+                 p->grid_sum / ng, p->ac_g_sum / ng, p->soc0, p->soc1,
+                 (unsigned)p->throttled, (unsigned)p->late_s);
     }
     o = jcat(b, CURVE_CAP, o, "]}}");
     (void)o;
@@ -403,6 +444,165 @@ static esp_err_t curve_post_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+/* GET /api/deye/normal -> what a return to "Normal" would change: per
+ * register the value in the inverter now and the one the fixed Normal
+ * profile writes. Reads the inverter (a few seconds on the bus), writes
+ * nothing. {"ok":true,"diff":n,"unknown":m,"rows":[{"reg","name","unit",
+ * "have","normal","known","differs"}]}; have is null where the register
+ * did not answer. "why"/"why_txt" say which profile "normal" is (the
+ * operator's own or the fixed one, and why); "profile" as below.
+ * GET /api/deye/normal?status=1 -> {"ok":true,"profile":{...}} without any
+ * bus access. */
+static const char *normal_reg_name(uint16_t reg, char *buf, size_t cap, const char **unit)
+{
+    *unit = "";
+    switch (reg) {
+    case 142: return "Betriebsmodus";
+    case 143: *unit = "W"; return "Verkaufsgrenze";
+    case 126: *unit = "W"; return "Ladeleistung";
+    case 127: return "Ladeparameter (Register 127)";
+    case 128: *unit = "A"; return "Ladestrom";
+    default: break;
+    }
+    if (reg >= 166 && reg <= 171) { *unit = "%"; snprintf(buf, cap, "Zeitfenster %u Ziel-SoC", (unsigned)(reg - 165)); return buf; }
+    if (reg >= 172 && reg <= 177) { snprintf(buf, cap, "Zeitfenster %u Netzladen", (unsigned)(reg - 171)); return buf; }
+    snprintf(buf, cap, "Register %u", (unsigned)reg);
+    return buf;
+}
+
+/* The operator's own Normal profile, as every answer of /api/deye/normal
+ * carries it: "profile":{"stored","why","why_txt","bus","slave","sn",
+ * "cur_bus","cur_slave","last","last_txt","vals":[{"reg","name","unit",
+ * "own","fixed"}]}. why = which profile the next Normal takes
+ * (deye_nprof_why_t, 1 = the own one); last = what the last Normal round
+ * since boot wrote (null = none yet). No bus access. */
+#define NORMAL_JSON_CAP (DEYE_NORMAL_ROWS * 330 + 900)
+static EXT_RAM_BSS_ATTR char s_normal_json[NORMAL_JSON_CAP];          /* single httpd task */
+static EXT_RAM_BSS_ATTR deye_nprof_status_t s_np_st;
+static EXT_RAM_BSS_ATTR deye_nprof_read_t   s_np_rd;
+
+static int normal_profile_json(char *out, size_t cap, int o)
+{
+    deye_nprof_status_t *st = &s_np_st;
+    deye_ctrl_nprof_status(st);
+    o = jcat(out, cap, o, "\"profile\":{\"stored\":%d,\"why\":%u,\"why_txt\":\"%s\",\"cur_bus\":%d,\"cur_slave\":%u,",
+             st->stored ? 1 : 0, (unsigned)st->why, deye_ctrl_nprof_why_de(st->why), st->cur_bus,
+             (unsigned)st->cur_slave);
+    if (st->last_valid) o = jcat(out, cap, o, "\"last\":%u,\"last_txt\":\"%s\",", (unsigned)st->last_why,
+                                 deye_ctrl_nprof_why_de(st->last_why));
+    else                o = jcat(out, cap, o, "\"last\":null,\"last_txt\":\"\",");
+    if (st->stored)     /* the serial is ten characters 0-9A-Za-z or empty (deye_ctrl) */
+        o = jcat(out, cap, o, "\"bus\":%u,\"slave\":%u,\"sn\":\"%s\",", (unsigned)st->prof.bus,
+                 (unsigned)st->prof.slave, st->prof.sn);
+    o = jcat(out, cap, o, "\"vals\":[");
+    for (int i = 0; i < DEYE_NORMAL_ROWS; i++) {
+        char nb[40];
+        const char *unit, *name = normal_reg_name(st->reg[i], nb, sizeof(nb), &unit);
+        o = jcat(out, cap, o, "%s{\"reg\":%u,\"name\":\"%s\",\"unit\":\"%s\",\"fixed\":%u,", i ? "," : "",
+                 (unsigned)st->reg[i], name, unit, (unsigned)st->fixed[i]);
+        if (st->stored) o = jcat(out, cap, o, "\"own\":%u}", (unsigned)st->prof.val[i]);
+        else            o = jcat(out, cap, o, "\"own\":null}");
+    }
+    return jcat(out, cap, o, "]}");
+}
+
+/* POST /api/deye/normal?do=read|save|delete -- the operator's own profile.
+ *   do=read    reads the 17 registers from the Deye and judges each one;
+ *              stores NOTHING. {"ok","err","code","token","bus","slave","sn",
+ *              "rows":[{"reg","name","unit","have","store","fixed","lo","hi",
+ *              "known","verdict"}],"profile":{...}}; verdict 0 ok, 1 not
+ *              read, 2 outside lo..hi, 3 grid charge on -> stored as off.
+ *              token != 0 only when the read may be saved.
+ *   do=save&token=N  stores exactly the read that returned this token.
+ *   do=delete  back to the fixed profile (always allowed).
+ * Nothing is ever written to the inverter from here. */
+static esp_err_t normal_post_handler(httpd_req_t *req)
+{
+    if (!web_auth_ok(req)) return ESP_OK;
+    char *out = s_normal_json;
+    const size_t cap = NORMAL_JSON_CAP;
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    char q[64] = "", cmd[12] = "", tok[16] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        httpd_query_key_value(q, "do", cmd, sizeof(cmd));
+        httpd_query_key_value(q, "token", tok, sizeof(tok));
+    }
+    int o, e;
+    if (!strcmp(cmd, "read")) {
+        deye_nprof_read_t *rd = &s_np_rd;
+        e = deye_ctrl_nprof_read(rd);
+        o = jcat(out, cap, 0, "{\"ok\":%s,\"code\":%d,\"err\":\"%s\",\"token\":%lu,\"bus\":%u,\"slave\":%u,"
+                 "\"sn\":\"%s\",\"rows\":[", e ? "false" : "true", e, deye_ctrl_nprof_err_de(e),
+                 (unsigned long)rd->token, (unsigned)rd->bus, (unsigned)rd->slave, rd->sn);
+        for (int i = 0; i < rd->n; i++) {
+            const deye_nprof_row_t *r = &rd->row[i];
+            char nb[40];
+            const char *unit, *name = normal_reg_name(r->reg, nb, sizeof(nb), &unit);
+            o = jcat(out, cap, o, "%s{\"reg\":%u,\"name\":\"%s\",\"unit\":\"%s\",", i ? "," : "",
+                     (unsigned)r->reg, name, unit);
+            if (r->known) o = jcat(out, cap, o, "\"have\":%u,\"store\":%u,", (unsigned)r->have, (unsigned)r->store);
+            else          o = jcat(out, cap, o, "\"have\":null,\"store\":null,");
+            o = jcat(out, cap, o, "\"fixed\":%u,\"lo\":%u,\"hi\":%u,\"known\":%d,\"verdict\":%u}",
+                     (unsigned)r->fixed, (unsigned)r->lo, (unsigned)r->hi, r->known ? 1 : 0, (unsigned)r->verdict);
+        }
+        o = jcat(out, cap, o, "],");
+    } else if (!strcmp(cmd, "save") || !strcmp(cmd, "delete")) {
+        e = cmd[0] == 's' ? deye_ctrl_nprof_save((uint32_t)strtoul(tok, NULL, 10)) : deye_ctrl_nprof_delete();
+        o = jcat(out, cap, 0, "{\"ok\":%s,\"code\":%d,\"err\":\"%s\",", e ? "false" : "true", e,
+                 deye_ctrl_nprof_err_de(e));
+    } else {
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"do=read, do=save&token=N oder do=delete\"}");
+    }
+    o = normal_profile_json(out, cap, o);
+    o = jcat(out, cap, o, "}");
+    return httpd_resp_send(req, out, o);
+}
+
+static esp_err_t normal_handler(httpd_req_t *req)
+{
+    static deye_normal_row_t rows[DEYE_NORMAL_ROWS];
+    char *out = s_normal_json;                    /* shared with the POST: single httpd task */
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    /* ?status=1: the stored profile alone, without touching the bus. */
+    char q[32] = "", sv[4] = "";
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "status", sv, sizeof(sv)) == ESP_OK && sv[0] == '1') {
+        int so = jcat(out, NORMAL_JSON_CAP, 0, "{\"ok\":true,");
+        so = normal_profile_json(out, NORMAL_JSON_CAP, so);
+        so = jcat(out, NORMAL_JSON_CAP, so, "}");
+        return httpd_resp_send(req, out, so);
+    }
+    uint8_t why = DEYE_NP_NONE;
+    int n = deye_ctrl_normal_preview_why(rows, DEYE_NORMAL_ROWS, &why);
+    if (n < 0)
+        return httpd_resp_sendstr(req, "{\"ok\":false,\"err\":\"Der Deye antwortet nicht – die Register konnten "
+                                       "nicht gelesen werden. Es wurde nichts geschrieben.\"}");
+    if (n > DEYE_NORMAL_ROWS) n = DEYE_NORMAL_ROWS;
+    int diff = 0, unknown = 0;
+    for (int i = 0; i < n; i++) {
+        if (!rows[i].known) unknown++;
+        else if (rows[i].have != rows[i].normal) diff++;
+    }
+    int o = jcat(out, NORMAL_JSON_CAP, 0, "{\"ok\":true,\"diff\":%d,\"unknown\":%d,\"why\":%u,\"why_txt\":\"%s\",\"rows\":[",
+                 diff, unknown, (unsigned)why, deye_ctrl_nprof_why_de(why));
+    for (int i = 0; i < n; i++) {
+        char nb[40];
+        const char *unit, *name = normal_reg_name(rows[i].reg, nb, sizeof(nb), &unit);
+        o = jcat(out, NORMAL_JSON_CAP, o, "%s{\"reg\":%u,\"name\":\"%s\",\"unit\":\"%s\",", i ? "," : "",
+                 (unsigned)rows[i].reg, name, unit);
+        if (rows[i].known) o = jcat(out, NORMAL_JSON_CAP, o, "\"have\":%u,", (unsigned)rows[i].have);
+        else               o = jcat(out, NORMAL_JSON_CAP, o, "\"have\":null,");
+        o = jcat(out, NORMAL_JSON_CAP, o, "\"normal\":%u,\"known\":%d,\"differs\":%d}", (unsigned)rows[i].normal,
+                 rows[i].known ? 1 : 0, (rows[i].known && rows[i].have != rows[i].normal) ? 1 : 0);
+    }
+    o = jcat(out, NORMAL_JSON_CAP, o, "],");
+    o = normal_profile_json(out, NORMAL_JSON_CAP, o);
+    o = jcat(out, NORMAL_JSON_CAP, o, "}");
+    return httpd_resp_send(req, out, o);
+}
+
 /* ---------------- standard section order of this page ----------------
  * GET  /api/ui/order[?tab=em] -> {"order":"live,curve,..."}  ("" = built-in)
  * POST /api/ui/order?o=...[&tab=em] -> save it for every browser that has not
@@ -470,6 +670,7 @@ static esp_err_t em_cfg_route_get(httpd_req_t *req)
         "\"charge_kw\":%.2f,\"spread\":%.2f,\"cycle\":%.2f,\"soc_min\":%u,\"soc_max\":%u,"
         "\"mode\":%u,\"byd_ctrl\":%u,\"feedin\":%.2f,\"byd_eff\":%u,\"neg0\":%u,\"win_h\":%u,\"byd_plan\":%u,"
         "\"epex\":%u,\"fc_margin\":%u,\"max_chg\":%.2f,\"byd_grid\":%u,\"byd_grid_w\":%u,"
+        "\"rsv_on\":%u,\"rsv_soc\":%u,\"rsv_until\":%lu,"
         "\"thr\":{\"deye\":{\"on\":%u,\"ct\":%.2f,\"w\":%u,\"soc\":%u},\"byd\":{\"on\":%u,\"ct\":%.2f,\"w\":%u,\"soc\":%u}},"
         "\"inv_deye\":%.0f,\"cyc_deye\":%u,\"inv_byd\":%.0f,\"cyc_byd\":%u,\"wear_deye\":%s,\"wear_byd\":%s,"
         "\"tok\":%d,\"max\":%d,\"planes\":[",
@@ -477,6 +678,7 @@ static esp_err_t em_cfg_route_get(httpd_req_t *req)
         c.charge_kw, c.min_spread_ct, c.cycle_cost_ct, c.soc_min_pct, c.soc_max_pct,
         c.mode, c.byd_ctrl, c.feedin_ct, c.byd_eff_pct, c.feedin_neg0, c.win_hours, c.byd_plan,
         c.epex_off ? 0 : 1, c.fc_margin_ct, c.max_chg_ct, c.byd_grid, c.byd_grid_w,
+        c.rsv_on, c.rsv_soc, (unsigned long)c.rsv_until,
         c.thr_on[0], c.thr_ct[0], c.thr_w[0], c.thr_soc[0], c.thr_on[1], c.thr_ct[1], c.thr_w[1], c.thr_soc[1],
         c.inv_eur[0], c.cycles[0], c.inv_eur[1], c.cycles[1], wd, wb,
         c.tibber_token[0] ? 1 : 0, EM_MAX_PLANES);
@@ -490,6 +692,24 @@ static esp_err_t em_cfg_route_get(httpd_req_t *req)
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, buf);
+}
+
+static void em_local_txt(int64_t t, char *out, size_t cap);
+
+/* The reserve's charge windows, each on its own: "nwin":2,"win":[{"from":..,
+ * "to":..,"from_txt":"..","to_txt":".."},..] (no trailing comma). nwin counts
+ * all windows, the list holds the first EM_RSV_WIN_MAX. */
+static int em_rsv_win_json(char *b, size_t cap, int o, const em_rsv_win_t *w)
+{
+    o = jcat(b, cap, o, "\"nwin\":%u,\"win\":[", (unsigned)w->n);
+    for (int i = 0; i < w->n && i < EM_RSV_WIN_MAX; i++) {
+        char ft[24], tt[24];
+        em_local_txt(w->from[i], ft, sizeof(ft));
+        em_local_txt(w->to[i], tt, sizeof(tt));
+        o = jcat(b, cap, o, "%s{\"from\":%lld,\"to\":%lld,\"from_txt\":\"%s\",\"to_txt\":\"%s\"}", i ? "," : "",
+                 (long long)w->from[i], (long long)w->to[i], ft, tt);
+    }
+    return jcat(b, cap, o, "]");
 }
 
 static float jnum(const cJSON *o, const char *k, float def)
@@ -561,6 +781,22 @@ static __attribute__((noinline)) esp_err_t em_cfg_route_post(httpd_req_t *req)
     c.byd_grid_w  = (gw >= 100 && gw <= 10000) ? (uint16_t)(gw + 0.5f) : 1;     /* 1: refused by em_cfg */
 
     char err[120] = "";
+    /* 4.4 the one-off reserve. The deadline is unix seconds: NOT through
+     * jnum(), whose float would round it by up to two minutes. */
+    bool rsv_touched = false;
+    {
+        const cJSON *ro = cJSON_GetObjectItem(root, "rsv_on");
+        const cJSON *rs = cJSON_GetObjectItem(root, "rsv_soc");
+        const cJSON *ru = cJSON_GetObjectItem(root, "rsv_until");
+        if (cJSON_IsNumber(ro) || cJSON_IsBool(ro)) { c.rsv_on = (cJSON_IsTrue(ro) || ro->valuedouble != 0) ? 1 : 0; rsv_touched = true; }
+        if (cJSON_IsNumber(rs)) { c.rsv_soc = (rs->valuedouble >= 0 && rs->valuedouble <= 100) ? (uint8_t)(rs->valuedouble + 0.5) : 255; rsv_touched = true; }
+        if (cJSON_IsNumber(ru)) {
+            if (ru->valuedouble >= 0 && ru->valuedouble <= 4294967295.0) c.rsv_until = (uint32_t)ru->valuedouble;
+            else snprintf(err, sizeof(err), "Termin ungültig");
+            rsv_touched = true;
+        }
+        if (!err[0] && rsv_touched && c.rsv_on) em_cfg_rsv_check(&c, (int64_t)time(NULL), err, sizeof(err));
+    }
     const cJSON *pl = cJSON_GetObjectItem(root, "planes");
     if (cJSON_IsArray(pl)) {
         int n = cJSON_GetArraySize(pl);
@@ -583,9 +819,11 @@ static __attribute__((noinline)) esp_err_t em_cfg_route_post(httpd_req_t *req)
             }
         }
     }
-    if (!err[0]) em_cfg_set(&c, err, sizeof(err));
+    /* C4: ONE save. Settings and token are validated together and only then
+     * stored and taken over together -- the settings used to be in force
+     * already when the token check refused the request afterwards. */
     const cJSON *tok = cJSON_GetObjectItem(root, "token");
-    if (!err[0] && cJSON_IsString(tok)) em_cfg_set_token(tok->valuestring, err, sizeof(err));
+    if (!err[0]) em_cfg_set_all(&c, cJSON_IsString(tok) ? tok->valuestring : NULL, err, sizeof(err));
     cJSON_Delete(root);
 
     if (err[0]) {
@@ -595,6 +833,31 @@ static __attribute__((noinline)) esp_err_t em_cfg_route_post(httpd_req_t *req)
     }
     pv_forecast_request();            /* planes or location may have changed */
     em_mgr_request("plan");
+    if (rsv_touched && c.rsv_on) {
+        /* What the reserve will do, at once: reachable or not, the grid
+         * energy and the charge window -- before the next plan has run. */
+        em_rsv_out_t r;
+        int64_t t0 = 0;
+        static EXT_RAM_BSS_ATTR em_rsv_win_t win;    /* single httpd task */
+        static EXT_RAM_BSS_ATTR char e[640];
+        if (em_mgr_rsv_preview(c.rsv_soc, c.rsv_until, &r, &t0, &win)) {
+            int o = snprintf(e, sizeof(e), "{\"ok\":true,\"rsv\":{\"state\":%u,\"short\":%d,\"soc_at\":%.1f,\"grid_kwh\":%.2f,"
+                     "\"cost_ct\":%.1f,\"slots\":%u,\"from\":%lld,\"to\":%lld,\"mode\":%u,",
+                     r.state, r.unreachable ? 1 : 0, isfinite(r.soc_at_pct) ? (double)r.soc_at_pct : -1.0,
+                     isfinite(r.grid_kwh) ? (double)r.grid_kwh : 0.0, isfinite(r.cost_ct) ? (double)r.cost_ct : 0.0,
+                     r.slots, r.first >= 0 ? (long long)(t0 + (int64_t)r.first * EM_SLOT_S) : 0LL,
+                     r.last >= 0 ? (long long)(t0 + (int64_t)(r.last + 1) * EM_SLOT_S) : 0LL, (unsigned)c.mode);
+            o = em_rsv_win_json(e, sizeof(e), o, &win);
+            snprintf(e + o, sizeof(e) - (size_t)o, "}}");
+            return httpd_resp_sendstr(req, e);
+        }
+        /* B1/B2: stored, but there is nothing to compute it on right now (no
+         * prices, or the manager is off) -- its own state, not silence. */
+        snprintf(e, sizeof(e), "{\"ok\":true,\"rsv\":{\"state\":%u,\"short\":0,\"soc_at\":-1.0,\"grid_kwh\":0.00,"
+                 "\"cost_ct\":0.0,\"slots\":0,\"from\":0,\"to\":0,\"mode\":%u,\"nwin\":0,\"win\":[]}}",
+                 (unsigned)EM_RSV_NOCALC, (unsigned)c.mode);
+        return httpd_resp_sendstr(req, e);
+    }
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
@@ -777,18 +1040,62 @@ static int em_load(char *b)
 
 /* GET /api/em/savings: per local day (oldest first, today last) what the
  * grid cost, what it would have cost without batteries, and the change of
- * the stored energy at what it cost (em_savings.h); ct and kWh. */
+ * the stored energy at what it cost (em_savings.h); ct and kWh. slots of
+ * slots_exp quarter hours counted (92/96/100 with the clock change),
+ * slots_due of them over; soc_gap: a battery's SoC at a day boundary is
+ * missing. cov_s: seconds that went into the sums (against slots_due x 900);
+ * slots_part counted for their measured time only, slots_skip left out for
+ * too little of it, slots_nocov older records without that information,
+ * slots_noprice recorded but left out because no price was known for them
+ * (F11: unpriced, not valued with a neighbouring quarter hour's price).
+ * basis: what the days WITHOUT "fest" are valued with -- today's battery
+ * price (ct per DC kWh) and feed-in settings, so those are an estimate.
+ *
+ * fest = 1: the result stored when the day closed (em_savings.h), valued
+ * with "mit" (deye_ct, byd_ct, feedin_ct, feedin_neg0 of then; fest_seit =
+ * unix time it was stored); "neu" is the same day recomputed with today's
+ * settings, for comparison only. fest = 0: recomputed, "mit" = today's.
+ * imp_ct / rev_ct: import cost and feed-in revenue over the grid's own
+ * measured time; slots_split: quarter hours with import and export counted
+ * apart; cov_grid_s / cov_pv_s / cov_house_s: measured seconds per quantity. */
 static int em_savings_json(char *b)
 {
     static EXT_RAM_BSS_ATTR em_sav_day_t d[EM_SAV_DAYS];
     int n = em_savings_get(d, EM_SAV_DAYS);
     int o = jcat(b, EM_JSON_CAP, 0, "{\"days\":[");
-    for (int i = 0; i < n; i++)
-        o = jcat(b, EM_JSON_CAP, o, "%s{\"t0\":%lld,\"slots\":%u,\"cost\":%.1f,\"base\":%.1f,\"stored\":%.1f,"
-                 "\"imp\":%.2f,\"exp\":%.2f,\"pv\":%.2f,\"house\":%.2f}",
-                 i ? "," : "", (long long)d[i].t0, d[i].slots, d[i].cost_ct, d[i].base_ct, d[i].stored_ct,
-                 d[i].imp_kwh, d[i].exp_kwh, d[i].pv_kwh, d[i].house_kwh);
-    return jcat(b, EM_JSON_CAP, o, "]}");
+    for (int i = 0; i < n; i++) {
+        o = jcat(b, EM_JSON_CAP, o, "%s{\"t0\":%lld,\"slots\":%u,\"slots_exp\":%u,\"slots_due\":%u,\"soc_gap\":%d,"
+                 "\"cost\":%.1f,\"base\":%.1f,\"stored\":%.1f,"
+                 "\"imp\":%.2f,\"exp\":%.2f,\"pv\":%.2f,\"house\":%.2f,"
+                 "\"cov_s\":%lu,\"slots_part\":%u,\"slots_skip\":%u,\"slots_nocov\":%u,\"slots_noprice\":%u",
+                 i ? "," : "", (long long)d[i].t0, (unsigned)d[i].slots, (unsigned)d[i].exp_slots,
+                 (unsigned)d[i].due_slots, (d[i].flags & EM_SAV_F_SOC_GAP) ? 1 : 0,
+                 d[i].cost_ct, d[i].base_ct, d[i].stored_ct,
+                 d[i].imp_kwh, d[i].exp_kwh, d[i].pv_kwh, d[i].house_kwh,
+                 (unsigned long)d[i].cov_s, (unsigned)d[i].part_slots, (unsigned)d[i].skip_slots,
+                 (unsigned)d[i].nocov_slots, (unsigned)d[i].noprice_slots);
+        bool fest = (d[i].flags & EM_SAV_F_STORED) != 0;
+        o = jcat(b, EM_JSON_CAP, o, ",\"imp_ct\":%.1f,\"rev_ct\":%.1f,\"slots_split\":%u,"
+                 "\"cov_grid_s\":%lu,\"cov_pv_s\":%lu,\"cov_house_s\":%lu,\"fest\":%d,\"fest_seit\":%lld,\"mit\":{",
+                 d[i].imp_ct, d[i].rev_ct, (unsigned)d[i].split_slots, (unsigned long)d[i].cov_grid_s,
+                 (unsigned long)d[i].cov_pv_s, (unsigned long)d[i].cov_house_s, fest ? 1 : 0,
+                 (long long)d[i].closed_at);
+        o = em_num(b, o, "deye_ct", d[i].v_deye_ct, 2); o = jcat(b, EM_JSON_CAP, o, ",");
+        o = em_num(b, o, "byd_ct", d[i].v_byd_ct, 2);   o = jcat(b, EM_JSON_CAP, o, ",");
+        o = em_num(b, o, "feedin_ct", d[i].feedin_ct, 2);
+        o = jcat(b, EM_JSON_CAP, o, ",\"feedin_neg0\":%d}", d[i].feedin_neg0 ? 1 : 0);
+        if (fest)
+            o = jcat(b, EM_JSON_CAP, o, ",\"neu\":{\"cost\":%.1f,\"base\":%.1f,\"stored\":%.1f}",
+                     d[i].now_cost_ct, d[i].now_base_ct, d[i].now_stored_ct);
+        o = jcat(b, EM_JSON_CAP, o, "}");
+    }
+    em_sav_basis_t bs;
+    em_savings_basis(&bs);
+    o = jcat(b, EM_JSON_CAP, o, "],\"estimate\":1,\"basis\":{");
+    o = em_num(b, o, "deye_ct", bs.deye_ct, 2); o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_num(b, o, "byd_ct", bs.byd_ct, 2);   o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_num(b, o, "feedin_ct", bs.feedin_ct, 2);
+    return jcat(b, EM_JSON_CAP, o, ",\"feedin_neg0\":%d}}", bs.feedin_neg0 ? 1 : 0);
 }
 
 /* GET /api/em/loadhist?off=0&n=14: stored days, newest first -- date,
@@ -860,8 +1167,52 @@ static int em_hist_json(httpd_req_t *req, char *b)
     for (int i = 0; i < n; i++)
         o = h[i].valid ? jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", h[i].flags | (h[i].mode << 4))
                        : jcat(b, EM_JSON_CAP, o, "%snull", i ? "," : "");
-    /* flags: bit 0 acting, bit 1 paused, bits 4.. EM_MODE_* */
+    /* flags: bit 0 plan active, bit 1 paused, bits 4.. EM_MODE_*.
+     * cov: seconds of the slot with grid, PV and house all measured; src /
+     * conf: EH_SRC_* / EH_CONF_* of the Deye order. null = not recorded
+     * (older records). */
+    o = jcat(b, EM_JSON_CAP, o, "],\"cov\":[");
+    for (int i = 0; i < n; i++)
+        o = h[i].valid && h[i].cov_known ? jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", (unsigned)h[i].cov_s)
+                                         : jcat(b, EM_JSON_CAP, o, "%snull", i ? "," : "");
+    o = jcat(b, EM_JSON_CAP, o, "],\"src\":[");
+    for (int i = 0; i < n; i++)
+        o = h[i].valid && h[i].src != EH_SRC_UNKNOWN ? jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", (unsigned)h[i].src)
+                                                     : jcat(b, EM_JSON_CAP, o, "%snull", i ? "," : "");
+    o = jcat(b, EM_JSON_CAP, o, "],\"conf\":[");
+    for (int i = 0; i < n; i++)
+        o = h[i].valid && h[i].conf != EH_CONF_UNKNOWN ? jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", (unsigned)h[i].conf)
+                                                       : jcat(b, EM_JSON_CAP, o, "%snull", i ? "," : "");
+    /* From the second record (em_hist.h, `side`); null on slots without one.
+     * byd_src / byd_conf / byd_kind: EH_BSRC_* / EH_CONF_* / EH_BKIND_* of the
+     * BYD order; cov_grid, cov_pv, cov_house, cov_bat: seconds each was
+     * measured; imp_wh / exp_wh: grid energy by direction over the grid's
+     * own measured time. */
+    static const struct { const char *key; size_t off; } B[] = {
+        { "byd_src", offsetof(eh_slot_t, byd_src) }, { "byd_conf", offsetof(eh_slot_t, byd_conf) },
+        { "byd_kind", offsetof(eh_slot_t, byd_kind) },
+    };
+    for (size_t f = 0; f < sizeof(B) / sizeof(B[0]); f++) {
+        o = jcat(b, EM_JSON_CAP, o, "],\"%s\":[", B[f].key);
+        for (int i = 0; i < n; i++) {
+            unsigned x = *((const uint8_t *)&h[i] + B[f].off);
+            /* a recorded order: the source says so (kind and conf may be 0) */
+            o = h[i].valid && h[i].side && h[i].byd_src != EH_BSRC_UNKNOWN
+                    ? jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", x)
+                    : jcat(b, EM_JSON_CAP, o, "%snull", i ? "," : "");
+        }
+    }
+    static const char *const CQ[EH_Q_N] = { [EH_Q_GRID] = "cov_grid", [EH_Q_PV] = "cov_pv",
+                                            [EH_Q_HOUSE] = "cov_house", [EH_Q_BAT] = "cov_bat" };
+    for (int q = 0; q < EH_Q_N; q++) {
+        o = jcat(b, EM_JSON_CAP, o, "],\"%s\":[", CQ[q]);
+        for (int i = 0; i < n; i++)
+            o = h[i].valid && h[i].side ? jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", (unsigned)h[i].cov_q[q])
+                                        : jcat(b, EM_JSON_CAP, o, "%snull", i ? "," : "");
+    }
     static const struct { const char *key; size_t off; int dec; } F[] = {
+        { "imp_wh", offsetof(eh_slot_t, imp_wh),    0 },
+        { "exp_wh", offsetof(eh_slot_t, exp_wh),    0 },
         { "soc",   offsetof(eh_slot_t, deye_soc),   1 },
         { "byd",   offsetof(eh_slot_t, byd_soc),    1 },
         { "bat",   offsetof(eh_slot_t, deye_bat_w), 0 },
@@ -881,6 +1232,183 @@ static int em_hist_json(httpd_req_t *req, char *b)
     return jcat(b, EM_JSON_CAP, o, "]}");
 }
 
+/* GET /api/em/hist.csv?days=<n> | ?from=<unix>[&to=<unix>]: the quarter-hour
+ * record as a CSV download, for working on a past day at the computer.
+ * days = local days back including today (default 7, 0 = everything
+ * stored); from/to are unix times, `to` exclusive (default: now -- the
+ * running quarter hour is not in the record yet). One row for EVERY quarter
+ * hour of the span, so a gap is a row with aufgezeichnet = 0 and empty
+ * fields. Comma separated, decimal point; local time plus its UTC offset
+ * (the hour repeated at the end of summer time stays unambiguous).
+ *
+ * plan_aktiv (formerly "ausgefuehrt"): the plan was active for most of the
+ * quarter hour -- NOT that the inverter took the order. What was in force is
+ * in the last three columns, empty for records from before they were kept:
+ * auftrag_quelle (who ordered the Deye), auftrag_bestaetigt (bestaetigt /
+ * ausstehend / fehlgeschlagen) and abdeckung_s (seconds of the 900 in which
+ * grid, PV and house were all measured).
+ *
+ * Behind them, from the second record (em_hist.h): byd_auftrag_quelle (who
+ * ordered the BYD), byd_auftrag_bestaetigt, byd_auftrag_art (sperre / laden
+ * / entladen), the seconds each quantity was measured (messzeit_*_s) and
+ * the grid energy by direction (netz_bezug_wh, netz_einspeisung_wh). A
+ * quarter hour from before these were kept says "nicht_aufgezeichnet" in
+ * the two BYD order columns and leaves the rest empty. New columns are only
+ * ever added at the end.
+ *
+ * Streamed in chunks of EM_CSV_STEP rows through the PSRAM buffer `b`
+ * (EM_JSON_CAP): a year is ~3 MB and never in memory at once, nothing big
+ * is on the handler's stack. */
+#define EM_CSV_STEP 128
+static esp_err_t em_hist_csv(httpd_req_t *req, char *b)
+{
+    char q[96] = "", v[24];
+    int64_t now = time(NULL), from = 0, to = 0;
+    int days = 7;
+    httpd_req_get_url_query_str(req, q, sizeof(q));
+    if (httpd_query_key_value(q, "from", v, sizeof(v)) == ESP_OK) from = atoll(v);
+    if (httpd_query_key_value(q, "to", v, sizeof(v)) == ESP_OK)   to = atoll(v);
+    if (httpd_query_key_value(q, "days", v, sizeof(v)) == ESP_OK) days = atoi(v);
+    int64_t oldest = 0;
+    int total = em_hist_count(&oldest);
+    if (to <= 0 || to > now) to = now;
+    to = em_slot_floor(to);
+    if (from <= 0) {
+        if (days <= 0) {
+            from = oldest;
+        } else {
+            time_t tt = (time_t)now;
+            struct tm tm;
+            localtime_r(&tt, &tm);
+            tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+            tm.tm_mday -= days > 400 ? 399 : days - 1;
+            tm.tm_isdst = -1;
+            from = (int64_t)mktime(&tm);
+        }
+    }
+    from = em_slot_floor(from);
+    if (from < oldest) from = oldest;          /* nothing before the oldest record */
+    if (total <= 0) from = to;                 /* empty record: the header only    */
+
+    httpd_resp_set_type(req, "text/csv; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"deye-verlauf.csv\"");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    int o = jcat(b, EM_JSON_CAP, 0, "zeit_lokal,utc_offset,unix,aufgezeichnet,preis_ct,plan,plan_aktiv,pausiert,"
+                 "betriebsart,deye_soc,byd_soc,deye_akku_w,netz_w,pv_w,haus_w,"
+                 "auftrag_quelle,auftrag_bestaetigt,abdeckung_s,"
+                 "byd_auftrag_quelle,byd_auftrag_bestaetigt,byd_auftrag_art,"
+                 "messzeit_netz_s,messzeit_pv_s,messzeit_haus_s,messzeit_deye_akku_s,"
+                 "netz_bezug_wh,netz_einspeisung_wh\r\n");
+    static const char *const BSRC[]  = { "nicht_aufgezeichnet", "niemand", "plan", "preisschwelle", "web", "mqtt",
+                                         "display", "sperre_von_hand", "ruecknahme", "unbenannt" };
+    static const char *const BKIND[] = { "", "sperre", "laden", "entladen" };
+    static const char *const SRC[]  = { "", "niemand", "display", "mqtt", "web", "preisschwelle", "plan",
+                                        "leistungsdurchlauf", "system" };
+    static const char *const CONF[] = { "", "bestaetigt", "ausstehend", "fehlgeschlagen" };
+    static EXT_RAM_BSS_ATTR eh_slot_t h[EM_CSV_STEP];
+    static const char *const ACT[]  = { "normal", "halten", "laden" };
+    static const char *const MODE[] = { "aus", "nur_planen", "automatik" };
+    static const struct { size_t off; int dec; } F[] = {
+        { offsetof(eh_slot_t, deye_soc),   1 },
+        { offsetof(eh_slot_t, byd_soc),    1 },
+        { offsetof(eh_slot_t, deye_bat_w), 0 },
+        { offsetof(eh_slot_t, grid_w),     0 },
+        { offsetof(eh_slot_t, pv_w),       0 },
+        { offsetof(eh_slot_t, house_w),    0 },
+    };
+    for (int64_t t = from; t < to; t += (int64_t)EM_CSV_STEP * EM_SLOT_S) {
+        int64_t left = (to - t) / EM_SLOT_S;
+        int n = left > EM_CSV_STEP ? EM_CSV_STEP : (int)left;
+        em_hist_range(t, n, h);
+        for (int i = 0; i < n; i++) {
+            time_t tt = (time_t)(t + (int64_t)i * EM_SLOT_S);
+            struct tm l, g;
+            localtime_r(&tt, &l);
+            gmtime_r(&tt, &g);
+            /* local minus UTC in minutes, from the two broken-down times */
+            int dd  = l.tm_year != g.tm_year ? (l.tm_year > g.tm_year ? 1 : -1) : l.tm_yday - g.tm_yday;
+            int off = dd * 1440 + (l.tm_hour - g.tm_hour) * 60 + (l.tm_min - g.tm_min);
+            int ao  = off < 0 ? -off : off;
+            o = jcat(b, EM_JSON_CAP, o, "%04d-%02d-%02d %02d:%02d,%c%02d:%02d,%lld,%d,",
+                     l.tm_year + 1900, l.tm_mon + 1, l.tm_mday, l.tm_hour, l.tm_min,
+                     off < 0 ? '-' : '+', ao / 60, ao % 60, (long long)tt, h[i].valid ? 1 : 0);
+            const eh_slot_t *s = &h[i];
+            if (!s->valid) { o = jcat(b, EM_JSON_CAP, o, ",,,,,,,,,,,,,,,,,,,,,,\r\n"); continue; }
+            if (!isnan(s->price_ct)) o = jcat(b, EM_JSON_CAP, o, "%.2f", s->price_ct);
+            o = jcat(b, EM_JSON_CAP, o, ",%s,%d,%d,", s->act <= 2 ? ACT[s->act] : "",
+                     (s->flags & EH_F_ACTING) ? 1 : 0, (s->flags & EH_F_PAUSED) ? 1 : 0);
+            if (s->mode <= 2) o = jcat(b, EM_JSON_CAP, o, "%s", MODE[s->mode]);
+            else              o = jcat(b, EM_JSON_CAP, o, "%u", (unsigned)s->mode);
+            for (size_t f = 0; f < sizeof(F) / sizeof(F[0]); f++) {
+                float x = *(const float *)((const char *)s + F[f].off);
+                o = isnan(x) ? jcat(b, EM_JSON_CAP, o, ",") : jcat(b, EM_JSON_CAP, o, ",%.*f", F[f].dec, x);
+            }
+            if (s->src < sizeof(SRC) / sizeof(SRC[0])) o = jcat(b, EM_JSON_CAP, o, ",%s", SRC[s->src]);
+            else                                       o = jcat(b, EM_JSON_CAP, o, ",%u", (unsigned)s->src);
+            o = jcat(b, EM_JSON_CAP, o, ",%s,", CONF[s->conf & 3]);
+            if (s->cov_known) o = jcat(b, EM_JSON_CAP, o, "%u", (unsigned)s->cov_s);
+            if (!s->side || s->byd_src == EH_BSRC_UNKNOWN) {
+                o = jcat(b, EM_JSON_CAP, o, ",%s,%s,", BSRC[0], BSRC[0]);
+            } else {
+                if (s->byd_src < sizeof(BSRC) / sizeof(BSRC[0])) o = jcat(b, EM_JSON_CAP, o, ",%s", BSRC[s->byd_src]);
+                else                                             o = jcat(b, EM_JSON_CAP, o, ",%u", (unsigned)s->byd_src);
+                o = jcat(b, EM_JSON_CAP, o, ",%s,%s", CONF[s->byd_conf & 3], BKIND[s->byd_kind & 3]);
+            }
+            if (s->side) {
+                o = jcat(b, EM_JSON_CAP, o, ",%u,%u,%u,%u", (unsigned)s->cov_q[EH_Q_GRID], (unsigned)s->cov_q[EH_Q_PV],
+                         (unsigned)s->cov_q[EH_Q_HOUSE], (unsigned)s->cov_q[EH_Q_BAT]);
+                o = isnan(s->imp_wh) ? jcat(b, EM_JSON_CAP, o, ",") : jcat(b, EM_JSON_CAP, o, ",%.0f", s->imp_wh);
+                o = isnan(s->exp_wh) ? jcat(b, EM_JSON_CAP, o, ",") : jcat(b, EM_JSON_CAP, o, ",%.0f", s->exp_wh);
+            } else {
+                o = jcat(b, EM_JSON_CAP, o, ",,,,,,");
+            }
+            o = jcat(b, EM_JSON_CAP, o, "\r\n");
+        }
+        if (httpd_resp_send_chunk(req, b, o) != ESP_OK) return ESP_FAIL;
+        o = 0;
+    }
+    if (o > 0 && httpd_resp_send_chunk(req, b, o) != ESP_OK) return ESP_FAIL;   /* header only */
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+/* "rsv":{...} for /api/em/plan and /api/em/who (no trailing comma). Three
+ * states apart (B2): stored / soc / until come straight from the SETTINGS
+ * (in every mode; the delete button follows `stored`), `state` is the
+ * computed reachability (EM_RSV_*: 2 and 6 = not computable now), `exec`
+ * what the automation does about it (EM_RSV_X_*), `mode` the manager's. */
+static int em_rsv_json(char *b, int o, const em_status_t *st)
+{
+    static EXT_RAM_BSS_ATTR em_cfg_t rc;         /* single httpd task */
+    em_cfg_get(&rc);
+    bool stored = rc.rsv_on != 0;
+    int64_t until = stored ? (int64_t)rc.rsv_until : 0;
+    /* Deleted or changed a moment ago and the manager has not been round
+     * yet: nothing computed is shown next to another target. */
+    bool same = stored && st->rsv_stored && st->rsv_until == until && st->rsv_soc == rc.rsv_soc;
+    uint8_t state = !stored ? EM_RSV_OFF : same ? st->rsv_state : EM_RSV_NOCALC;
+    uint8_t exec  = !stored ? EM_RSV_X_NONE : same ? st->rsv_exec
+                  : rc.mode == EM_MODE_OFF ? EM_RSV_X_OFF : rc.mode != EM_MODE_AUTO ? EM_RSV_X_PLAN : EM_RSV_X_WAIT;
+    bool calc = same && (state == EM_RSV_OK || state == EM_RSV_SHORT);
+    char ut[24], ft[24], tt[24];
+    em_local_txt(until, ut, sizeof(ut));
+    em_local_txt(calc ? st->rsv_from : 0, ft, sizeof(ft));
+    em_local_txt(calc ? st->rsv_to : 0, tt, sizeof(tt));
+    o = jcat(b, EM_JSON_CAP, o, "\"rsv\":{\"stored\":%d,\"state\":%u,\"exec\":%u,\"mode\":%u,\"soc\":%u,"
+             "\"until\":%lld,\"until_txt\":\"%s\",\"soc_at\":%.1f,\"grid_kwh\":%.2f,\"cost_ct\":%.1f,\"slots\":%u,"
+             "\"from\":%lld,\"to\":%lld,\"from_txt\":\"%s\",\"to_txt\":\"%s\",",
+             stored ? 1 : 0, (unsigned)state, (unsigned)exec, (unsigned)rc.mode, (unsigned)rc.rsv_soc,
+             (long long)until, ut,
+             calc && isfinite(st->rsv_soc_at) ? (double)st->rsv_soc_at : -1.0,
+             calc && isfinite(st->rsv_grid_kwh) ? (double)st->rsv_grid_kwh : 0.0,
+             calc && isfinite(st->rsv_cost_ct) ? (double)st->rsv_cost_ct : 0.0, calc ? (unsigned)st->rsv_slots : 0u,
+             calc ? (long long)st->rsv_from : 0LL, calc ? (long long)st->rsv_to : 0LL, ft, tt);
+    static const em_rsv_win_t none;
+    o = em_rsv_win_json(b, EM_JSON_CAP, o, calc ? &st->rsv_win : &none);
+    /* F18: past its deadline, its deletion refused by the store (retried) */
+    o = jcat(b, EM_JSON_CAP, o, ",\"del_pending\":%d", stored && st->rsv_del_pending ? 1 : 0);
+    return jcat(b, EM_JSON_CAP, o, "}");
+}
+
 static int em_plan_json(char *b)
 {
     static EXT_RAM_BSS_ATTR em_plan_t p;
@@ -889,8 +1417,10 @@ static int em_plan_json(char *b)
     em_mgr_get_plan(&p);
     em_mgr_get_status(&st);
     fronius_storage_get(&fs);
-    int o = jcat(b, EM_JSON_CAP, 0, "{\"mode\":%u,\"updated\":%lld,\"acting\":%d,\"paused\":%d,",
-                 st.mode, (long long)st.updated, st.acting ? 1 : 0, st.paused ? 1 : 0);
+    int o = jcat(b, EM_JSON_CAP, 0, "{\"mode\":%u,\"updated\":%lld,\"acting\":%d,\"paused\":%d,\"refused\":%d,",
+                 st.mode, (long long)st.updated, st.acting ? 1 : 0, st.paused ? 1 : 0, st.refused ? 1 : 0);
+    o = em_rsv_json(b, o, &st);
+    o = jcat(b, EM_JSON_CAP, o, ",");
     o = em_str(b, o, "err", st.err);
     o = jcat(b, EM_JSON_CAP, o, ",\"t0\":%lld,\"step\":%d,\"n\":%u,\"act\":[", (long long)p.t0, EM_SLOT_S, p.n);
     for (int i = 0; i < p.n; i++) o = jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", p.s[i].act);
@@ -951,9 +1481,22 @@ static int em_plan_json(char *b)
     bat_lock_get(BAT_BYD, &lb);
     em_cfg_t lcfg;
     em_cfg_get(&lcfg);
-    o = jcat(b, EM_JSON_CAP, o, "],\"lock\":{\"deye\":{\"on\":%d,\"until\":%lld,\"held\":%d},"
+    /* Deye: `held` only ever meant "the lock timer runs", i.e. the lock was
+     * ASKED for. Whether it reaches the inverter is three more questions
+     * (mb_hold_state_t): req = requested (operator lock or the manager's
+     * hold), sent = the last meter answer carried the correction, effect =
+     * what the battery register shows (0 unknown, 1 not discharging, 2 still
+     * discharging within the tolerance, 3 discharging past it), warn = the
+     * last of these, dis_s = for how long, why = what keeps the correction
+     * from being sent. */
+    mb_hold_state_t hs;
+    modbus_rtu_get_hold_state(&hs);
+    o = jcat(b, EM_JSON_CAP, o, "],\"lock\":{\"deye\":{\"on\":%d,\"until\":%lld,\"held\":%d,"
+             "\"req\":%d,\"sent\":%d,\"effect\":%u,\"warn\":%d,\"dis_s\":%u,\"why\":\"%s\"},"
              "\"byd\":{\"on\":%d,\"until\":%lld,\"held\":%d,\"allowed\":%d}}",
              ld.on ? 1 : 0, (long long)ld.until, modbus_rtu_lock_active() ? 1 : 0,
+             hs.requested ? 1 : 0, hs.sent ? 1 : 0, (unsigned)hs.effect, hs.violated ? 1 : 0,
+             (unsigned)hs.discharge_s, hs.requested ? modbus_rtu_hold_why_text(hs.why) : "",
              lb.on ? 1 : 0, (long long)lb.until, fs.blocked && fs.lock_req ? 1 : 0, lcfg.byd_ctrl ? 1 : 0);
     deye_force_t dfo;
     deye_force_get(&dfo);
@@ -971,6 +1514,10 @@ static int em_plan_json(char *b)
              fs.cap_pct ? fs.cap_pct : 100, fs.cap_on ? 1 : 0);
     o = em_str(b, o, "force_end", fs.force_end);
     o = jcat(b, EM_JSON_CAP, o, ",");
+    /* A discharge held without a measured SoC: say so while the grace runs. */
+    o = em_str(b, o, "force_note", fs.force_note);
+    o = jcat(b, EM_JSON_CAP, o, ",\"soc_valid\":%d,\"force_soc_lost\":%d,\"force_soc_until\":%lld,",
+             fs.soc_valid ? 1 : 0, fs.force_soc_lost ? 1 : 0, (long long)fs.force_soc_until);
     o = em_str(b, o, "err", fs.err);
     o = jcat(b, EM_JSON_CAP, o, "}");
     /* Signals for flexible loads, the BYD plan, the problems (energy_mgr.h) */
@@ -1006,6 +1553,13 @@ static int em_fronius(char *b)
              "\"no_revert\":%d,\"owed\":%d,",
              fs.ctl_mod, fs.rvrt_s, fs.cha_st, fs.grid_charge, fs.blocked ? 1 : 0, (long long)fs.read_at,
              fs.no_revert ? 1 : 0, fs.owed ? 1 : 0);
+    o = jcat(b, EM_JSON_CAP, o, "\"restore_needed\":%d,\"restore_failed\":%d,\"restore_confirmed\":%d,"
+             "\"restore_tries\":%u,\"restore_last\":%lld,\"dev_pending\":%d,\"nvs_pending\":%d,"
+             "\"force_seq\":%u,\"force_src\":%u,",
+             fs.restore_needed ? 1 : 0, fs.restore_failed ? 1 : 0, fs.restore_confirmed ? 1 : 0,
+             (unsigned)fs.restore_tries, (long long)fs.restore_last, fs.dev_pending ? 1 : 0, fs.nvs_pending ? 1 : 0,
+             (unsigned)fs.force_seq, (unsigned)fs.force_src);
+    o = em_str(b, o, "restore_err", fs.restore_err); o = jcat(b, EM_JSON_CAP, o, ",");
     o = jcat(b, EM_JSON_CAP, o, "\"forcing\":%d,\"force\":%u,\"force_w\":%u,\"force_until\":%lld,",
              fs.forcing ? 1 : 0, fs.force, fs.force_w, (long long)fs.force_until);
     o = em_num(b, o, "force_soc", fs.force ? fs.force_soc : NAN, 0); o = jcat(b, EM_JSON_CAP, o, ",");
@@ -1018,8 +1572,119 @@ static int em_fronius(char *b)
         o = jcat(b, EM_JSON_CAP, o, ",");
     }
     o = em_str(b, o, "force_end", fs.force_end);                   o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_str(b, o, "force_note", fs.force_note);
+    o = jcat(b, EM_JSON_CAP, o, ",\"soc_valid\":%d,\"force_soc_lost\":%d,\"force_soc_until\":%lld,",
+             fs.soc_valid ? 1 : 0, fs.force_soc_lost ? 1 : 0, (long long)fs.force_soc_until);
+    /* requested (force*) against confirmed by read-back (force_conf*); an
+     * err belongs to the requested order only when force_try equals force_seq */
+    o = jcat(b, EM_JSON_CAP, o, "\"force_conf_seq\":%u,\"force_conf\":%u,\"force_conf_w\":%u,\"force_try\":%u,",
+             (unsigned)fs.force_conf_seq, (unsigned)fs.force_conf, (unsigned)fs.force_conf_w,
+             (unsigned)fs.force_try_seq);
+    /* whose originals are on record, against who answers at that address */
+    o = jcat(b, EM_JSON_CAP, o, "\"ident\":%u,\"dev_swapped\":%d,\"can_discard\":%d,\"can_adopt\":%d,",
+             (unsigned)fs.ident, fs.dev_swapped ? 1 : 0, fs.can_discard ? 1 : 0, fs.can_adopt ? 1 : 0);
+    o = em_str(b, o, "restore_sn", fs.restore_sn); o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_str(b, o, "dev_sn", fs.dev_sn);         o = jcat(b, EM_JSON_CAP, o, ",");
     o = em_str(b, o, "err", fs.err);
     return jcat(b, EM_JSON_CAP, o, "}");
+}
+
+/* GET /api/em/who -> who regulates each battery right now (ctl_who.h), the
+ * automation's state and the last control decisions (ctl_log.h, newest
+ * first). The same sentences the touch display shows. */
+static int em_who_one(char *b, int o, const char *key, const ctl_who_t *w)
+{
+    o = jcat(b, EM_JSON_CAP, o, "\"%s\":{\"show\":%d,\"level\":%u,", key, w->show ? 1 : 0, (unsigned)w->level);
+    o = em_str(b, o, "line", w->line);
+    o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_str(b, o, "detail", w->detail);
+    return jcat(b, EM_JSON_CAP, o, "}");
+}
+
+/* The facts behind a battery's line (ctl_who_facts_t), as "<key>_facts":
+ * dev (text), soc (%, null = none valid since the start), soc_age (s, null),
+ * req / conf (CTL_REQ_*: 0 none, 1 charge, 2 discharge, 3 BYD block),
+ * req_w, conf_w (W, -1 = none), conf_age (s, null), confirmed (0/1),
+ * undo (ctl_undo_t), undo_txt. */
+static int em_who_facts(char *b, int o, const char *key, const ctl_who_facts_t *f)
+{
+    o = jcat(b, EM_JSON_CAP, o, "\"%s_facts\":{", key);
+    o = em_str(b, o, "dev", f->dev);
+    o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_num(b, o, "soc", f->soc_pct, 1);
+    o = f->soc_age_s == UINT32_MAX ? jcat(b, EM_JSON_CAP, o, ",\"soc_age\":null")
+                                   : jcat(b, EM_JSON_CAP, o, ",\"soc_age\":%u", (unsigned)f->soc_age_s);
+    o = jcat(b, EM_JSON_CAP, o, ",\"req\":%u,\"req_w\":%ld,\"conf\":%u,\"conf_w\":%ld,", (unsigned)f->req,
+             (long)f->req_w, (unsigned)f->conf, (long)f->conf_w);
+    o = f->conf_age_s == UINT32_MAX ? jcat(b, EM_JSON_CAP, o, "\"conf_age\":null")
+                                    : jcat(b, EM_JSON_CAP, o, "\"conf_age\":%u", (unsigned)f->conf_age_s);
+    o = jcat(b, EM_JSON_CAP, o, ",\"confirmed\":%d,\"undo\":%u,", f->confirmed ? 1 : 0, (unsigned)f->undo);
+    o = em_str(b, o, "undo_txt", f->undo_txt);
+    return jcat(b, EM_JSON_CAP, o, "}");
+}
+
+/* A unix time as the plant's clock shows it, "Di 22.12. 06:00"; "" for 0.
+ * The page prints this instead of converting in the browser, whose time zone
+ * may not be the plant's. */
+static void em_local_txt(int64_t t, char *out, size_t cap)
+{
+    static const char *const WD[] = { "So", "Mo", "Di", "Mi", "Do", "Fr", "Sa" };
+    out[0] = '\0';
+    if (t <= 0) return;
+    time_t tt = (time_t)t;
+    struct tm tm;
+    localtime_r(&tt, &tm);
+    snprintf(out, cap, "%s %02d.%02d. %02d:%02d", WD[tm.tm_wday % 7], tm.tm_mday % 100, (tm.tm_mon + 1) % 100,
+             tm.tm_hour % 100, tm.tm_min % 100);
+}
+
+/* pause_until / pause_next6 are unix times, the *_txt beside them the same
+ * moments in the plant's local time. pause_next6: where "bis 06:00 Uhr"
+ * would end if asked now (0 without a set clock). pause_volatile: the pause
+ * is kept in RAM only and ends with a restart. */
+static int em_who(char *b)
+{
+    static EXT_RAM_BSS_ATTR ctl_who_t w;
+    static EXT_RAM_BSS_ATTR ctl_log_entry_t log[CTL_LOG_N];
+    int64_t pu = em_mgr_pause_until(), p6 = em_mgr_next_hour(6);
+    char put[24], p6t[24];
+    em_local_txt(pu, put, sizeof(put));
+    em_local_txt(p6, p6t, sizeof(p6t));
+    int o = jcat(b, EM_JSON_CAP, 0, "{\"now\":%lld,\"pause_until\":%lld,\"pause_until_txt\":\"%s\","
+                 "\"pause_next6\":%lld,\"pause_next6_txt\":\"%s\",\"pause_volatile\":1,",
+                 (long long)time(NULL), (long long)pu, put, (long long)p6, p6t);
+    {
+        /* 4.4: the one-off reserve (em_rsv_json), and the states an operator
+         * should see at once: fetches suspended, a battery running against
+         * its confirmed order. */
+        static EXT_RAM_BSS_ATTR em_status_t es;
+        em_mgr_get_status(&es);
+        o = em_rsv_json(b, o, &es);
+        o = jcat(b, EM_JSON_CAP, o, ",\"feeds_off\":%d,\"alert_dir\":%d,\"alert_dir_byd\":%d,\"byd_plan_alone\":%d,",
+                 em_mgr_feeds_suspended() ? 1 : 0, es.alert_dir ? 1 : 0, es.alert_dir_byd ? 1 : 0,
+                 es.byd_plan_alone ? 1 : 0);
+    }
+    ctl_who_deye(&w); o = em_who_one(b, o, "deye", &w); o = jcat(b, EM_JSON_CAP, o, ",");
+    ctl_who_byd(&w);  o = em_who_one(b, o, "byd", &w);  o = jcat(b, EM_JSON_CAP, o, ",");
+    {
+        /* Funktionswunsch: per storage the target device, the last valid SoC
+         * with its age, requested against confirmed, and why an undo is open. */
+        static EXT_RAM_BSS_ATTR ctl_who_facts_t f;
+        ctl_who_facts_deye(&f); o = em_who_facts(b, o, "deye", &f); o = jcat(b, EM_JSON_CAP, o, ",");
+        ctl_who_facts_byd(&f);  o = em_who_facts(b, o, "byd", &f);  o = jcat(b, EM_JSON_CAP, o, ",");
+    }
+    ctl_who_auto(&w); o = em_who_one(b, o, "auto", &w);
+    o = jcat(b, EM_JSON_CAP, o, ",\"log\":[");
+    int n = ctl_log_get(log, CTL_LOG_N);
+    for (int i = 0; i < n; i++) {
+        o = jcat(b, EM_JSON_CAP, o, "%s{\"no\":%u,\"t\":%lld,\"up\":%u,", i ? "," : "",
+                 (unsigned)log[i].no, (long long)log[i].t, (unsigned)log[i].up_s);
+        o = em_str(b, o, "src", log[i].src);
+        o = jcat(b, EM_JSON_CAP, o, ",");
+        o = em_str(b, o, "text", log[i].text);
+        o = jcat(b, EM_JSON_CAP, o, "}");
+    }
+    return jcat(b, EM_JSON_CAP, o, "]}");
 }
 
 static esp_err_t em_get_handler(httpd_req_t *req)
@@ -1029,6 +1694,7 @@ static esp_err_t em_get_handler(httpd_req_t *req)
     if (wl == 3 && !strncmp(what, "cfg", 3)) return em_cfg_route_get(req);
     if (!s_emj) s_emj = heap_caps_malloc(EM_JSON_CAP, MALLOC_CAP_SPIRAM);
     if (!s_emj) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    if (wl == 8 && !strncmp(what, "hist.csv", 8)) return em_hist_csv(req, s_emj);
     int n = -1;
     if      (wl == 6 && !strncmp(what, "prices", 6))   n = em_prices(s_emj);
     else if (wl == 8 && !strncmp(what, "forecast", 8)) n = em_forecast(s_emj);
@@ -1039,6 +1705,7 @@ static esp_err_t em_get_handler(httpd_req_t *req)
     else if (wl == 7 && !strncmp(what, "fronius", 7)) { em_mgr_want_fronius(); n = em_fronius(s_emj); }
     else if (wl == 5 && !strncmp(what, "bcost", 5))    n = bc_json(s_emj, EM_JSON_CAP, 0);
     else if (wl == 7 && !strncmp(what, "savings", 7))  n = em_savings_json(s_emj);
+    else if (wl == 3 && !strncmp(what, "who", 3))      n = em_who(s_emj);
     if (n < 0) return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "unknown /api/em route");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -1058,6 +1725,33 @@ static esp_err_t em_post_handler(httpd_req_t *req)
         if (httpd_query_key_value(q, "m", v, sizeof(v)) != ESP_OK || v[0] < '0' || v[0] > '2' || v[1])
             snprintf(err, sizeof(err), "m=0 (aus), 1 (nur planen) oder 2 (Automatik)");
         else em_mgr_set_mode((uint8_t)(v[0] - '0'), err, sizeof(err));
+    } else if (wl == 5 && !strncmp(what, "pause", 5)) {
+        /* "No automatic charging until ...": min=1…1440, min=0 lifts it;
+         * until_hour=0…23 instead: until the next hh:00 of the plant's clock,
+         * worked out here (the browser's "tomorrow 6 o'clock" was cut at 24 h
+         * and used the browser's time zone). */
+        if (httpd_query_key_value(q, "until_hour", v, sizeof(v)) == ESP_OK) {
+            char *end = v;
+            long hh = strtol(v, &end, 10);
+            if (end == v || *end || hh < 0 || hh > 23) {
+                snprintf(err, sizeof(err), "until_hour=0…23");
+            } else {
+                int64_t until = em_mgr_next_hour((int)hh);
+                esp_err_t e = until > 0 ? em_mgr_pause_to(until) : ESP_ERR_INVALID_STATE;
+                if (e == ESP_ERR_INVALID_STATE) snprintf(err, sizeof(err), "Uhrzeit noch nicht gestellt");
+                else if (e != ESP_OK)           snprintf(err, sizeof(err), "Pause bis %02ld:00 Uhr nicht möglich", hh);
+                else {
+                    char tx[24];
+                    em_local_txt(until, tx, sizeof(tx));
+                    snprintf(okmsg, sizeof(okmsg), "Pause bis %s", tx);
+                }
+            }
+        } else {
+            long mi = httpd_query_key_value(q, "min", v, sizeof(v)) == ESP_OK ? strtol(v, NULL, 10) : -1;
+            esp_err_t e = (mi < 0 || mi > EM_PAUSE_MAX_MIN) ? ESP_ERR_INVALID_ARG : em_mgr_pause((uint32_t)mi);
+            if (e == ESP_ERR_INVALID_STATE)  snprintf(err, sizeof(err), "Uhrzeit noch nicht gestellt");
+            else if (e != ESP_OK)            snprintf(err, sizeof(err), "min=1…%d, min=0 hebt die Pause auf", EM_PAUSE_MAX_MIN);
+        }
     } else if (wl == 4 && !strncmp(what, "deye", 4)) {
         /* The Deye's forced mode: cmd=charge|discharge&w=…&min=…&soc=…, cmd=stop. */
         char cmd[12] = "";
@@ -1074,8 +1768,10 @@ static esp_err_t em_post_handler(httpd_req_t *req)
                                          (uint16_t)w, (uint16_t)mi, (uint8_t)sc, (int64_t)time(NULL));
             if (e == ESP_ERR_INVALID_ARG)
                 snprintf(err, sizeof(err), "w=%d…%d, min=1…%d, soc=10…100", DEYE_FORCE_MIN_W, DEYE_POWER_MAX, DEYE_FORCE_MAX_MIN);
-            else if (e == ESP_ERR_INVALID_STATE) snprintf(err, sizeof(err), "Uhrzeit noch nicht gestellt");
-            else if (e != ESP_OK)                snprintf(err, sizeof(err), "Deye hat nicht übernommen");
+            /* One code, one text per cause (F16): "no SoC" and "no bus"
+             * shared ESP_ERR_NOT_FOUND, and "clock not set" shared
+             * ESP_ERR_INVALID_STATE with "undo owed elsewhere". */
+            else if (e != ESP_OK)                snprintf(err, sizeof(err), "%s", deye_ctrl_refusal_de(e));
         } else {
             snprintf(err, sizeof(err), "cmd=charge|discharge&w=…&min=…&soc=… oder cmd=stop");
         }
@@ -1135,7 +1831,40 @@ static esp_err_t em_post_handler(httpd_req_t *req)
         em_cfg_get(c);
         char cmd[16] = "";
         httpd_query_key_value(q, "cmd", cmd, sizeof(cmd));
-        if (!c->byd_ctrl) {
+        if (!strcmp(cmd, "discard") || !strcmp(cmd, "adopt")) {
+            /* The operator's decision about an open restore that cannot go on
+             * by itself (another inverter at the address, or the old one gone).
+             * Also with the BYD control switched off: the record is there
+             * either way. confirm=1 is the page's confirmation dialog; adopt
+             * names the inverter the operator saw (sn = status dev_sn). */
+            static EXT_RAM_BSS_ATTR fronius_storage_status_t ds;   /* httpd runs one handler at a time */
+            fronius_storage_get(&ds);                              /* what is decided about, for the log */
+            char sn[32] = "";
+            httpd_query_key_value(q, "sn", sn, sizeof(sn));
+            bool conf = httpd_query_key_value(q, "confirm", v, sizeof(v)) == ESP_OK && !strcmp(v, "1");
+            bool adopt = cmd[0] == 'a';
+            esp_err_t e = !conf ? ESP_ERR_INVALID_ARG
+                        : adopt ? fronius_storage_restore_adopt(sn) : fronius_storage_restore_discard();
+            if (!conf)
+                snprintf(err, sizeof(err), "confirm=1 fehlt");
+            else if (e == ESP_ERR_INVALID_STATE)
+                snprintf(err, sizeof(err), "derzeit nicht möglich");
+            else if (e == ESP_ERR_INVALID_ARG)
+                snprintf(err, sizeof(err), "sn passt nicht zum Gerät, das jetzt antwortet");
+            else if (e == ESP_ERR_TIMEOUT)
+                snprintf(err, sizeof(err), "BYD-Steuerung beschäftigt – bitte erneut versuchen");
+            else if (e != ESP_OK)
+                snprintf(err, sizeof(err), "nicht gespeichert – nichts geändert");
+            else if (adopt) {
+                ctl_log("Bedienung", "Fronius %.31s: Ausgangswerte von Gerät %.31s auf Gerät %.31s übertragen",
+                        ds.ip, ds.restore_sn[0] ? ds.restore_sn : "?", sn);
+                snprintf(okmsg, sizeof(okmsg), "wird geschrieben (innerhalb 10 s)");
+            } else {
+                ctl_log("Bedienung", "Fronius %.31s: offene Rücknahme für Gerät %.31s verworfen, nichts geschrieben",
+                        ds.ip, ds.restore_sn[0] ? ds.restore_sn : "(ohne Seriennummer)");
+                snprintf(okmsg, sizeof(okmsg), "Rücknahme verworfen");
+            }
+        } else if (!c->byd_ctrl) {
             snprintf(err, sizeof(err), "BYD-Steuerung ist in den Einstellungen nicht erlaubt");
         } else if (!strcmp(cmd, "block")) {
             /* The operator's BYD lock (bat_lock); min as in /api/em/lock. */
@@ -1164,9 +1893,14 @@ static esp_err_t em_post_handler(httpd_req_t *req)
                 snprintf(err, sizeof(err), "min=1…%d", FRONIUS_FORCE_MAX_MIN);
             else if (!(soc >= 0.0f && soc <= 100.0f))
                 snprintf(err, sizeof(err), "soc=0…100");
-            else if (fronius_storage_force(chg ? FRONIUS_FORCE_CHARGE : FRONIUS_FORCE_DISCHARGE,
-                                           (uint16_t)w, (uint16_t)mi, soc, now) != ESP_OK)
-                snprintf(err, sizeof(err), "abgelehnt");
+            else {
+                esp_err_t fe = fronius_storage_force_start(chg ? FRONIUS_FORCE_CHARGE : FRONIUS_FORCE_DISCHARGE,
+                                                           (uint16_t)w, (uint16_t)mi, soc, now, FRONIUS_SRC_WEB, NULL);
+                if (fe == ESP_ERR_INVALID_STATE)
+                    snprintf(err, sizeof(err), "Fronius ersetzt – erst Rücknahme am alten Gerät");
+                else if (fe != ESP_OK)
+                    snprintf(err, sizeof(err), "abgelehnt");
+            }
         } else if (!strcmp(cmd, "set")) {
             /* The sliders of the Fronius card: reg=reserve|out|in, v in %. */
             char rg[12] = "";
@@ -1179,7 +1913,7 @@ static esp_err_t em_post_handler(httpd_req_t *req)
             if (e == ESP_ERR_INVALID_ARG)
                 snprintf(err, sizeof(err), "reg=reserve|out|in, v=0…100");
             else if (e != ESP_OK) {
-                fronius_storage_status_t fs;
+                static EXT_RAM_BSS_ATTR fronius_storage_status_t fs;   /* httpd runs one handler at a time */
                 fronius_storage_get(&fs);
                 snprintf(err, sizeof(err), "nicht übernommen%s%.80s", fs.err[0] ? ": " : "", fs.err);
             } else if (as_base) {
@@ -1264,12 +1998,14 @@ static esp_err_t frm_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, buf);
 }
 
-/* GET /api/frm/set?en=0|1&unit=N&sn=<number>&snt=<7 chars>
+/* POST /api/frm/set?en=0|1&unit=N&sn=<number>&snt=<7 chars>  (GET: deprecated)
  *   -> {"ok":true,"st":{...}} or {"ok":false,"err":".."}.
  * Every parameter optional; a missing one keeps its value. */
 static esp_err_t frm_set_handler(httpd_req_t *req)
 {
     if (!web_auth_ok(req)) return ESP_OK;
+    static bool warned;
+    get_deprecated(req, &warned, "/api/frm/set");
     mb_rtu_cfg_t c;
     modbus_rtu_get_cfg(&c);
     int en   = qparam_int(req, "en",   c.frm_enabled);
@@ -1372,12 +2108,14 @@ static esp_err_t gw_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, buf);
 }
 
-/* GET /api/gw/set?en=0|1&port=N&mask=0..3&tmo=ms
+/* POST /api/gw/set?en=0|1&port=N&mask=0..3&tmo=ms  (GET: deprecated)
  *   -> {"ok":true,"st":{...}} or {"ok":false,"err":".."}.
  * Every parameter optional; a missing one keeps its value. */
 static esp_err_t gw_set_handler(httpd_req_t *req)
 {
     if (!web_auth_ok(req)) return ESP_OK;
+    static bool warned;
+    get_deprecated(req, &warned, "/api/gw/set");
     mb_rtu_cfg_t c;
     modbus_rtu_get_cfg(&c);
     int en   = qparam_int(req, "en",   c.gw_enabled);
@@ -1503,6 +2241,10 @@ void deye_web_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &rd);
     httpd_register_uri_handler(server, &wr);
     httpd_register_uri_handler(server, &live);
+    httpd_uri_t nrm   = { .uri = "/api/deye/normal", .method = HTTP_GET, .handler = normal_handler };
+    httpd_register_uri_handler(server, &nrm);
+    httpd_uri_t nrmp  = { .uri = "/api/deye/normal", .method = HTTP_POST, .handler = normal_post_handler };
+    httpd_register_uri_handler(server, &nrmp);
     httpd_uri_t effr  = { .uri = "/api/deye/eff/reset", .method = HTTP_POST, .handler = eff_reset_handler };
     httpd_register_uri_handler(server, &effr);
     httpd_uri_t cg    = { .uri = "/api/deye/eff/curve", .method = HTTP_GET,  .handler = curve_get_handler };
@@ -1527,5 +2269,14 @@ void deye_web_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &gw);
     httpd_register_uri_handler(server, &gws);
     httpd_register_uri_handler(server, &gwt);
+    /* The same handlers for POST, parameters still in the query string: what
+     * changes something belongs on POST (see get_deprecated). /api/gw/test
+     * only reads and stays GET. */
+    httpd_uri_t wr_p   = { .uri = "/deye/write",   .method = HTTP_POST, .handler = write_handler };
+    httpd_uri_t frms_p = { .uri = "/api/frm/set",  .method = HTTP_POST, .handler = frm_set_handler };
+    httpd_uri_t gws_p  = { .uri = "/api/gw/set",   .method = HTTP_POST, .handler = gw_set_handler };
+    httpd_register_uri_handler(server, &wr_p);
+    httpd_register_uri_handler(server, &frms_p);
+    httpd_register_uri_handler(server, &gws_p);
     ESP_LOGI(TAG, "/deye routes registered");
 }

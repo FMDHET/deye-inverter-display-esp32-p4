@@ -65,6 +65,8 @@ typedef struct {
 /* ---- published state, guarded by s_mux ---- */
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static EXT_RAM_BSS_ATTR pv_fc_t      s_pub;
+static bool          s_loc_ok;                 /* a location is entered ...      */
+static float         s_loc_lat, s_loc_lon;     /* ... this one (pv_forecast_sun_elev) */
 
 /* ---- owned by the tick (one task) ---- */
 static bool          s_inited;
@@ -540,9 +542,20 @@ static bool meter_w(int8_t meter, int ndev, float *w)
     float v;
     if (meter == EM_METER_DEYE) {
         if (!s_deye.valid || !s_deye.online) return false;
+        /* The battery answered, the PV registers did not (or were skipped):
+         * pv_total is then the value of an EARLIER round, carried over. Five
+         * minutes of that at 4 kW were 0.33 kWh "measured" that nobody
+         * measured. Only a PV block of this round is a measurement. */
+        if (!(s_deye.blocks & MB_DEYE_BLK_PV)) return false;
         v = s_deye.pv_total;
     } else if (meter >= 0 && meter < ndev && meter < MB_MAX_DEVICES) {
         if (!s_dev[meter].connected) return false;
+        /* Answering, but its PV could not be determined this round (a
+         * Fronius hybrid whose AC or DC read failed, mb_dev_live_t): pv_w is
+         * 0 then and is no measurement. Counted, it taught the calibration
+         * that the plane produced nothing -- or, before the hybrid rule,
+         * that a discharging battery was sunshine. A gap instead. */
+        if (s_dev[meter].pv_unknown) return false;
         v = s_dev[meter].pv_w;
     } else {
         return false;
@@ -858,6 +871,11 @@ void pv_forecast_tick(int64_t now)
     }
     em_cfg_get(&s_cfg);
     if (s_cfg.nplanes > EM_MAX_PLANES) s_cfg.nplanes = EM_MAX_PLANES;
+    portENTER_CRITICAL(&s_mux);
+    s_loc_ok  = !(s_cfg.lat == 0.0f && s_cfg.lon == 0.0f);
+    s_loc_lat = s_cfg.lat;
+    s_loc_lon = s_cfg.lon;
+    portEXIT_CRITICAL(&s_mux);
     sync_planes();
 
     if (now < PV_FC_CLOCK_OK) {
@@ -886,6 +904,19 @@ void pv_forecast_tick(int64_t now)
 }
 
 void pv_forecast_request(void) { s_req = true; }
+
+bool pv_forecast_sun_elev(int64_t t, float *elev_deg)
+{
+    portENTER_CRITICAL(&s_mux);
+    bool  ok  = s_loc_ok;
+    float lat = s_loc_lat, lon = s_loc_lon;
+    portEXIT_CRITICAL(&s_mux);
+    if (!ok || t < PV_FC_CLOCK_OK) return false;
+    float cz, az;
+    sun_pos(t, lat, lon, &cz, &az);
+    if (elev_deg) *elev_deg = asinf(cz) * 180.0f / (float)M_PI;
+    return true;
+}
 
 void pv_forecast_get(pv_fc_t *out)
 {

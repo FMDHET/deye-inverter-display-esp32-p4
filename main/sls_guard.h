@@ -40,19 +40,45 @@ extern "C" {
 /* An excess this large ignores that gap: the protective direction must never
  * wait on a rate limit. */
 #define SLS_URGENT_W        2000
+/* How long a throttle step may stay unconfirmed by the inverter before the
+ * guard stops waiting for it (see sls_guard_decide_fb). deye_ctrl retries an
+ * unconfirmed sell power on its 10-s tick: this is one such retry plus the
+ * time the bus needs. A fuse of this kind trips thermally, over minutes at
+ * the overloads in question -- a quarter of a minute of waiting is affordable,
+ * an open-ended wait is not. */
+#define SLS_CONFIRM_WAIT_MS 15000
 
 /* Caller-owned, zero-initialised. */
 typedef struct {
     uint32_t below_ms;   /* when the export last started having headroom */
     uint32_t write_ms;   /* when the guard last wrote                    */
     bool     written;    /* ... whether it ever did                      */
+    bool     unconf;     /* the requested power is waiting for its read-back */
+    uint32_t unconf_ms;  /* ... since when                                */
+    uint32_t seq;        /* the order (deye_ctrl seq) all of the above belongs to */
 } sls_guard_state_t;
+
+/* The state belongs to ONE order (F08). A new order -- also a second one of
+ * the same mode and watts -- starts from a clean state: a wait for the old
+ * order's read-back, its restore hold or its rate limit says nothing about
+ * the new one. Call with the order's number before every decision. */
+static inline void sls_guard_bind(sls_guard_state_t *st, uint32_t seq)
+{
+    if (st->seq == seq) return;
+    sls_guard_state_t z = { 0 };
+    z.seq = seq;
+    *st = z;
+}
 
 typedef struct {
     bool  write;         /* true -> apply target_w                        */
     int   target_w;      /* new sell power (only meaningful when write)   */
     bool  urgent;        /* the rate limit was bypassed                   */
     float excess_w;      /* how far over the limit (0 when restoring)     */
+    /* sls_guard_decide_fb only -- why nothing was decided this time: */
+    bool  waiting;       /* the last step is not confirmed yet            */
+    bool  old_sample;    /* the meter sample predates the confirmation    */
+    bool  gave_up;       /* unconfirmed for too long: decided as before   */
 } sls_decision_t;
 
 /* Decide what to do with the sell power.
@@ -119,6 +145,84 @@ static inline sls_decision_t sls_guard_decide(float export_w, float max_export_w
     st->written  = true;
     st->below_ms = 0;                 /* a restore step restarts the hold */
 
+    d.write    = true;
+    d.target_w = target;
+    return d;
+}
+
+/* What is known about the inverter and the meter beyond the request (D4). */
+typedef struct {
+    bool     confirmed;      /* the power requested NOW has been read back   */
+    int      confirmed_w;    /* power last read back, < 0 = none             */
+    uint32_t conf_age_ms;    /* since that read-back                         */
+    uint32_t sample_age_ms;  /* age of the meter sample behind export_w      */
+} sls_feedback_t;
+
+/* The decision with the inverter's confirmation taken into account.
+ *
+ * sls_guard_decide() treats the requested power as applied. When a step from
+ * 8 to 6 kW has not reached the inverter and the meter shows the same 2 kW
+ * excess again, it asks for 4 kW: the same excess corrected twice. Three
+ * things are kept apart here -- requested, read back, and when the meter
+ * sample was taken:
+ *
+ *  - Confirmed, but the sample is OLDER than the confirmation: it shows the
+ *    export from before the step. No decision on it (old_sample); the next
+ *    sample is seconds away.
+ *  - Confirmed and a newer sample: sls_guard_decide(), as ever.
+ *  - Not confirmed: the inverter is taken to be still at the power it last
+ *    read back, so the SAME excess is not corrected a second time
+ *    (waiting). An excess that has GROWN past what the pending step covers
+ *    is still answered at once -- measured from the confirmed power, where
+ *    it was observed: target = confirmed_w - excess, written only when that
+ *    is below the request. The request is never raised while waiting.
+ *  - Not confirmed for SLS_CONFIRM_WAIT_MS: the wait ends and the decision is taken from the REQUESTED power again
+ *    (gave_up) -- the behaviour before D4. Of the two ways out this is the
+ *    one for a fuse guard: reducing from the last confirmed value could only
+ *    ever ask for MORE power than stacking does, and "not confirmed" also
+ *    covers a write that landed while its read-back failed -- then the
+ *    excess still measured is real and needs the further step. Over-
+ *    throttling costs some feed-in until the slow restore; the other error
+ *    costs the fuse. */
+static inline sls_decision_t sls_guard_decide_fb(float export_w, float max_export_w,
+                                                 int requested_w, int user_w,
+                                                 uint32_t now_ms, int power_min_w,
+                                                 sls_guard_state_t *st, const sls_feedback_t *fb)
+{
+    sls_decision_t d = { .write = false, .target_w = requested_w };
+
+    if (fb->confirmed) {
+        st->unconf = false;
+        if (fb->sample_age_ms >= fb->conf_age_ms) { d.old_sample = true; return d; }
+        d = sls_guard_decide(export_w, max_export_w, requested_w, user_w, now_ms, power_min_w, st);
+        /* The wait for this step's confirmation runs from the step itself. */
+        if (d.write) { st->unconf = true; st->unconf_ms = now_ms; }
+        return d;
+    }
+
+    if (!st->unconf) { st->unconf = true; st->unconf_ms = now_ms; }
+    if ((uint32_t)(now_ms - st->unconf_ms) >= SLS_CONFIRM_WAIT_MS) {
+        d = sls_guard_decide(export_w, max_export_w, requested_w, user_w, now_ms, power_min_w, st);
+        d.gave_up = true;
+        return d;
+    }
+
+    d.waiting = true;
+    if (!(export_w > max_export_w)) return d;      /* no restore on an unconfirmed step */
+    if (fb->confirmed_w < 0) return d;             /* a start still being written: nothing
+                                                    * of this order is in the inverter yet */
+    d.excess_w   = export_w - max_export_w;
+    d.urgent     = d.excess_w > SLS_URGENT_W;
+    st->below_ms = 0;
+    int target = fb->confirmed_w - (int)d.excess_w;
+    target -= target % SLS_STEP_W;
+    if (target < power_min_w) target = power_min_w;
+    if (target > user_w)      target = user_w;
+    if (target >= requested_w) return d;           /* the pending step covers it */
+    if (!d.urgent && st->written && (uint32_t)(now_ms - st->write_ms) < SLS_MIN_WRITE_MS)
+        return d;
+    st->write_ms = now_ms;
+    st->written  = true;
     d.write    = true;
     d.target_w = target;
     return d;

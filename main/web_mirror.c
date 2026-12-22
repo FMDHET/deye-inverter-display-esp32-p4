@@ -7,15 +7,19 @@
 #include "modbus_tcp.h"
 #include "mqtt_fwd.h"
 #include "ntp_client.h"
+#include "touch_gate.h"
 
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <math.h>
 
 #include "driver/jpeg_encode.h"
 #include "esp_check.h"
+#include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "lvgl.h"
 #include "freertos/FreeRTOS.h"
@@ -51,9 +55,10 @@ static httpd_handle_t        s_stream_httpd;
 static lv_indev_t           *s_indev;
 static volatile bool         s_paused;    /* stream paused (e.g. during OTA) */
 static portMUX_TYPE          s_mux = portMUX_INITIALIZER_UNLOCKED;
-static int                   s_px, s_py;
-static bool                  s_pressed;          /* currently held down       */
-static bool                  s_release_pending;  /* up arrived, hold 1 sample  */
+/* The virtual finger: which contact is down, which are over, and when the
+ * device lifts it itself (touch_gate.h, host tested). Guarded by s_mux. */
+static touch_gate_t          s_gate;
+static uint32_t              s_auto_rel_logged;  /* auto releases already in the log */
 
 /* --------------------------- touch injection --------------------------- */
 
@@ -65,16 +70,18 @@ static void web_indev_read(lv_indev_t *indev, lv_indev_data_t *data)
     (void)indev;
     int lx, ly;
     bool pressed;
+    uint32_t auto_rel;
+    int64_t now_ms = esp_timer_get_time() / 1000;
     portENTER_CRITICAL(&s_mux);
-    lx = s_px;
-    ly = s_py;
-    pressed = s_pressed;
-    if (s_pressed && s_release_pending) {
-        /* reported the press this cycle -> release on the next one */
-        s_pressed = false;
-        s_release_pending = false;
-    }
+    /* Also where a contact that went silent is released: this poll runs
+     * whether or not another request ever arrives. */
+    pressed  = touch_gate_sample(&s_gate, now_ms, &lx, &ly);
+    auto_rel = s_gate.auto_releases;
     portEXIT_CRITICAL(&s_mux);
+    if (auto_rel != s_auto_rel_logged) {
+        s_auto_rel_logged = auto_rel;
+        ESP_LOGW(TAG, "web pointer went silent while pressed -- released by the device");
+    }
 
     /* The browser sends LOGICAL (post-rotation) coordinates, but LVGL re-applies
      * the active display rotation to every indev point. So report the
@@ -161,28 +168,33 @@ static esp_err_t touch_handler(httpd_req_t *req)
 {
     if (!web_auth_ok(req)) return ESP_OK;     /* 401 already sent */
 
-    char q[64], v[12];
+    /* x, y, down as ever; the mirror page adds c (contact, one number per
+     * finger-down) and n (event number within it). Without c the request is
+     * taken as before -- a script's down/up pair needs nothing new. */
+    char q[96], v[16];
     int  x = 0, y = 0, down = 0;
+    unsigned long c = 0, n = 0;
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
         if (httpd_query_key_value(q, "x", v, sizeof(v)) == ESP_OK)    x = atoi(v);
         if (httpd_query_key_value(q, "y", v, sizeof(v)) == ESP_OK)    y = atoi(v);
         if (httpd_query_key_value(q, "down", v, sizeof(v)) == ESP_OK) down = atoi(v);
+        if (httpd_query_key_value(q, "c", v, sizeof(v)) == ESP_OK)    c = strtoul(v, NULL, 10);
+        if (httpd_query_key_value(q, "n", v, sizeof(v)) == ESP_OK)    n = strtoul(v, NULL, 10);
     }
+    int64_t now_ms = esp_timer_get_time() / 1000;
     portENTER_CRITICAL(&s_mux);
-    s_px = x;
-    s_py = y;
-    if (down) {
-        s_pressed = true;
-        s_release_pending = false;
-    } else {
-        /* keep s_pressed until the indev has reported it at least once */
-        s_release_pending = true;
-    }
+    touch_ev_t r = touch_gate_event(&s_gate, x, y, down != 0, c != 0,
+                                    (uint32_t)c, (uint32_t)n, now_ms);
     portEXIT_CRITICAL(&s_mux);
 
-    ESP_LOGI(TAG, "touch x=%d y=%d down=%d", x, y, down);
+    /* Moves and keep-alives of a held contact come several times a second:
+     * only the edges and the discarded ones go to the log. */
+    if (r == TOUCH_EV_LATE)
+        ESP_LOGI(TAG, "touch x=%d y=%d down=%d c=%lu n=%lu discarded (late)", x, y, down, c, n);
+    else if (!c || !down || n == 0)
+        ESP_LOGI(TAG, "touch x=%d y=%d down=%d c=%lu", x, y, down, c);
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    return httpd_resp_sendstr(req, "ok");
+    return httpd_resp_sendstr(req, r == TOUCH_EV_LATE ? "late" : "ok");
 }
 
 /* Physical keyboard from the browser -> focused LVGL text field. */
@@ -266,16 +278,26 @@ static esp_err_t live_handler(httpd_req_t *req)
     lv_display_t *disp = lv_display_get_default();
     int lw = disp ? lv_display_get_horizontal_resolution(disp) : SCR_W;
     int lh = disp ? lv_display_get_vertical_resolution(disp)   : SCR_H;
+    /* A quantity whose source is not answering is NAN in the status: null
+     * here, never the last number it delivered (and never "nan", which is
+     * not JSON). */
+    char num[7][12];
+    const float val[7] = { st.pv_w, st.house_w, st.grid_w,
+                           st.deye_w, st.deye_soc, st.byd_w, st.byd_soc };
+    for (int i = 0; i < 7; i++) {
+        if (mb_val_ok(val[i])) snprintf(num[i], sizeof(num[i]), "%d", (int)lroundf(val[i]));
+        else                   snprintf(num[i], sizeof(num[i]), "null");
+    }
     char j[420];
     snprintf(j, sizeof(j),
              "{\"dev\":%u,\"conn\":%u,\"polls\":%u,\"err\":%u,"
-             "\"pv\":%.0f,\"haus\":%.0f,\"netz\":%.0f,"
-             "\"deye_w\":%.0f,\"deye_soc\":%.0f,\"byd_w\":%.0f,\"byd_soc\":%.0f,"
+             "\"pv\":%s,\"haus\":%s,\"netz\":%s,"
+             "\"deye_w\":%s,\"deye_soc\":%s,\"byd_w\":%s,\"byd_soc\":%s,"
              "\"mqtt_en\":%u,\"mqtt_conn\":%u,\"mqtt_host\":\"%s\","
              "\"ntp\":%u,\"time\":\"%s\",\"w\":%d,\"h\":%d}",
              st.dev_count, st.connected, (unsigned)st.poll_count, (unsigned)st.err_count,
-             st.pv_w, st.house_w, st.grid_w,
-             st.deye_w, st.deye_soc, st.byd_w, st.byd_soc,
+             num[0], num[1], num[2],
+             num[3], num[4], num[5], num[6],
              mc.enabled ? 1u : 0u, ms.connected ? 1u : 0u, mc.host,
              ntp_is_synced() ? 1u : 0u, tbuf, lw, lh);
     httpd_resp_set_type(req, "application/json");
@@ -296,12 +318,27 @@ static void jesc(char *dst, size_t cap, const char *src)
     dst[o] = '\0';
 }
 
+/* Is the number next to it a measurement? The values stay numbers for the
+ * readers that exist (0 when unknown -- "nan" is not JSON), so each carries
+ * its own flag: a hybrid of which only a part answered used to read
+ * "Akku 0 W" here while the totals treated the same power as unknown, and a
+ * missing state of charge read "0 %". The rule itself is modbus_tcp.h
+ * (mb_dev_pv_ok / mb_dev_bat_ok / mb_dev_soc_ok), the same one /api/meter
+ * uses; here only a value that is not a finite number is refused on top. */
+static bool dev_pv_ok(const mb_dev_live_t *d)  { return mb_dev_pv_ok(d)  && mb_val_ok(d->pv_w); }
+static bool dev_bat_ok(const mb_dev_live_t *d) { return mb_dev_bat_ok(d) && mb_val_ok(d->w); }
+static bool dev_soc_ok(const mb_dev_live_t *d) { return mb_dev_soc_ok(d) && mb_val_ok(d->soc); }
+
 /* Per-device live values (debug / drill-down). */
 static esp_err_t devices_handler(httpd_req_t *req)
 {
     mb_dev_live_t dl[MB_MAX_DEVICES];
     int n = modbus_tcp_get_device_live(dl, MB_MAX_DEVICES);
-    char j[1280];
+    /* Off the httpd stack (one task, handlers never overlap): the rows grew
+     * by the three flags, and eight devices with long names no longer fit
+     * comfortably next to dl[] on 7 kB. (256 B more for "bat_has": 8 rows
+     * x 16 B, so that the longest names still fit as before.) */
+    static EXT_RAM_BSS_ATTR char j[2304];
     size_t o = 1;
     j[0] = '[';
     for (int i = 0; i < n; i++) {
@@ -315,10 +352,20 @@ static esp_err_t devices_handler(httpd_req_t *req)
          * row that fit; a truncated row is dropped whole. */
         int w = snprintf(j + o, sizeof(j) - o,
                          "%s{\"name\":\"%s\",\"ip\":\"%s\",\"slave\":%u,\"mfr\":\"%s\",\"role\":\"%s\",\"conn\":%d,"
-                         "\"pv\":%.0f,\"w\":%.0f,\"soc\":%.0f}",
+                         "\"pv\":%.0f,\"w\":%.0f,\"soc\":%.0f,"
+                         "\"pv_ok\":%s,\"bat_ok\":%s,\"soc_ok\":%s,\"bat_has\":%s}",
                          i ? "," : "", name, ip, dl[i].slave,
                          modbus_tcp_mfr_name(dl[i].mfr), modbus_tcp_role_name(dl[i].role),
-                         dl[i].connected ? 1 : 0, dl[i].pv_w, dl[i].w, dl[i].soc);
+                         dl[i].connected ? 1 : 0,
+                         mb_val_ok(dl[i].pv_w) ? dl[i].pv_w : 0.0f,
+                         mb_val_ok(dl[i].w)    ? dl[i].w    : 0.0f,
+                         mb_val_ok(dl[i].soc)  ? dl[i].soc  : 0.0f,
+                         dev_pv_ok(&dl[i])  ? "true" : "false",
+                         dev_bat_ok(&dl[i]) ? "true" : "false",
+                         dev_soc_ok(&dl[i]) ? "true" : "false",
+                         /* equipment, not measurability: does the device
+                          * HAVE a battery (mb_dev_has_battery)? */
+                         dl[i].bat_has      ? "true" : "false");
         if (w < 0 || o + (size_t)w >= sizeof(j) - 2) break;   /* room for "]\0" */
         o += (size_t)w;
     }

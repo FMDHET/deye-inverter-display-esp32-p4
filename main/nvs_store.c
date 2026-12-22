@@ -13,22 +13,78 @@ static const char *TAG = "nvs_store";
 #define K_STA_PSK  "sta_psk"
 #define K_AP_PSK   "ap_psk"
 
+/* Recovery state: the partition could not be opened at start.
+ *
+ * This used to erase the whole partition on ESP_ERR_NVS_NO_FREE_PAGES and
+ * ESP_ERR_NVS_NEW_VERSION_FOUND and carry on -- fine for a display, not for a
+ * device that holds the only record of what it did to two inverters: the Deye
+ * forced-mode marker with its target ("modbus/dmode", "dtgt") and the Fronius
+ * values to put back ("em/fsblk"). The inverters are not reset by erasing OUR
+ * flash; without the record a forced mode stays in them and nothing here
+ * knows. NEW_VERSION_FOUND in particular is the normal result of going back
+ * to an older firmware: the data is intact, just not readable by this one.
+ *
+ * So the data stays. Every getter answers its default, every setter fails,
+ * and nvs_store_degraded() tells the control code that "no marker stored" is
+ * NOT a fact right now. Erasing is the operator's decision
+ * (nvs_store_erase_all), never the firmware's. */
+static bool      s_degraded;
+static esp_err_t s_init_err;
+
 esp_err_t nvs_store_init(void)
 {
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "NVS partition damaged, erasing");
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
+    s_init_err = err;
+    s_degraded = (err != ESP_OK);
+    if (s_degraded)
+        ESP_LOGE(TAG, "NVS not usable (0x%x, %s) -- data KEPT, running on defaults, "
+                      "nothing can be saved; erase only on the operator's order",
+                 (unsigned)err, nvs_store_degraded_reason());
     return err;
+}
+
+bool      nvs_store_degraded(void)   { return s_degraded; }
+esp_err_t nvs_store_init_error(void) { return s_init_err; }
+
+const char *nvs_store_degraded_reason(void)
+{
+    if (!s_degraded) return "";
+    if (s_init_err == ESP_ERR_NVS_NO_FREE_PAGES)     return "keine freie Seite (NO_FREE_PAGES)";
+    if (s_init_err == ESP_ERR_NVS_NEW_VERSION_FOUND) return "Format einer neueren Firmware (NEW_VERSION_FOUND)";
+    return "Speicher nicht lesbar";
+}
+
+esp_err_t nvs_store_erase_all(void)
+{
+    /* Only the way out of the recovery state. A healthy partition is not
+     * erased from here: that would throw away a marker that IS readable. */
+    if (!s_degraded) return ESP_ERR_INVALID_STATE;
+    ESP_LOGW(TAG, "NVS erase ordered by the operator -- all settings and the "
+                  "undo records of both inverters are lost");
+    esp_err_t err = nvs_flash_erase();
+    if (err == ESP_OK) err = nvs_flash_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS erase/init failed: 0x%x", (unsigned)err);
+        return err;
+    }
+    s_init_err = ESP_OK;
+    s_degraded = false;
+    return ESP_OK;
+}
+
+/* Every access goes through here, so the recovery state cannot be bypassed by
+ * one forgotten function: no handle, no read, no write. */
+static esp_err_t ns_open(const char *ns, nvs_open_mode_t mode, nvs_handle_t *h)
+{
+    if (s_degraded) return ESP_ERR_INVALID_STATE;
+    return nvs_open(ns, mode, h);
 }
 
 static esp_err_t get_str(const char *ns, const char *key,
                          char *buf, size_t bufsz)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(ns, NVS_READONLY, &h);
+    esp_err_t err = ns_open(ns, NVS_READONLY, &h);
     if (err != ESP_OK) return err;
     size_t len = bufsz;
     err = nvs_get_str(h, key, buf, &len);
@@ -39,7 +95,7 @@ static esp_err_t get_str(const char *ns, const char *key,
 static esp_err_t set_str(const char *ns, const char *key, const char *val)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(ns, NVS_READWRITE, &h);
+    esp_err_t err = ns_open(ns, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     err = nvs_set_str(h, key, val);
     if (err == ESP_OK) err = nvs_commit(h);
@@ -50,7 +106,7 @@ static esp_err_t set_str(const char *ns, const char *key, const char *val)
 static esp_err_t erase_key(const char *ns, const char *key)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(ns, NVS_READWRITE, &h);
+    esp_err_t err = ns_open(ns, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     err = nvs_erase_key(h, key);
     if (err == ESP_OK) err = nvs_commit(h);
@@ -80,11 +136,16 @@ esp_err_t nvs_store_set_sta(const char *ssid, const char *psk)
     return set_str(NS_WIFI, K_STA_PSK, psk ? psk : "");
 }
 
+/* "Already gone" is success; anything else is reported, because a legacy
+ * entry that survives comes back as a saved network at the next start
+ * (wifi_creds.h). The SSID goes first: without it the entry is not read. */
 esp_err_t nvs_store_clear_sta(void)
 {
-    erase_key(NS_WIFI, K_STA_SSID);
-    erase_key(NS_WIFI, K_STA_PSK);
-    return ESP_OK;
+    esp_err_t e1 = erase_key(NS_WIFI, K_STA_SSID);
+    esp_err_t e2 = erase_key(NS_WIFI, K_STA_PSK);
+    if (e1 == ESP_ERR_NVS_NOT_FOUND) e1 = ESP_OK;
+    if (e2 == ESP_ERR_NVS_NOT_FOUND) e2 = ESP_OK;
+    return e1 != ESP_OK ? e1 : e2;
 }
 
 bool nvs_store_has_sta(void)
@@ -107,7 +168,7 @@ esp_err_t nvs_store_get_wifi_good(void *buf, size_t len)
 esp_err_t nvs_store_set_wifi_good(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_WIFI, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_WIFI, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "good", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -118,7 +179,7 @@ esp_err_t nvs_store_set_wifi_good(const void *buf, size_t len)
 esp_err_t nvs_store_get_wifi_list(void *buf, size_t *len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_WIFI, NVS_READONLY, &h);
+    esp_err_t e = ns_open(NS_WIFI, NVS_READONLY, &h);
     if (e != ESP_OK) return e;
     e = nvs_get_blob(h, K_STA_LIST, buf, len);
     nvs_close(h);
@@ -128,7 +189,7 @@ esp_err_t nvs_store_get_wifi_list(void *buf, size_t *len)
 esp_err_t nvs_store_set_wifi_list(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_WIFI, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_WIFI, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, K_STA_LIST, buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -138,7 +199,8 @@ esp_err_t nvs_store_set_wifi_list(const void *buf, size_t len)
 
 esp_err_t nvs_store_clear_wifi_list(void)
 {
-    return erase_key(NS_WIFI, K_STA_LIST);
+    esp_err_t e = erase_key(NS_WIFI, K_STA_LIST);
+    return e == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : e;   /* empty is what was asked for */
 }
 
 /* Read a fixed-layout config blob, and cope with BOTH directions of a size
@@ -164,7 +226,7 @@ static esp_err_t get_blob_prefix(const char *ns, const char *key,
                                  void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(ns, NVS_READONLY, &h);
+    esp_err_t e = ns_open(ns, NVS_READONLY, &h);
     if (e != ESP_OK) return e;
 
     size_t stored = 0;
@@ -194,22 +256,32 @@ static esp_err_t get_blob_prefix(const char *ns, const char *key,
     return e;
 }
 
+/* A missing key is the normal state of a device whose owner never changed the
+ * password: the factory default, ESP_OK. Every OTHER failure (buffer too small
+ * for the stored string, damaged page) used to look exactly the same -- the
+ * settings backup then exported the factory password as if it were the stored
+ * one, and a restore wrote it over the real one. The buffer still gets the
+ * default (the emergency WiFi has to come up with something), but the caller is
+ * told, and the backup refuses. */
 esp_err_t nvs_store_get_ap_psk(char *psk, size_t psk_sz)
 {
+    if (!psk || psk_sz == 0) return ESP_ERR_INVALID_ARG;
     esp_err_t err = get_str(NS_WIFI, K_AP_PSK, psk, psk_sz);
-    if (err != ESP_OK) {
-        strncpy(psk, "deyedisplay", psk_sz - 1);
-        psk[psk_sz - 1] = '\0';
-        return ESP_OK;
-    }
-    return ESP_OK;
+    if (err == ESP_OK) return ESP_OK;
+    strncpy(psk, NVS_AP_PSK_DEFAULT, psk_sz - 1);
+    psk[psk_sz - 1] = '\0';
+    return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
 }
 
 esp_err_t nvs_store_get_web_pw(char *pw, size_t pw_sz)
 {
     if (!pw || pw_sz == 0) return ESP_ERR_INVALID_ARG;
-    if (get_str(NS_WIFI, "web_pw", pw, pw_sz) != ESP_OK) pw[0] = '\0';
-    return ESP_OK;                       /* "nothing stored" = no password */
+    esp_err_t err = get_str(NS_WIFI, "web_pw", pw, pw_sz);
+    if (err == ESP_OK) return ESP_OK;
+    pw[0] = '\0';
+    /* "nothing stored" = no password; a read FAILURE is reported, so the
+     * backup does not export "no password" for one it could not read. */
+    return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
 }
 
 esp_err_t nvs_store_set_web_pw(const char *pw)
@@ -219,7 +291,9 @@ esp_err_t nvs_store_set_web_pw(const char *pw)
 
 esp_err_t nvs_store_set_ap_psk(const char *psk)
 {
-    if (!psk || strlen(psk) < 8) return ESP_ERR_INVALID_ARG;
+    if (!psk) return ESP_ERR_INVALID_ARG;
+    size_t n = strlen(psk);                   /* bytes, not characters */
+    if (n < 8 || n >= NVS_AP_PSK_MAX) return ESP_ERR_INVALID_ARG;
     return set_str(NS_WIFI, K_AP_PSK, psk);
 }
 
@@ -232,7 +306,7 @@ esp_err_t nvs_store_set_ap_psk(const char *psk)
 static uint8_t get_u8(const char *ns, const char *key, uint8_t defval)
 {
     nvs_handle_t h;
-    if (nvs_open(ns, NVS_READONLY, &h) != ESP_OK) return defval;
+    if (ns_open(ns, NVS_READONLY, &h) != ESP_OK) return defval;
     uint8_t v = defval;
     if (nvs_get_u8(h, key, &v) != ESP_OK) v = defval;
     nvs_close(h);
@@ -242,7 +316,7 @@ static uint8_t get_u8(const char *ns, const char *key, uint8_t defval)
 static esp_err_t set_u8(const char *ns, const char *key, uint8_t val)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(ns, NVS_READWRITE, &h);
+    esp_err_t err = ns_open(ns, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     err = nvs_set_u8(h, key, val);
     if (err == ESP_OK) err = nvs_commit(h);
@@ -316,7 +390,7 @@ esp_err_t nvs_store_set_sec_order(const char *s)          { return nvs_store_set
 static uint16_t get_u16(const char *ns, const char *key, uint16_t defval)
 {
     nvs_handle_t h;
-    if (nvs_open(ns, NVS_READONLY, &h) != ESP_OK) return defval;
+    if (ns_open(ns, NVS_READONLY, &h) != ESP_OK) return defval;
     uint16_t v = defval;
     if (nvs_get_u16(h, key, &v) != ESP_OK) v = defval;
     nvs_close(h);
@@ -326,7 +400,7 @@ static uint16_t get_u16(const char *ns, const char *key, uint16_t defval)
 static esp_err_t set_u16(const char *ns, const char *key, uint16_t val)
 {
     nvs_handle_t h;
-    esp_err_t err = nvs_open(ns, NVS_READWRITE, &h);
+    esp_err_t err = ns_open(ns, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
     err = nvs_set_u16(h, key, val);
     if (err == ESP_OK) err = nvs_commit(h);
@@ -366,7 +440,7 @@ esp_err_t nvs_store_set_mb_enabled(bool en)       { return set_u8(NS_MB, "en", e
 esp_err_t nvs_store_get_mb_devices(void *buf, size_t *len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READONLY, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READONLY, &h);
     if (e != ESP_OK) return e;
     e = nvs_get_blob(h, "devs6", buf, len);   /* devs6: +invert */
     nvs_close(h);
@@ -376,7 +450,7 @@ esp_err_t nvs_store_get_mb_devices(void *buf, size_t *len)
 esp_err_t nvs_store_get_mb_devices_legacy(const char *key, void *buf, size_t *len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READONLY, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READONLY, &h);
     if (e != ESP_OK) return e;
     e = nvs_get_blob(h, key, buf, len);       /* devs5 (66B, +name), devs4 (42B) */
     nvs_close(h);
@@ -386,7 +460,7 @@ esp_err_t nvs_store_get_mb_devices_legacy(const char *key, void *buf, size_t *le
 esp_err_t nvs_store_set_mb_devices(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "devs6", buf, len);   /* devs6: +invert */
     if (e == ESP_OK) e = nvs_commit(h);
@@ -402,7 +476,7 @@ esp_err_t nvs_store_get_mb_rtu(void *buf, size_t len)
 esp_err_t nvs_store_set_mb_rtu(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "rtu2", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -418,7 +492,7 @@ esp_err_t nvs_store_get_byd_energy(void *buf, size_t len)
 esp_err_t nvs_store_set_byd_energy(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "byd_e", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -434,7 +508,7 @@ esp_err_t nvs_store_get_deye_eff(void *buf, size_t len)
 esp_err_t nvs_store_set_deye_eff(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "deye_eff", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -462,7 +536,7 @@ esp_err_t nvs_store_set_deye_effc(const void *buf, size_t len)
         st.available_entries < EFFC_RESERVE_ENTRIES + (len + 31) / 32)
         return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "deye_effc", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -473,6 +547,7 @@ esp_err_t nvs_store_set_deye_effc(const void *buf, size_t len)
 size_t nvs_store_free_entries(void)
 {
     nvs_stats_t st;
+    if (s_degraded) return 0;                    /* not opened: nothing known */
     return nvs_get_stats(NULL, &st) == ESP_OK ? st.available_entries : 0;
 }
 
@@ -488,7 +563,7 @@ esp_err_t nvs_store_get_bat_cost(void *buf, size_t len)
 esp_err_t nvs_store_set_bat_cost(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_EM, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_EM, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "bcost", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -504,7 +579,7 @@ esp_err_t nvs_store_get_em_cfg(void *buf, size_t len)
 esp_err_t nvs_store_set_em_cfg(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_EM, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_EM, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "cfg", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -518,7 +593,7 @@ esp_err_t nvs_store_set_em_cfg(const void *buf, size_t len)
 static esp_err_t em_blob_set(const char *key, const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_EM, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_EM, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, key, buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -550,7 +625,7 @@ esp_err_t nvs_store_get_frm_energy(void *buf, size_t len)
 esp_err_t nvs_store_set_frm_energy(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "frm_e", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -569,7 +644,7 @@ esp_err_t nvs_store_get_mb_manip(void *buf, size_t len)
 esp_err_t nvs_store_set_mb_manip(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "manip1", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -587,7 +662,7 @@ esp_err_t nvs_store_get_mqtt(void *buf, size_t len)
 esp_err_t nvs_store_set_mqtt(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MQTT, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MQTT, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "cfg", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -605,7 +680,7 @@ esp_err_t nvs_store_get_ntp(void *buf, size_t len)
 esp_err_t nvs_store_set_ntp(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_NTP, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_NTP, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "cfg", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -623,7 +698,7 @@ esp_err_t nvs_store_get_wg(void *buf, size_t len)
 esp_err_t nvs_store_set_wg(const void *buf, size_t len)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_WG, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_WG, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_blob(h, "cfg", buf, len);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -634,7 +709,7 @@ esp_err_t nvs_store_set_wg(const void *buf, size_t len)
 int nvs_store_get_grid_sp(void)
 {
     nvs_handle_t h;
-    if (nvs_open(NS_MB, NVS_READONLY, &h) != ESP_OK) return 0;
+    if (ns_open(NS_MB, NVS_READONLY, &h) != ESP_OK) return 0;
     int32_t v = 0;
     nvs_get_i32(h, "gsp", &v);
     nvs_close(h);
@@ -644,7 +719,7 @@ int nvs_store_get_grid_sp(void)
 esp_err_t nvs_store_set_grid_sp(int w)
 {
     nvs_handle_t h;
-    esp_err_t e = nvs_open(NS_MB, NVS_READWRITE, &h);
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
     e = nvs_set_i32(h, "gsp", (int32_t)w);
     if (e == ESP_OK) e = nvs_commit(h);
@@ -659,3 +734,34 @@ uint8_t   nvs_store_get_deye_mode(void)        { return get_u8(NS_MB, "dmode", 0
 esp_err_t nvs_store_set_deye_mode(uint8_t m)   { return set_u8(NS_MB, "dmode", m); }
 uint16_t  nvs_store_get_deye_power(void)       { return get_u16(NS_MB, "dpwr", 0); }
 esp_err_t nvs_store_set_deye_power(uint16_t w) { return set_u16(NS_MB, "dpwr", w); }
+void nvs_store_get_deye_target(uint8_t *bus, uint8_t *slave)
+{
+    uint16_t v = get_u16(NS_MB, "dtgt", 0xFFFF);
+    if (bus)   *bus   = (uint8_t)(v >> 8);
+    if (slave) *slave = (uint8_t)(v & 0xFF);
+}
+esp_err_t nvs_store_set_deye_target(uint8_t bus, uint8_t slave)
+{
+    return set_u16(NS_MB, "dtgt", (uint16_t)((bus << 8) | slave));
+}
+/* The operator's own Normal profile. A key of its own: older builds never
+ * open it. */
+esp_err_t nvs_store_get_deye_nprof(void *buf, size_t len)
+{
+    return get_blob_prefix(NS_MB, "dnprof", buf, len);
+}
+esp_err_t nvs_store_set_deye_nprof(const void *buf, size_t len)
+{
+    nvs_handle_t h;
+    esp_err_t e = ns_open(NS_MB, NVS_READWRITE, &h);
+    if (e != ESP_OK) return e;
+    e = nvs_set_blob(h, "dnprof", buf, len);
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+    return e;
+}
+esp_err_t nvs_store_erase_deye_nprof(void)
+{
+    esp_err_t e = erase_key(NS_MB, "dnprof");
+    return e == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : e;
+}

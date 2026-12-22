@@ -26,3 +26,7 @@ loadhist, data, 0x40,    0xA00000,  0x100000
 # records, append-only ring. Registered at runtime on OTA-only devices like
 # loadhist -- keep in step with EH_OFFSET/EH_SIZE/EH_LABEL/EH_SUBTYPE.
 emhist,   data, 0x41,    0xB00000,  0x100000
+# RESERVED, no table entry on purpose: 0xC00000..0xD20000 is the second history
+# area "emside" (em_side.c: per-quantity measuring time, BYD order, day results).
+# It is always registered at runtime (subtype 0x42), so the table -- and with it
+# every device that only ever got OTA -- stays as it is. Do not put anything here.

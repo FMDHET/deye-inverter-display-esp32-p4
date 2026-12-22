@@ -1,0 +1,1211 @@
+<!DOCTYPE html><html lang="de"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Deye Display &ndash; Werkbank</title>
+<script>@@include:00-farbschema-frueh.js@@</script>
+<style>@@include:style.css@@</style></head>
+<body>
+
+<header class="hub">
+  <h1>Deye Display</h1>
+  <span class="sub" style="margin:0;" id="hubVer">&hellip;</span>
+  <span class="sub upt" style="margin:0;" id="hubUpt" title="Laufzeit seit dem letzten Neustart">&hellip;</span>
+  <span class="spacer"></span>
+  <a class="ext" href="/" target="_blank">Display-Spiegel &#8599;</a>
+  <a class="ext" href="/recovery" target="_blank">Recovery-Seite &#8599;</a>
+  <span class="theme" role="group" aria-label="Farbschema">
+    <button type="button" data-theme-set="auto" title="Systemeinstellung folgen">Auto</button>
+    <button type="button" data-theme-set="light">Hell</button>
+    <button type="button" data-theme-set="dark">Dunkel</button>
+  </span>
+</header>
+
+<nav class="tabs">
+  <button data-tab="meter" class="on" data-short="Z&auml;hler">Z&auml;hler &amp; Deye</button>
+  <button data-tab="em" data-short="Energie">Energie</button>
+  <button data-tab="cfg" data-short="Einstell.">Einstellungen</button>
+  <button data-tab="regs" data-short="Register">Modbus-Register</button>
+  <button data-tab="frm" data-short="Modbus TCP">Modbus-TCP-Simulator</button>
+  <button data-tab="sys" data-short="System">System &amp; Update</button>
+</nav>
+
+<section class="tab" id="tab-meter">
+  <p class="lead">Was der Netz-Z&auml;hler misst &mdash; und was die SDM630-Emulation dem Deye davon erz&auml;hlt.</p>
+<div class="card" data-sec="live">
+  <h2>Was der Deye daraus macht &mdash; seine eigenen Messwerte</h2>
+  <div class="formrow" style="margin:0 0 12px;">
+    <span id="lvState" class="pill">Wechselrichter &hellip;</span>
+    <span class="hint" id="lvInfo" style="margin-left:auto;"></span>
+  </div>
+  <div class="tiles" id="lvTiles">
+    <div class="tile" id="tInv">  <div class="lbl">WR-Ausgang</div>    <div class="val">–</div><div class="foot"></div></div>
+    <div class="tile" id="tBat">  <div class="lbl">Batterie</div>      <div class="val">–</div><div class="foot"></div></div>
+    <div class="tile" id="tBc">   <div class="lbl">Strompreis im Akku</div><div class="val">–</div><div class="foot"></div></div>
+    <div class="tile" id="tEff">  <div class="lbl">Wirkungsgrad</div>  <div class="val">–</div><div class="foot"></div>
+      <button type="button" class="mini" id="btnEffReset">Wirkungsgrad zurücksetzen</button></div>
+  </div>
+  <p class="hint" style="margin:12px 0 0;" id="lvDelta"></p>
+</div>
+
+<div class="card" data-sec="curve" id="cardCurve">
+<details class="fold" id="cvCard">
+  <summary><h2>Wirkungsgrad nach Leistung</h2><span class="hint" id="cvSum"></span></summary>
+  <p id="cvSummary">&hellip;</p>
+  <div class="cv-legend" aria-hidden="true">
+    <span class="cv-key"><i style="background:var(--s1)"></i>Entladen (Batt&rarr;AC)</span>
+    <span class="cv-key"><i style="background:var(--s2)"></i>Laden (AC&rarr;Batt)</span>
+    <span class="cv-key"><i class="ring"></i>Stufe aus dem Durchlauf</span>
+    <span class="cv-key"><i class="dash"></i>Verlustmodell</span>
+  </div>
+  <div class="cv-chart" id="cvChart" role="img" aria-label="Wirkungsgrad über der AC-Leistung"></div>
+  <details id="cvFold">
+    <summary class="hint">Tabelle je Leistungsstufe</summary>
+    <table id="cvTable">
+      <thead><tr><th>AC-Leistung</th><th>Entladen &eta;</th><th>gemessen</th><th>Laden &eta;</th><th>gemessen</th></tr></thead>
+      <tbody id="cvBody"></tbody>
+    </table>
+  </details>
+  <div class="formrow" id="cvFoot" style="margin:10px 0 0;">
+    <button type="button" id="btnCurveReset">Kurve zurücksetzen</button>
+    <span class="hint" id="cvInfo"></span>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">
+    Jede Pollrunde, die auch in den Wirkungsgrad-Durchschnitt oben eingeht
+    (beide Seiten ruhig, Bilanz plausibel), wird nach der AC-Leistung einer
+    Stufe zugeordnet. Punkte mit weniger als 5&nbsp;min Messzeit sind blass. Das
+    Verlustmodell (fester Eigenverbrauch + linearer + quadratischer Anteil)
+    ist an die Stufen angepasst; sein Maximum liegt bei &radic;(fest/quadratisch).
+    Unter etwa 500&nbsp;W machen schon 20&nbsp;W Messfehler des Deye mehrere
+    Prozentpunkte aus &ndash; dort ist die Kurve eine Tendenz.
+  </p>
+</details>
+</div>
+
+<div class="card" data-sec="sweep" id="cardSweep">
+<details class="fold" id="swCard">
+  <summary><h2>Leistungsdurchlauf</h2><span class="hint" id="swSum"></span></summary>
+  <div class="formrow" style="margin:0;">
+    <span id="swState" class="pill">Durchlauf &hellip;</span>
+    <span class="hint" id="swInfo"></span>
+  </div>
+  <div class="prog" id="swProg" hidden><div></div></div>
+  <p class="hint" id="swCheck" style="margin:6px 0 0;"></p>
+  <p class="warn" id="swWarn" style="margin:12px 0;">
+    <b>&#9888; Achtung:</b> Der Durchlauf zwingt den Akku nacheinander auf feste
+    Lade- und Entladeleistungen &ndash; geladen wird dabei aus dem Netz, entladen
+    ins Netz. Der SLS-Schutz drosselt die Einspeisung weiter. Am besten nachts
+    laufen lassen: dann steht die PV, und der Eltako-Netzz&auml;hler kann die
+    AC-Messung des Deye gegenpr&uuml;fen. Eine Bedienung am Display oder per MQTT
+    beendet den Durchlauf sofort, ohne die neue Einstellung zu &uuml;berschreiben.
+  </p>
+  <div id="swForm">
+    <div class="formrow">
+      <label for="swDirs">Richtung</label>
+      <select id="swDirs">
+        <option value="3">Entladen und Laden</option>
+        <option value="1">nur Entladen</option>
+        <option value="2">nur Laden</option>
+      </select>
+      <label for="swFrom">von [W]</label>
+      <input type="number" id="swFrom" min="250" max="20000" step="250" value="500">
+      <label for="swTo">bis [W]</label>
+      <input type="number" id="swTo" min="250" max="20000" step="250" value="5000">
+      <label for="swStep">Schritt [W]</label>
+      <input type="number" id="swStep" min="100" max="10000" step="50" value="500">
+    </div>
+    <div class="formrow">
+      <label for="swDwell">je Stufe [s]</label>
+      <input type="number" id="swDwell" min="30" max="1800" step="10" value="30">
+      <label for="swSettle">davon Einschwingen [s]</label>
+      <input type="number" id="swSettle" min="10" max="600" step="5" value="10">
+      <label for="swSmin">SoC min [%]</label>
+      <input type="number" id="swSmin" min="5" max="90" step="1" value="20">
+      <label for="swSmax">SoC max [%]</label>
+      <input type="number" id="swSmax" min="20" max="100" step="1" value="95">
+    </div>
+    <div class="formrow" style="margin:10px 0 0;">
+      <button class="primary" id="btnSwStart" type="button">Durchlauf starten</button>
+      <button class="danger" id="btnSwStop" type="button" disabled>Abbrechen</button>
+      <span class="hint" id="swMsg"></span>
+    </div>
+  </div>
+  <div id="swTblWrap" hidden>
+    <table id="swTable" style="margin-top:12px;">
+      <thead><tr><th>#</th><th>Richtung</th><th>Soll</th><th>AC (Deye)</th><th>DC</th>
+        <th>&eta; Deye</th><th>&eta; gegengepr&uuml;ft</th><th>Netz (Eltako)</th><th>Runden</th><th>SoC</th></tr></thead>
+      <tbody id="swBody"></tbody>
+    </table>
+  </div>
+</details>
+</div>
+
+<div class="card" data-sec="state">
+  <div class="formrow" style="margin:0;">
+    <span id="pStale" class="pill">Zählerwert …</span>
+    <span id="pSlave" class="pill">Emulation …</span>
+    <span id="pSplit" class="pill">Phasenaufteilung …</span>
+    <span id="pManip" class="pill">Manipulation …</span>
+    <span class="hint" id="pInfo" style="margin-left:auto;"></span>
+  </div>
+  <div class="formrow" style="margin:10px 0 0;">
+    <label for="gSrc">Der Deye regelt auf</label>
+    <select id="gSrc" disabled><option>&hellip;</option></select>
+    <span class="hint" id="gSrcMsg"></span>
+  </div>
+  <div id="cmpBox" style="margin:10px 0 0;">
+    <button type="button" id="cmpBtn">Netzz&auml;hler vergleichen</button>
+    <span class="hint" id="cmpInfo"></span>
+    <div id="cmpOut" hidden style="margin-top:6px;"></div>
+    <p class="hint" style="margin:4px 0 0;">Vergleicht zeitlich passende Messpaare der letzten Minuten, rein lesend. Der Regelz&auml;hler bleibt,
+      wie er ist. Erst ab zwei aktiven Netzz&auml;hlern.</p>
+  </div>
+</div>
+
+<div class="card" data-sec="phase">
+  <h2>Phasenübersicht</h2>
+  <div class="xscroll">
+  <table class="cpt" id="phaseTbl">
+    <thead>
+      <tr class="grp">
+        <th style="width:64px;"></th>
+        <th colspan="3">Zähler (gemessen)</th>
+        <th colspan="2">Korrektur</th>
+        <th colspan="2">an Deye gesendet</th>
+      </tr>
+      <!-- .d / .m: Beschriftung fuer Rechner / Telefon. Am Telefon faellt die
+           Gruppenzeile weg, dann muss "P [W]" selbst sagen, welches P. -->
+      <tr>
+        <th></th>
+        <th>U [V]</th><th>I [A]</th><th><span class="d">P [W]</span><span class="m">gemessen [W]</span></th>
+        <th>Sollwert [W]</th><th>Manipulation</th>
+        <th><span class="d">P [W]</span><span class="m">an Deye [W]</span></th><th>I [A]</th>
+      </tr>
+    </thead>
+    <tbody id="phaseBody"></tbody>
+  </table>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">
+    Vorzeichen wie beim Zähler: <span class="pos">+ = Netzbezug</span>,
+    <span class="neg">&minus; = Einspeisung</span>. Spannung und Strom in der
+    rechten Hälfte werden von der Emulation aus der Leistung erzeugt
+    (230&nbsp;V nominal) — der Deye regelt ohnehin nur auf die Wirkleistung.
+  </p>
+</div>
+
+<div class="card" data-sec="manip">
+  <details id="manipFold" open>
+  <summary><h2>Phasen gezielt manipulieren</h2></summary>
+  <p class="warn">
+    <b>&#9888; Achtung:</b> Diese Werte gehen direkt in den Regelkreis des
+    Wechselrichters. Der Deye <i>glaubt</i> was hier steht und regelt darauf —
+    ein falscher Wert kann echte Einspeisung oder echten Bezug in beliebiger Höhe
+    erzeugen. Die Einstellung bleibt über einen Neustart hinweg aktiv.
+    Nur mit Blick auf den echten Zähler benutzen.
+  </p>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="mEn"> <label for="mEn" style="font-size:13px;color:var(--fg);">Manipulation aktiv</label></span>
+    <span style="flex:1;"></span>
+    <label for="sp">Netz-Sollwert [W]</label>
+    <input type="number" id="sp" step="10" min="-30000" max="30000">
+  </div>
+  <div class="xscroll">
+  <table>
+    <thead><tr>
+      <th style="width:64px;">Phase</th><th style="width:200px;text-align:left;">Modus</th>
+      <th style="width:150px;">Wert</th><th style="text-align:left;">Wirkung</th>
+    </tr></thead>
+    <tbody id="manipBody"></tbody>
+  </table>
+  </div>
+  <div class="formrow" style="margin:14px 0 0;">
+    <button class="primary" id="btnSave">Übernehmen</button>
+    <button class="danger" id="btnOff">Sofort abschalten</button>
+    <button id="btnReset">Alle Phasen auf „aus“</button>
+    <span class="hint" id="saveMsg"></span>
+  </div>
+</details>
+</div>
+
+<div class="card" data-sec="dev">
+  <h2>Modbus-TCP Zähler / Geräte</h2>
+  <div class="xscroll">
+  <table class="cpt" id="devTbl">
+    <thead><tr>
+      <th style="text-align:left;">Name</th><th style="text-align:left;">IP</th>
+      <th>Status</th><th>L1 [W]</th><th>L2 [W]</th><th>L3 [W]</th><th style="text-align:left;padding-left:18px;">Leistung</th><th>Phasen-Alter</th>
+    </tr></thead>
+    <tbody id="devBody"></tbody>
+  </table>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">
+    Eltako-Zähler liefern L1…L3 direkt (Eingangsregister 0…17), der Fronius
+    Smart Meter ebenso (SunSpec-Zählermodell, WphA…C). Ein Fronius-<i>Wechselrichter</i>
+    kennt <b>keine</b> Wirkleistung je Phase &ndash; nur Strom und
+    Spannung (AphA…C, PhVphA…C); die Spalten sind dort U&nbsp;×&nbsp;I, also
+    Scheinleistung. Bei cos&nbsp;φ&nbsp;≈&nbsp;1 liegt das ein bis zwei Prozent
+    neben der Wirkleistung und reicht, um Phasenschieflast zu sehen. Die
+    Deye-Zeile kommt vom RTU-Bus, nicht über Modbus-TCP. Nur die Emulation
+    braucht echte Phasenwerte &ndash; fehlen sie, teilt sie die Summe zu
+    gleichen Teilen auf.
+  </p>
+</div>
+
+<div class="card" data-sec="trace" id="cardTrace">
+<details class="fold" id="trFold">
+  <summary><h2>Modbus-Mitschnitt</h2><span class="hint" id="trSum"></span></summary>
+  <div class="formrow" style="margin:0 0 6px;">
+    <label for="trLevel">Ausgabe über MQTT</label>
+    <select id="trLevel">
+      <option value="off">aus</option>
+      <option value="errors">nur Auffälliges (Fehler, langsame Antworten, Verbindungen)</option>
+      <option value="all">jede Anfrage</option>
+    </select>
+    <span class="hint" id="trMsg"></span>
+  </div>
+  <div class="formrow" id="trDevs" style="margin:0 0 10px;"></div>
+  <div class="xscroll">
+  <table class="cpt" id="trTbl">
+    <thead><tr>
+      <th style="text-align:left;">Gerät</th><th>Anfragen</th><th>Timeouts</th><th>Exceptions</th>
+      <th>langsam (&ge;&nbsp;0,5&nbsp;s)</th><th>Antwort &Oslash; [ms]</th><th>max [ms]</th>
+      <th>längste Lücke [s]</th><th>Verbindungen neu / gescheitert</th>
+    </tr></thead>
+    <tbody id="trBody"></tbody>
+  </table>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">
+    Gezählt wird seit dem Start, auch wenn die MQTT-Ausgabe aus ist. Über MQTT geht
+    jede Anfrage als eigene Nachricht auf <code>&lt;Basis&gt;/mbtrace/dev&lt;N&gt;</code>
+    (Sendezeit, Antwortzeit, Ergebnis, Abstand zur vorigen Anfrage), jede Minute eine
+    Zusammenfassung auf <code>&hellip;/mbtrace/stats/dev&lt;N&gt;</code> und die Belegung der
+    Netzwerk-Sockets auf <code>&hellip;/mbtrace/sockets</code>. N ist der Platz in der Geräteliste.
+    Die Einstellung bleibt über einen Neustart erhalten. <span id="trSock"></span>
+  </p>
+</details>
+</div>
+
+<div class="card" data-sec="lvphase" id="cardLvPhase">
+  <h2>Deye-Leistungen je Phase</h2>
+  <div class="xscroll">
+  <table class="cpt" id="lvPhaseTbl">
+    <thead>
+      <tr class="grp">
+        <th style="width:64px;"></th>
+        <th colspan="3">Netz (Deye misst)</th>
+        <th colspan="3">Wechselrichter-Ausgang</th>
+        <th colspan="2">Last</th>
+      </tr>
+      <tr>
+        <th></th>
+        <th><span class="d">CT [W]</span><span class="m">Netz CT [W]</span></th><th>intern [W]</th><th>gesamt [W]</th>
+        <th>U [V]</th><th>I [A]</th><th><span class="d">P [W]</span><span class="m">WR [W]</span></th>
+        <th><span class="d">P [W]</span><span class="m">Last [W]</span></th><th>Backup [W]</th>
+      </tr>
+    </thead>
+    <tbody id="lvPhaseBody"></tbody>
+  </table>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">
+    „CT" ist der externe Wandler-/Zählereingang (Register&nbsp;616&hellip;619)
+    &ndash; das ist der Wert, den unsere SDM630-Emulation füttert und auf den
+    der Deye regelt. „intern" ist seine eigene Messung am Netzanschluss
+    (604&hellip;607), „gesamt" seine Bilanz daraus (622&hellip;625).
+    Vorzeichen überall gleich: <span class="pos">+ = Bezug</span>,
+    <span class="neg">&minus; = Einspeisung</span>. Beim WR-Ausgang ist ein
+    positiver Wert also Bezug aus der Batterie.
+  </p>
+</div>
+
+<div class="secbar">
+  <span class="hint sec-msg"></span>
+  <button type="button" data-act="save" title="Diese Reihenfolge auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst sortiert hat">Als Standard speichern</button>
+  <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Standardreihenfolge zurück">Standardreihenfolge</button>
+  <button type="button" data-act="factory" title="Die eingebaute Reihenfolge">Werksreihenfolge</button>
+</div>
+</section>
+
+<section class="tab" id="tab-em" hidden>
+  <p class="lead">Der Energie-Manager plant Laden und Halten des Deye-Akkus nach Strompreis,
+     PV-Prognose und gelerntem Verbrauch &mdash; und f&uuml;hrt den Plan in &bdquo;Automatik&ldquo; aus.</p>
+
+<div class="card" data-sec="status" id="emCardStatus">
+  <h2>Status</h2>
+  <div class="formrow" style="margin:0 0 10px;">
+    <span class="seg" role="group" aria-label="Betriebsart" id="emMode">
+      <button type="button" data-m="0">Aus</button>
+      <button type="button" data-m="1">Nur planen</button>
+      <button type="button" data-m="2">Automatik</button>
+    </span>
+    <span id="emState" class="pill">&hellip;</span>
+    <span class="hint" id="emModeMsg"></span>
+  </div>
+  <!-- Wer regelt gerade? Quelle des Auftrags, Bestaetigung des Wechselrichters, Messwert
+       (GET /api/em/who, dieselben Saetze wie am Touchdisplay). -->
+  <div id="whoBox" style="margin:0 0 10px;">
+    <div id="whoLines" class="hint">&hellip;</div>
+    <div class="formrow" style="margin:6px 0 0;">
+      <span class="hint">Automatisches Laden pausieren:</span>
+      <button type="button" data-pause="60">1 h</button>
+      <button type="button" data-pause="240">4 h</button>
+      <button type="button" data-pause="h6" title="Bis zum n&auml;chsten 06:00 Uhr nach der Uhr der Anlage; das Enddatum steht vor der Best&auml;tigung da">bis 06:00 Uhr</button>
+      <button type="button" data-pause="0" id="whoResume" hidden>Pause aufheben</button>
+      <span class="hint" id="whoMsg"></span>
+    </div>
+    <div class="hint" id="whoPause" hidden style="margin:4px 0 0;"></div>
+    <details id="whoLogFold" style="margin-top:6px;">
+      <summary class="hint" style="cursor:pointer;">Letzte Entscheidungen</summary>
+      <table style="margin-top:4px;"><tbody id="whoLog"><tr><td class="hint">l&auml;dt &hellip;</td></tr></tbody></table>
+      <p class="hint" style="margin:4px 0 0;">Im Arbeitsspeicher, seit dem letzten Neustart. Eintr&auml;ge entstehen bei einem Zustandswechsel, nicht je Abfrage.</p>
+    </details>
+  </div>
+  <div class="tiles" id="emTiles">
+    <div class="tile em-wide" id="emTNow"><div class="lbl">Jetzt</div><div class="val">&ndash;</div><div class="foot"></div></div>
+  </div>
+  <!-- Kachelraster: per Ziehen am Titel umsortieren, zwei kleine Kacheln lassen sich
+       zu einem Stapel so hoch wie eine Akku-Kachel uebereinanderlegen (emGrid-Modul).
+       Jede Kachel steht in einem .em-slot; die Akkus sind doppelt breit. -->
+  <div class="em-grid" id="emGrid">
+    <div class="em-slot"><div class="tile" id="emTPrice" data-k="price"><div class="lbl">Strompreis jetzt</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="em-slot"><div class="tile" id="emTMix" data-k="mix"><div class="lbl">Netzmix jetzt</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="em-slot"><div class="tile" id="emTPv" data-k="pv"><div class="lbl">PV-Prognose heute</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="em-slot"><div class="tile" id="emTSave" data-k="save"><div class="lbl">Erwartete Ersparnis</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="em-slot"><div class="tile" id="emTSig" data-k="sig"><div class="lbl">Verbraucher-Signale</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <!-- Die beiden Akkus: Zustand oben, darunter Sperre, Zwangsbetrieb, (BYD) Ladegrenze -->
+    <div class="em-slot em-big"><div class="tile em-battile" id="emTDeye" data-k="deye">
+      <div class="bt-head"><div class="lbl">Deye-Akku</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="bt-sec em-lock" data-bat="deye">
+        <h4>Sperre <b class="em-lock-state">–</b></h4>
+        <div class="bt-lock">
+          <select aria-label="Dauer der Sperre des Deye-Akkus"></select>
+          <button type="button" class="danger" data-on="1">Sperren</button>
+          <button type="button" data-on="0">Frei</button>
+        </div>
+        <span class="hint em-lock-msg"></span>
+      </div>
+      <div class="bt-sec em-force" data-bat="deye">
+        <h4>Zwangsbetrieb</h4>
+        <div class="bt-force">
+          <select data-f="dir" aria-label="Richtung Deye"><option value="charge">Laden</option><option value="discharge">Entladen</option></select>
+          <label title="Leistung"><input type="number" data-f="w" aria-label="Leistung in Watt" min="250" max="20000" step="250" value="3000"><i>W</i></label>
+          <label title="Dauer"><input type="number" data-f="min" aria-label="Dauer in Minuten" min="1" max="720" step="5" value="60"><i>min</i></label>
+          <label title="Ziel-Ladestand"><input type="number" data-f="soc" aria-label="Ziel-Ladestand in Prozent" min="10" max="100" step="1" value="80"><i>%</i></label>
+          <button type="button" class="danger" data-go="1">Start</button>
+          <button type="button" data-go="0">Stopp</button>
+        </div>
+        <p class="hint em-force-state">–</p>
+      </div>
+      <div class="bt-sec em-thr" data-bat="deye">
+        <h4>Laden unter Preis <b class="em-thr-state">&ndash;</b></h4>
+        <div class="bt-force bt-thr">
+          <label title="Preisschwelle: Endpreis je kWh, darf negativ sein"><input type="number" data-f="ct" aria-label="Preisschwelle Deye in Cent je kWh" min="-100" max="200" step="0.1"><i>ct</i></label>
+          <label title="Leistung"><input type="number" data-f="w" aria-label="Ladeleistung Deye in Watt" min="250" max="20000" step="250"><i>W</i></label>
+          <label title="Ziel-Ladestand"><input type="number" data-f="soc" aria-label="Ziel-Ladestand Deye in Prozent" min="10" max="100" step="1"><i>%</i></label>
+          <button type="button" class="danger" data-on="1">An</button>
+          <button type="button" data-on="0">Aus</button>
+        </div>
+        <p class="hint em-force-state em-thr-msg"></p>
+      </div>
+    </div>
+    </div>
+    <div class="em-slot em-big"><div class="tile em-battile" id="emTByd" data-k="byd">
+      <div class="bt-head"><div class="lbl">BYD-Akku</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="bt-sec em-lock" data-bat="byd">
+        <h4>Sperre <b class="em-lock-state">–</b></h4>
+        <div class="bt-lock">
+          <select aria-label="Dauer der Sperre des BYD-Akkus"></select>
+          <button type="button" class="danger" data-on="1">Sperren</button>
+          <button type="button" data-on="0">Frei</button>
+        </div>
+        <span class="hint em-lock-msg"></span>
+      </div>
+      <div class="bt-sec em-force" data-bat="byd">
+        <h4>Zwangsbetrieb</h4>
+        <div class="bt-force">
+          <select data-f="dir" aria-label="Richtung BYD"><option value="charge">Laden</option><option value="discharge">Entladen</option></select>
+          <label title="Leistung"><input type="number" data-f="w" aria-label="Leistung in Watt" min="100" max="10000" step="100" value="2000"><i>W</i></label>
+          <label title="Dauer"><input type="number" data-f="min" aria-label="Dauer in Minuten" min="1" max="720" step="5" value="60"><i>min</i></label>
+          <label title="Ziel-Ladestand"><input type="number" data-f="soc" aria-label="Ziel-Ladestand in Prozent" min="0" max="100" step="1" value="80"><i>%</i></label>
+          <button type="button" class="danger" data-go="1">Start</button>
+          <button type="button" data-go="0">Stopp</button>
+        </div>
+        <p class="hint em-force-state">–</p>
+      </div>
+      <div class="bt-sec em-thr" data-bat="byd">
+        <h4>Laden unter Preis <b class="em-thr-state">&ndash;</b></h4>
+        <div class="bt-force bt-thr">
+          <label title="Preisschwelle: Endpreis je kWh, darf negativ sein"><input type="number" data-f="ct" aria-label="Preisschwelle BYD in Cent je kWh" min="-100" max="200" step="0.1"><i>ct</i></label>
+          <label title="Leistung"><input type="number" data-f="w" aria-label="Ladeleistung BYD in Watt" min="100" max="10000" step="100"><i>W</i></label>
+          <label title="Ziel-Ladestand"><input type="number" data-f="soc" aria-label="Ziel-Ladestand BYD in Prozent" min="10" max="100" step="1"><i>%</i></label>
+          <button type="button" class="danger" data-on="1">An</button>
+          <button type="button" data-on="0">Aus</button>
+        </div>
+        <p class="hint em-force-state em-thr-msg"></p>
+      </div>
+      <div class="bt-sec em-lock em-cap" id="emCapRow">
+        <h4>Ladegrenze <b class="em-lock-state">–</b></h4>
+        <div class="bt-cap"><select aria-label="Obere Ladegrenze des BYD-Akkus"></select></div>
+        <span class="hint em-lock-msg"></span>
+      </div>
+    </div></div>
+  </div>
+  <div class="em-gridbar" id="emGridBar" hidden>
+    <span class="hint" id="emGridMsg"></span>
+    <button type="button" data-act="save" title="Diese Anordnung auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst angeordnet hat">Als Standard speichern</button>
+    <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Anordnung zurück">Standardanordnung</button>
+    <button type="button" data-act="factory" title="Die eingebaute Anordnung">Werksanordnung</button>
+  </div>
+  <p class="hint nomob" style="margin:8px 0 0;"><b>Sperre:</b> der Akku gibt nichts ab, l&auml;dt aber weiter aus PV-&Uuml;berschuss (etwa w&auml;hrend das Auto l&auml;dt);
+    Deye &uuml;ber die Z&auml;hler-Emulation, nach einem Ausfall des Displays nach 2 Minuten wieder frei; BYD &uuml;ber den Fronius, das Display hebt die Sperre
+    auch nach einem Neustart auf. <b>Zwangsbetrieb:</b> feste Leistung bis Dauer oder Ladestand erreicht ist, endet mit jedem Neustart; der Energiemanager
+    h&auml;lt sich so lange heraus. <b>Ladegrenze:</b> dar&uuml;ber sperrt das Display das Laden des BYD (PV und Netz), 2 Punkte darunter frei; gilt auch
+    f&uuml;r Zwangsladen. Alles BYD-Seitige braucht &bdquo;BYD-Entladung sperren erlaubt&ldquo; (Einstellungen). Sperren und Zwangsbetrieb auch in Home Assistant.</p>
+  <!-- Was aendert "Normal"? Rein lesender Vergleich (GET /api/deye/normal) -->
+  <div id="dnBox" style="margin:8px 0 0;">
+    <button type="button" id="dnBtn" title="Liest die betroffenen Register aus dem Deye und vergleicht sie mit dem geltenden Normalprofil (fest oder eigenes). Schreibt nichts.">Was &auml;ndert &bdquo;Normal&ldquo;?</button>
+    <span class="hint" id="dnMsg"></span>
+    <div id="dnOut" hidden style="margin-top:6px;">
+      <table class="em-bc-t">
+        <thead><tr><th>Einstellung</th><th>bisher</th><th>nach R&uuml;ckkehr</th></tr></thead>
+        <tbody id="dnBody"></tbody>
+      </table>
+      <p class="hint" style="margin:4px 0 0;">Endet ein Zwangsbetrieb des Deye (Stopp, Zeitablauf, Ziel erreicht), schreibt das Display das hier
+        gezeigte Normalprofil: das feste, oder das eigene (siehe unten), wenn eines f&uuml;r diesen Wechselrichter gespeichert ist. Ohne eigenes Profil
+        kommen eigene Werte im Wechselrichter &ndash; etwa andere Ziel-SoC in den Zeitfenstern &ndash; danach nicht von selbst zur&uuml;ck.
+        Hervorgehobene Zeilen w&uuml;rden sich &auml;ndern. L&auml;uft gerade ein Zwangsbetrieb, zeigt &bdquo;bisher&ldquo; dessen Werte.
+        Diese Ansicht liest nur und schreibt nichts.</p>
+    </div>
+    <!-- Eigenes Normalprofil (GET /api/deye/normal?status=1, POST /api/deye/normal?do=read|save|delete) -->
+    <div id="npBox" style="margin:8px 0 0;">
+      <div><b>Normalprofil:</b> <span id="npState">&hellip;</span></div>
+      <div id="npOwn" class="hint" style="margin:2px 0 0;"></div>
+      <div style="margin:6px 0 0;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+        <button type="button" id="npRead" title="Liest die 17 Register aus dem Deye und zeigt sie neben dem festen Profil. Speichert nichts.">Eigenes Profil aus dem Deye lesen</button>
+        <button type="button" id="npDel" hidden title="Löscht das eigene Profil. Normal schreibt danach wieder das feste Profil.">Eigenes Profil l&ouml;schen</button>
+        <span class="hint" id="npMsg"></span>
+      </div>
+      <div id="npOut" hidden style="margin-top:6px;">
+        <table class="em-bc-t">
+          <thead><tr><th>Einstellung</th><th>festes Profil</th><th>im Deye gelesen</th><th>wird gespeichert</th><th>Pr&uuml;fung</th></tr></thead>
+          <tbody id="npBody"></tbody>
+        </table>
+        <p class="hint" id="npBind" style="margin:4px 0 0;"></p>
+        <div id="npSaveRow" style="margin:6px 0 0;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+          <label><input type="checkbox" id="npChk"> Ich habe die Werte gepr&uuml;ft: sie sollen nach jedem Zwangsbetrieb an <b>diesem</b> Wechselrichter wiederhergestellt werden.</label>
+          <button type="button" id="npSave" disabled>Als mein Normalprofil speichern</button>
+          <button type="button" id="npCancel">Verwerfen</button>
+        </div>
+      </div>
+      <p class="hint" style="margin:4px 0 0;">Ein eigenes Profil entsteht nur durch &Uuml;bernahme aus dem Wechselrichter: alle 17 Register m&uuml;ssen lesbar sein,
+        es darf kein Zwangsbetrieb laufen und keine R&uuml;cknahme offen sein. Werte lassen sich hier nicht frei eintragen. Der Betriebsmodus bleibt
+        &bdquo;Zero Export to CT&ldquo; und das Netzladen der Zeitfenster bleibt aus, auch wenn es im Ger&auml;t eingeschaltet ist. Das Profil gilt nur f&uuml;r
+        das Steuerziel (Bus, Adresse, Seriennummer), von dem es gelesen wurde; sonst schreibt &bdquo;Normal&ldquo; das feste Profil.</p>
+    </div>
+  </div>
+  <div id="rsvBox" style="margin:10px 0 0;">
+    <b>Einmalige Reserve mit Termin (BYD)</b>
+    <div class="formrow" style="margin:6px 0 0;flex-wrap:wrap;gap:6px;align-items:center;">
+      <label>mindestens <input type="number" id="rsvSoc" min="10" max="100" step="1" value="60" style="width:5em;"> %</label>
+      <label>bis <input type="datetime-local" id="rsvAt"></label>
+      <button type="button" id="rsvSet">Reserve anlegen</button>
+      <button type="button" id="rsvOff" hidden>Reserve l&ouml;schen</button>
+    </div>
+    <p class="hint" id="rsvMsg" style="margin:4px 0 0;"></p>
+    <p class="hint" style="margin:4px 0 0;">Der Energiemanager l&auml;dt den BYD in den g&uuml;nstigsten Viertelstunden vor dem Termin aus dem Netz
+      und entl&auml;dt ihn bis dahin nicht unter das Ziel. H&ouml;chstpreis, Ladeleistung und obere Ladegrenze bleiben verbindlich.
+      Ausgef&uuml;hrt wird sie nur in der Betriebsart Automatik mit erlaubter BYD-Steuerung; in &bdquo;Nur planen&ldquo; wird sie
+      berechnet, aber nichts automatisch geladen oder gesperrt, bei &bdquo;Aus&ldquo; bleibt sie nur gespeichert. Sie h&auml;ngt nicht
+      am Deye: f&auml;llt er aus, l&auml;uft sie weiter. Die Zeit ist die Uhr dieses Browsers; das Display zeigt
+      den Termin danach in Anlagenzeit. Nach dem Termin verf&auml;llt die Reserve in jeder Betriebsart.</p>
+  </div>
+  <p class="em-prob" id="emProb" hidden></p>
+  <div class="formrow" id="emRefRow" style="margin:10px 0 0;">
+    <button type="button" data-what="prices" data-short="Preise holen">Preise neu holen</button>
+    <button type="button" data-what="forecast" data-short="Prognose holen">Prognose neu holen</button>
+    <button type="button" data-what="plan" data-short="Neu planen">Neu planen</button>
+    <span class="hint" id="emRefMsg"></span>
+  </div>
+</div>
+
+<div class="card" data-sec="plan">
+<details class="fold" id="emFoldPlan" open>
+  <summary><h2>Preise &amp; Plan</h2><span class="hint" id="emPlanSum"></span></summary>
+  <p class="hint" id="emPlanInfo" style="margin:0 0 8px;"></p>
+  <div class="formrow em-ctl">
+    <span class="seg" role="group" aria-label="Tag" id="emDay">
+      <button type="button" data-d="0" class="on">Heute</button>
+      <button type="button" data-d="1">Morgen</button>
+      <button type="button" data-d="2">48 h</button>
+      <button type="button" data-d="3">6 Tage</button>
+    </span>
+    <span class="hint" id="emDayHint"></span>
+    <span class="em-sp"></span>
+    <span class="seg" role="group" aria-label="Preisbasis" id="emBasis">
+      <button type="button" data-b="energy">B&ouml;rsenpreis</button>
+      <button type="button" data-b="total">Endpreis</button>
+    </span>
+  </div>
+  <div class="cv-chart" id="emPlanChart" role="img" aria-label="Erzeugungsprognose Wind und Sonne, Strompreis je Viertelstunde, geplantes Laden und Halten, gemessener und erwarteter Ladestand"></div>
+  <div class="cv-legend em-leg" aria-hidden="true">
+    <span class="cv-key"><i class="sq" style="background:var(--price)"></i><span id="emLegPrice">B&ouml;rsenpreis (Cent/kWh)</span></span>
+    <span class="cv-key"><i class="sq" style="background:var(--wind)"></i>Windenergie (GW)</span>
+    <span class="cv-key"><i class="sq" style="background:var(--sun)"></i>Sonnenenergie (GW)</span>
+    <span class="cv-key"><i class="sq" style="background:var(--s1)"></i>Laden</span>
+    <span class="cv-key"><i class="sq" style="background:var(--s2)"></i>Halten</span>
+    <span class="cv-key"><i class="sq" style="background:var(--s5)"></i>BYD l&auml;dt aus dem Netz</span>
+    <span class="cv-key"><i class="sq" style="background:var(--price);opacity:.45"></i>Preis-Prognose</span>
+    <span class="cv-key"><i style="background:var(--fg)"></i>SoC gemessen</span>
+    <span class="cv-key"><i style="background:var(--s3)"></i>SoC erwartet</span>
+  </div>
+  <!-- Viertelstunden-Verlauf zum Herunterladen (GET /api/em/hist.csv) -->
+  <p class="hint nomob" style="margin:6px 0 0;">Verlauf als CSV-Datei (je Viertelstunde: Ortszeit mit UTC-Versatz, L&uuml;cken, Preis, Plan, &bdquo;Plan aktiv&ldquo;, Messwerte; bei neueren Eintr&auml;gen zus&auml;tzlich Quelle und Best&auml;tigung des Deye-Auftrags und die gemessene Zeit in Sekunden):
+    <a href="/api/em/hist.csv?days=1" download="deye-verlauf-heute.csv">heute</a> &middot;
+    <a href="/api/em/hist.csv?days=7" download="deye-verlauf-7-tage.csv">7 Tage</a> &middot;
+    <a href="/api/em/hist.csv?days=31" download="deye-verlauf-31-tage.csv">31 Tage</a> &middot;
+    <a href="/api/em/hist.csv?days=0" download="deye-verlauf-alles.csv">alles</a></p>
+  <!-- Woher die Daten kommen und ob die Quelle gerade antwortet -->
+  <details class="em-src" id="emSrc">
+    <summary>Datenquellen <span class="hint" id="emSrcSum"></span></summary>
+    <table class="em-src-t"><thead><tr><th>Quelle</th><th>Zustand</th><th>zuletzt ok</th>
+      <th class="nomob">nächster Abruf</th><th class="nomob">deckt ab</th></tr></thead><tbody id="emSrcBody"></tbody></table>
+  </details>
+</details>
+</div>
+
+<div class="card" data-sec="pv">
+<details class="fold" id="emFoldPv" open>
+  <summary><h2>PV-Prognose</h2><span class="hint" id="emPvSum"></span></summary>
+  <p class="hint" id="emPvInfo" style="margin:0 0 8px;"></p>
+  <div class="cv-legend" id="emPvLegend" aria-hidden="true"></div>
+  <div class="cv-chart" id="emPvChart" role="img" aria-label="PV-Prognose je Feld, gestapelt, darunter der Anteil erneuerbarer Energie im Netz"></div>
+  <div class="xscroll" style="margin-top:10px;">
+  <table id="emPvTbl">
+    <thead><tr><th>Feld</th><th><span class="d">heute Prognose</span><span class="m">heute</span> [kWh]</th>
+      <th><span class="d">heute gemessen</span><span class="m">gem.</span> [kWh]</th><th>morgen [kWh]</th>
+      <th><span class="d">Korrekturfaktor</span><span class="m">Faktor</span></th></tr></thead>
+    <tbody id="emPvBody"></tbody>
+  </table>
+  </div>
+</details>
+</div>
+
+<div class="card" data-sec="pve">
+<details class="fold" id="emFoldPvE" open>
+  <summary><h2>PV-Tagesenergie</h2><span class="hint" id="emPvESum"></span></summary>
+  <p class="hint" id="emPvEInfo" style="margin:0 0 8px;"></p>
+  <div class="cv-legend" id="emPvELegend" aria-hidden="true"></div>
+  <div class="cv-chart" id="emPvEChart" role="img" aria-label="Tagesenergie kumuliert: gemessen gegen Prognose"></div>
+</details>
+</div>
+
+<div class="card" data-sec="load">
+<details class="fold" id="emFoldLoad" open>
+  <summary><h2>Verbrauchsprofil</h2><span class="hint" id="emLoadSum"></span></summary>
+  <p class="hint" id="emLoadInfo" style="margin:0 0 8px;"></p>
+  <div class="cv-legend" aria-hidden="true">
+    <span class="cv-key"><i style="background:var(--s1)"></i>erwarteter Verbrauch<span class="nomob"> (damit plant der Energiemanager)</span></span>
+    <span class="cv-key"><i class="dash"></i><span class="nomob">anderes Profil zum Vergleich</span><span class="mobonly">anderes Profil</span></span>
+    <span class="cv-key"><i style="background:var(--fg)"></i>heute gemessen</span>
+  </div>
+  <div class="cv-chart" id="emLoadChart" role="img" aria-label="Erwarteter Hausverbrauch je Viertelstunde aus dem gelernten Werktags- bzw. Wochenendprofil"></div>
+</details>
+</div>
+
+<div class="card" data-sec="sav" id="emCardSav">
+<details class="fold" id="emFoldSav" open>
+  <summary><h2>Ersparnis (Sch&auml;tzung)</h2><span class="hint" id="emSavSum"></span></summary>
+  <p class="hint" id="emSavEst" style="margin:0 0 6px;">Sch&auml;tzung: Alle Tage, auch vergangene, sind mit dem Akkustrompreis und der
+    Verg&uuml;tung von jetzt bewertet. &Auml;ndern sich diese, &auml;ndern sich auch die Werte vergangener Tage.</p>
+  <div><table class="em-bc-t">
+    <thead><tr><th>Tag</th><th>bezahlt</th><th class="nomob">ohne Akkus</th><th class="nomob">gespeichert</th><th>gespart</th>
+      <th class="nomob">Bezug</th><th class="nomob">Einspeisung</th><th class="nomob">PV</th><th class="nomob">Verbrauch</th></tr></thead>
+    <tbody id="emSavBody"><tr><td colspan="9" class="hint">l&auml;dt &hellip;</td></tr></tbody>
+  </table></div>
+  <p class="hint nomob" style="margin:6px 0 0;">Je Tag aus dem Viertelstunden-Verlauf: <b>bezahlt</b> = Netzbezug &times; Preis &minus; Einspeisung &times;
+    Verg&uuml;tung; <b>ohne Akkus</b> = derselbe Tag, wenn das Haus nur PV und Netz h&auml;tte; <b>gespeichert</b> = was die Akkus am Ende des Tages
+    mehr (oder weniger) enthalten, bewertet mit dem Strompreis im Akku &ndash; Laden f&uuml;r morgen ist kein Verlust von heute.
+    <b>gespart</b> = ohne Akkus &minus; (bezahlt &minus; gespeichert).
+    Bezug und Einspeisung werden je Viertelstunde getrennt aufsummiert, jede Messgr&ouml;&szlig;e &uuml;ber ihre eigene Messzeit; der Vergleich mit
+    &bdquo;ohne Akkus&ldquo; nimmt nur die Zeit, in der Netz, PV und Verbrauch gleichzeitig vorlagen. Viertelstunden aus &auml;lteren Firmware-St&auml;nden
+    kennen nur die mittlere Leistung &ndash; dort heben sich Bezug und Einspeisung innerhalb derselben Viertelstunde weiterhin auf.
+    <b>fest</b>: Der Tag ist abgeschlossen, sein Ergebnis wurde mit dem damaligen Akkustrompreis und der damaligen Verg&uuml;tung gespeichert und &auml;ndert sich
+    nicht mehr (Zeiger auf den Hinweis zeigt die Werte). Tage ohne &bdquo;fest&ldquo; &ndash; heute und alles vor diesem Firmware-Stand &ndash; werden mit den Werten von jetzt gerechnet.
+    Steht hinter einem Tag <b>(88/96)</b>, sind nur so viele der erwarteten Viertelstunden aufgezeichnet (92, 96 oder 100 je nach Zeitumstellung);
+    <b>SoC-L&uuml;cke</b>: der Ladestand an der Tagesgrenze fehlt, &bdquo;gespeichert&ldquo; ist dann unvollst&auml;ndig.
+    <b>gemessen 93&nbsp;%</b>: nur in diesem Teil der Zeit lagen Netz, PV und Verbrauch gleichzeitig vor; gez&auml;hlt wird die gemessene Zeit, nichts wird hochgerechnet.
+    (Viertelstunden aus &auml;lteren Firmware-St&auml;nden: voll ab 90&nbsp;% Messzeit, darunter anteilig, unter 10&nbsp;% gar nicht; ganz alte ohne Angabe z&auml;hlen voll.)</p>
+</details>
+</div>
+
+<div class="card" data-sec="bc" id="emCardBc">
+<details class="fold" id="emFoldBc" open>
+  <summary><h2>Strompreis im Akku</h2><span class="hint" id="emBcSum"></span></summary>
+  <div><table class="em-bc-t">
+    <thead><tr><th>Akku</th><th>pro kWh</th><th>Netzanteil</th><th class="nomob">Inhalt</th><th>Wert</th>
+      <th class="nomob">geladen: Sonne</th><th class="nomob">Netz</th><th class="nomob">anderer Akku</th>
+      <th class="nomob">Kosten</th><th class="nomob">Wirkungsgrad</th></tr></thead>
+    <tbody id="emBcBody"><tr><td colspan="10" class="hint">l&auml;dt &hellip;</td></tr></tbody>
+  </table></div>
+  <div class="formrow" style="margin:10px 0 0;">
+    <button type="button" class="danger" id="emBcReset">Neu beginnen</button>
+    <span class="hint" id="emBcMsg"></span>
+  </div>
+  <p class="hint nomob" style="margin:6px 0 0;">Was eine kWh kostet, die aus dem Akku kommt. Netzstrom geht mit dem Tibber-Preis des
+    Moments hinein, PV-Strom mit der Einspeisevergütung (das hätte er beim Einspeisen gebracht), Strom aus dem anderen Akku mit
+    dessen Preis. Lade- und Entladeverluste sind eingerechnet (Deye: gemessener Wirkungsgrad, BYD: Einstellung). Das Haus bekommt
+    zuerst PV und Akku, ein ladender Akku zuerst den Netzbezug. Entladen ändert den Preis nicht. Was beim Start schon im Akku war,
+    zählt als Sonnenstrom; „Neu beginnen“ setzt beide Akkus wieder darauf.</p>
+</details>
+</div>
+
+<div class="card" data-sec="fr">
+<details class="fold" id="emFoldFr">
+  <summary><h2>Fronius / BYD</h2><span class="hint" id="emFrSum"></span></summary>
+  <p class="hint nomob" style="margin:0 0 8px;">Speichersteuerung des Fronius &uuml;ber SunSpec (Modell 124) &mdash; f&uuml;r Tests mit dem Betreiber.</p>
+  <div id="emFrKv"></div>
+  <div class="formrow" style="margin:12px 0 0;">
+    <span class="hint" id="emFrMsg"></span>
+  </div>
+</details>
+</div>
+<div class="secbar">
+  <span class="hint sec-msg"></span>
+  <button type="button" data-act="save" title="Diese Reihenfolge auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst sortiert hat">Als Standard speichern</button>
+  <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Standardreihenfolge zurück">Standardreihenfolge</button>
+  <button type="button" data-act="factory" title="Die eingebaute Reihenfolge">Werksreihenfolge</button>
+</div>
+</section>
+
+<section class="tab" id="tab-cfg" hidden>
+  <p class="lead">Womit der Energiemanager rechnet: Anlage, Speicher, Tarif und Planer. Gespeichert wird alles zusammen.</p>
+<div id="emFoldCfg">
+
+<div class="card" data-sec="site">
+  <h2>Standort &amp; PV-Anlage</h2>
+  <div class="em-grid">
+    <label>Breite [&deg;]<input type="number" id="emLat" min="-90" max="90" step="0.00001"></label>
+    <label>L&auml;nge [&deg;]<input type="number" id="emLon" min="-180" max="180" step="0.00001"></label>
+    <label class="em-span2">Ort suchen
+      <span class="em-inl"><input type="text" id="emGeoQ" placeholder="z.&nbsp;B. Fellbach" autocomplete="off">
+      <button type="button" id="emGeoBtn">Suchen</button></span></label>
+  </div>
+  <div id="emGeoList" class="em-geo"></div>
+
+  <h3>PV-Felder</h3>
+  <div id="emPlanes"></div>
+  <div class="formrow">
+    <button type="button" id="emPlaneAdd">+ Feld hinzuf&uuml;gen</button>
+    <button type="button" id="emTestBtn">Prognose testen</button>
+    <span class="hint" id="emPlaneMsg"></span>
+  </div>
+  <div id="emTestOut"></div>
+
+</div>
+
+<div class="card" data-sec="store">
+  <h2>Speicher</h2>
+  <div class="em-grid">
+    <label>Deye-Akku [kWh]<input type="number" id="emDeyeKwh" min="1" max="200" step="0.1"></label>
+    <label>BYD-Akku [kWh]<input type="number" id="emBydKwh" min="0" max="100" step="0.1"></label>
+    <label>BYD-Reserve [%]<input type="number" id="emBydRes" min="0" max="100" step="1"></label>
+    <label>Wirkungsgrad BYD [%]<input type="number" id="emBydEff" min="50" max="100" step="1"></label>
+  </div>
+  <p class="hint nomob" style="margin:0;">Nutzbare Kapazit&auml;t. Den Wirkungsgrad des Deye misst das Display selbst, den der BYD nicht &ndash; er steht hier als Hin und Zur&uuml;ck.</p>
+  <h3>Anschaffung &amp; Lebensdauer</h3>
+  <div class="em-grid">
+    <label>Deye-Akku Preis [&euro;]<input type="number" id="emInvDeye" min="0" max="1000000" step="1" placeholder="nicht gesetzt"></label>
+    <label>Deye-Akku Zyklen<input type="number" id="emCycDeye" min="0" max="50000" step="1" placeholder="nicht gesetzt"></label>
+    <label>BYD-Akku Preis [&euro;]<input type="number" id="emInvByd" min="0" max="1000000" step="1" placeholder="nicht gesetzt"></label>
+    <label>BYD-Akku Zyklen<input type="number" id="emCycByd" min="0" max="50000" step="1" placeholder="nicht gesetzt"></label>
+  </div>
+  <p class="hint" id="emWearInfo" style="margin:0;"></p>
+  <p class="hint nomob" style="margin:0;">Verschlei&szlig; je kWh = Preis &divide; (Kapazit&auml;t &times; Zyklen) &ndash; was der Akku in seinem Leben mindestens umsetzen sollte.
+    Beim Deye ersetzt er den Verschlei&szlig; im Planer; beim BYD steht er nur zur Information (den BYD plant der Planer nicht selbst).
+    Alterung &uuml;ber die Jahre ist nicht eingerechnet: Erreicht ein Akku seine Zyklen nie, ist er je kWh billiger als hier angegeben.</p>
+</div>
+
+<div class="card" data-sec="tariff">
+  <h2>Tarif &amp; Einspeisung</h2>
+  <div class="em-grid">
+    <label>Einspeiseverg&uuml;tung [ct/kWh]<input type="number" id="emFeedin" min="0" max="100" step="0.01"></label>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="emNeg0"> <label for="emNeg0" style="font-size:13px;color:var(--fg);">Keine Verg&uuml;tung bei negativem Preis (&sect;&nbsp;51 EEG)</label></span>
+  </div>
+  <h3>Preisprognose</h3>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="emEpex"> <label for="emEpex" style="font-size:13px;color:var(--fg);">B&ouml;rsenpreis-Prognose f&uuml;r die n&auml;chsten Tage nutzen (EPEX Predictor)</label></span>
+  </div>
+  <div class="em-grid">
+    <label>Aufschlag f&uuml;r Prognosepreise [ct/kWh]<input type="number" id="emFcMargin" min="0" max="50" step="1"></label>
+  </div>
+  <p class="hint nomob" style="margin:0;">Nach den Tibber-Preisen (heute, ab ~13&nbsp;Uhr auch morgen) plant der Manager mit der Prognose von
+    <a href="https://epexpredictor.batzill.com/docs" target="_blank" rel="noopener">epexpredictor.batzill.com</a> bis zu f&uuml;nf Tage weiter.
+    Was sich nur durch einen vorhergesagten Preis lohnt, muss den Aufschlag zus&auml;tzlich zum Mindestvorteil bringen &ndash; eine Prognose kann danebenliegen.</p>
+  <h3>Tibber</h3>
+  <div class="em-grid">
+    <label class="em-span2">API-Token<input type="password" id="emTok" autocomplete="off" placeholder="leer lassen = unver&auml;ndert"></label>
+  </div>
+  <div class="formrow">
+    <span id="emTokState" class="pill">&hellip;</span>
+    <button type="button" class="danger" id="emTokDel">Token l&ouml;schen</button>
+  </div>
+</div>
+
+<div class="card" data-sec="planner">
+  <h2>Planer &amp; Automatik</h2>
+  <div class="em-grid">
+    <label>Ladeleistung [kW]<input type="number" id="emChargeKw" min="0.25" max="20" step="0.25"></label>
+    <label>Mindestvorteil [ct/kWh]<input type="number" id="emSpread" min="0" max="100" step="0.1"></label>
+    <label>Verschlei&szlig; [ct/kWh]<input type="number" id="emCycle" min="0" max="100" step="0.1"></label>
+    <label>SoC min [%]<input type="number" id="emSocMin" min="0" max="100" step="1"></label>
+    <label>SoC max [%]<input type="number" id="emSocMax" min="0" max="100" step="1"></label>
+    <label>G&uuml;nstiges Fenster [h]<input type="number" id="emWinH" min="1" max="12" step="1"></label>
+    <label>H&ouml;chstpreis Netzladen [ct/kWh]<input type="number" id="emMaxChg" min="0" max="200" step="0.1" title="0 = keine Grenze"></label>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="emBydCtrl"> <label for="emBydCtrl" style="font-size:13px;color:var(--fg);">BYD-Entladung sperren erlaubt</label></span>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="emBydPlan"> <label for="emBydPlan" style="font-size:13px;color:var(--fg);">BYD f&uuml;r die teuersten Stunden aufsparen</label></span>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="emBydGrid"> <label for="emBydGrid" style="font-size:13px;color:var(--fg);">BYD zuerst aus dem Netz laden (billigste Viertelstunden der n&auml;chsten 24&nbsp;h)</label></span>
+  </div>
+  <div class="em-grid">
+    <label>Ladeleistung BYD aus dem Netz [W]<input type="number" id="emBydGridW" min="100" max="10000" step="100"></label>
+  </div>
+  <p class="hint nomob" style="margin:0;">Der BYD ist die Reserve: Er bekommt die billigsten Viertelstunden zuerst, bis zur oberen Ladegrenze (Reiter &bdquo;Energie&ldquo;),
+    der Deye plant unabh&auml;ngig davon. Nie &uuml;ber dem H&ouml;chstpreis (0 = keine Grenze); scheint in den 24&nbsp;h genug Sonne, l&auml;dt er nicht aus dem Netz.
+    Braucht &bdquo;BYD-Entladung sperren erlaubt&ldquo; und die Automatik.</p>
+  <p class="hint nomob" style="margin:0;">Das &bdquo;g&uuml;nstige Fenster&ldquo; ist die L&auml;nge des Signals f&uuml;r Home Assistant (z.&nbsp;B. Wallbox oder Sp&uuml;lmaschine).
+    Betriebsart, Sperren und Zwangsbetrieb stehen im Reiter &bdquo;Energie&ldquo;.</p>
+</div>
+
+<div class="secbar">
+  <span class="hint sec-msg"></span>
+  <button type="button" data-act="save" title="Diese Reihenfolge auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst sortiert hat">Als Standard speichern</button>
+  <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Standardreihenfolge zurück">Standardreihenfolge</button>
+  <button type="button" data-act="factory" title="Die eingebaute Reihenfolge">Werksreihenfolge</button>
+</div>
+
+<div class="cfg-save">
+  <button type="button" class="primary" id="emSave">Speichern</button>
+  <span class="hint" id="emSaveMsg"></span>
+  <span class="hint nomob" id="emCfgSum"></span>
+</div>
+</div>
+
+<h2 class="gc-head">Ger&auml;t</h2>
+<p class="lead">Dieselben Einstellungen wie am Display unter &bdquo;Einstellungen&ldquo;. Jede Karte speichert f&uuml;r sich und wirkt sofort.</p>
+<div id="gcWrap">
+
+<div class="card"><details class="fold" id="gcFoldDev" open>
+  <summary><h2>Modbus-TCP-Ger&auml;te</h2><span class="hint" id="gcDevSum"></span></summary>
+  <div class="xscroll"><table class="cpt" id="gcDevTbl">
+    <thead><tr><th style="text-align:left;">Name</th><th style="text-align:left;">Hersteller</th><th style="text-align:left;">Ger&auml;te-Typ</th>
+      <th style="text-align:left;">Adresse</th><th>Slave-ID</th><th>Poll [ms]</th><th style="text-align:left;">Hinweise</th><th></th></tr></thead>
+    <tbody id="gcDevBody"></tbody>
+  </table></div>
+  <div class="formrow" style="margin:10px 0 0;">
+    <button type="button" id="gcDevAdd">+ Ger&auml;t</button>
+    <span class="hint" id="gcDevMsg"></span>
+  </div>
+  <div class="hint" id="gcDevStale" style="color:#f5c842;margin-top:4px;"></div>
+  <div id="gcDevForm" hidden style="margin-top:12px;">
+    <h3 id="gcDevTitle">Ger&auml;t</h3>
+    <div class="em-grid">
+      <label>Name (Anzeige)<input type="text" id="gcDName" maxlength="23" autocomplete="off"></label>
+      <label>Hersteller<select id="gcDMfr"></select></label>
+      <label>Ger&auml;te-Typ<select id="gcDRole"></select></label>
+      <label>IP-Adresse<input type="text" id="gcDIp" maxlength="15" placeholder="192.168.1.50" autocomplete="off"></label>
+      <label>Port<input type="number" id="gcDPort" min="1" max="65535" step="1"></label>
+      <label>Slave-ID<input type="number" id="gcDSlave" min="1" max="247" step="1"></label>
+      <label>Poll [ms]<input type="number" id="gcDPoll" min="200" max="60000" step="100"></label>
+      <label>Timeout [ms]<input type="number" id="gcDTmo" min="100" max="10000" step="100"></label>
+    </div>
+    <div class="formrow">
+      <span class="sw"><input type="checkbox" id="gcDEn"> <label for="gcDEn" style="font-size:13px;color:var(--fg);">aktiv</label></span>
+      <span class="sw"><input type="checkbox" id="gcDInv"> <label for="gcDInv" style="font-size:13px;color:var(--fg);">Vorzeichen umkehren</label></span>
+      <span class="sw" id="gcDCtrlWrap"><input type="checkbox" id="gcDCtrl"> <label for="gcDCtrl" style="font-size:13px;color:var(--fg);">Regelt Deye</label></span>
+    </div>
+    <p class="hint" id="gcDHint" style="margin:0 0 8px;"></p>
+    <div class="formrow">
+      <button type="button" class="primary" id="gcDSave">Speichern</button>
+      <button type="button" id="gcDCancel">Abbrechen</button>
+      <button type="button" class="danger" id="gcDDel">L&ouml;schen</button>
+    </div>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">Nach dem Speichern wird die Ger&auml;teliste neu geladen; der Deye bekommt
+    f&uuml;r einen Moment 0&nbsp;W, bis der Netz-Z&auml;hler wieder gelesen ist. Ger&auml;te, die in die Regelung gehen
+    (Netz-Z&auml;hler, Z&auml;hler vor dem Deye), werden h&ouml;chstens im Sekundentakt abgefragt.</p>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldRtu">
+  <summary><h2>Modbus RTU (RS485)</h2><span class="hint" id="gcRtuSum"></span></summary>
+  <div class="xscroll"><table class="cpt">
+    <thead><tr><th style="text-align:left;">Bus</th><th>aktiv</th><th style="text-align:left;">Rolle</th><th>Slave-ID</th><th>Baud</th></tr></thead>
+    <tbody id="gcRtuBody"></tbody>
+  </table></div>
+  <div class="em-grid" style="margin-top:10px;">
+    <label>Bei Z&auml;hlerausfall 0&nbsp;W liefern f&uuml;r
+      <select id="gcRtuHold"><option value="30">30 s</option><option value="60">60 s</option><option value="120">120 s</option><option value="255">unbegrenzt</option></select></label>
+  </div>
+  <p class="warn"><b>&#9888; Achtung:</b> Das ist die Verbindung zum Deye. Eine falsche Rolle, Slave-ID oder Baudrate
+    trennt sie &ndash; der Deye bekommt dann keinen Z&auml;hlerwert mehr und regelt mit seinem eigenen Wandler.</p>
+  <div class="formrow"><button type="button" class="primary" id="gcRtuSave">Speichern</button><span class="hint" id="gcRtuMsg"></span></div>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldMqtt">
+  <summary><h2>MQTT</h2><span class="hint" id="gcMqttSum"></span></summary>
+  <div class="em-grid">
+    <label>Broker (Host oder IP)<input type="text" id="gcMHost" maxlength="63" autocomplete="off"></label>
+    <label>Port<input type="number" id="gcMPort" min="1" max="65535" step="1"></label>
+    <label>Benutzer<input type="text" id="gcMUser" maxlength="39" autocomplete="off"></label>
+    <label>Passwort<input type="password" id="gcMPass" maxlength="39" autocomplete="new-password"></label>
+    <label>Basis-Topic<input type="text" id="gcMBase" maxlength="31" autocomplete="off"></label>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="gcMEn"> <label for="gcMEn" style="font-size:13px;color:var(--fg);">MQTT aktiv</label></span>
+    <span class="sw"><input type="checkbox" id="gcMRetain"> <label for="gcMRetain" style="font-size:13px;color:var(--fg);">Retain</label></span>
+    <span class="sw"><input type="checkbox" id="gcMDisc"> <label for="gcMDisc" style="font-size:13px;color:var(--fg);">Home-Assistant-Discovery</label></span>
+    <span class="sw"><input type="checkbox" id="gcMLwt"> <label for="gcMLwt" style="font-size:13px;color:var(--fg);">Last Will</label></span>
+    <span class="sw"><input type="checkbox" id="gcMCtrl"> <label for="gcMCtrl" style="font-size:13px;color:var(--fg);">MQTT darf steuern</label></span>
+  </div>
+  <p class="hint" style="margin:0 0 8px;">Passwort leer lassen = unver&auml;ndert; ein einzelnes &bdquo;-&ldquo; l&ouml;scht es.
+    Ohne &bdquo;MQTT darf steuern&ldquo; werden Befehle ignoriert und die Steuer-Entit&auml;ten in Home Assistant nicht angeboten.</p>
+  <div class="formrow"><button type="button" class="primary" id="gcMSave">Speichern</button><span class="hint" id="gcMMsg"></span></div>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldDisp">
+  <summary><h2>Display</h2><span class="hint" id="gcDispSum"></span></summary>
+  <div class="em-grid">
+    <label>Helligkeit <span id="gcBrightV"></span><input type="range" id="gcBright" min="0" max="100" step="5"></label>
+    <label>Kontrast <span id="gcContrastV"></span><input type="range" id="gcContrast" min="0" max="100" step="5"></label>
+    <label>Standby nach
+      <select id="gcSleep"><option value="0">aus</option><option value="30">30 s</option><option value="60">1 min</option>
+        <option value="120">2 min</option><option value="300">5 min</option><option value="600">10 min</option></select></label>
+    <label>Ausrichtung
+      <select id="gcOrient"><option value="0">normal</option><option value="180">180&deg; gedreht</option></select></label>
+  </div>
+  <p class="hint" style="margin:0;">Wirkt sofort und wird gespeichert. <span id="gcDispMsg"></span></p>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldNtp">
+  <summary><h2>Zeit</h2><span class="hint" id="gcNtpSum"></span></summary>
+  <div class="em-grid">
+    <label>NTP-Server<input type="text" id="gcNServer" maxlength="63" autocomplete="off"></label>
+    <label>Zeitzone<select id="gcNTz"></select></label>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="gcNEn"> <label for="gcNEn" style="font-size:13px;color:var(--fg);">Zeit aus dem Netz holen</label></span>
+  </div>
+  <div class="formrow"><button type="button" class="primary" id="gcNSave">Speichern</button><span class="hint" id="gcNMsg"></span></div>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldWifi">
+  <summary><h2>WLAN</h2><span class="hint" id="gcWifiSum"></span></summary>
+  <div class="xscroll"><table class="cpt">
+    <thead><tr><th style="text-align:left;">Gespeichertes Netz</th><th style="text-align:left;">Zustand</th><th></th></tr></thead>
+    <tbody id="gcWifiBody"></tbody>
+  </table></div>
+  <h3>Netz hinzuf&uuml;gen</h3>
+  <div class="em-grid">
+    <label>Name (SSID)<input type="text" id="gcWSsid" maxlength="32" autocomplete="off"></label>
+    <label>Passwort<input type="password" id="gcWPsk" maxlength="64" autocomplete="new-password"></label>
+  </div>
+  <p class="warn"><b>&#9888; Achtung:</b> &bdquo;Hinzuf&uuml;gen&ldquo; und &bdquo;Verbinden&ldquo; wechseln sofort das Netz.
+    Ist das neue Netz nicht erreichbar oder das Passwort falsch, verbindet sich das Ger&auml;t wieder mit einem der
+    gespeicherten Netze; bis dahin ist diese Seite nicht erreichbar. Im neuen Netz hat das Ger&auml;t meist eine andere Adresse.</p>
+  <div class="formrow"><button type="button" class="primary" id="gcWAdd">Hinzuf&uuml;gen und verbinden</button><span class="hint" id="gcWMsg"></span></div>
+</details></div>
+
+<div class="card"><details class="fold" id="gcFoldWg">
+  <summary><h2>VPN (WireGuard)</h2><span class="hint" id="gcWgSum"></span></summary>
+  <div class="em-grid">
+    <label>Privater Schl&uuml;ssel (dieses Ger&auml;t)<input type="password" id="gcGPriv" maxlength="47" autocomplete="new-password"></label>
+    <label>&Ouml;ffentlicher Schl&uuml;ssel (Gegenstelle)<input type="text" id="gcGPub" maxlength="47" autocomplete="off"></label>
+    <label>Preshared Key (optional)<input type="password" id="gcGPsk" maxlength="47" autocomplete="new-password"></label>
+    <label>Tunnel-Adresse<input type="text" id="gcGAddr" maxlength="19" placeholder="10.6.0.2" autocomplete="off"></label>
+    <label>Netzmaske<input type="text" id="gcGMask" maxlength="19" placeholder="255.255.255.0" autocomplete="off"></label>
+    <label>Gegenstelle (Host oder IP)<input type="text" id="gcGEnd" maxlength="63" autocomplete="off"></label>
+    <label>Port<input type="number" id="gcGPort" min="1" max="65535" step="1"></label>
+    <label>Keepalive [s]<input type="number" id="gcGKa" min="0" max="65535" step="1"></label>
+  </div>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="gcGEn"> <label for="gcGEn" style="font-size:13px;color:var(--fg);">VPN aktiv</label></span>
+  </div>
+  <p class="hint" style="margin:0 0 8px;">Schl&uuml;ssel werden nie angezeigt. Leer lassen = unver&auml;ndert; ein einzelnes &bdquo;-&ldquo; l&ouml;scht den Preshared Key.</p>
+  <div class="formrow"><button type="button" class="primary" id="gcGSave">Speichern</button><span class="hint" id="gcGMsg"></span></div>
+</details></div>
+
+<p class="hint expl">Nicht hier: das Web-Passwort. Es l&auml;sst sich nur am Display setzen (Einstellungen &rarr; System) &ndash;
+  wer vor dem Ger&auml;t steht, darf es.</p>
+</div>
+</section>
+
+<section class="tab" id="tab-regs" hidden>
+  <p class="lead">Holding-Register (FC03) des Wechselrichters lesen/schreiben &mdash; &uuml;ber den RTU-Master-Bus.</p>
+<div class="card" data-sec="probe">
+  <h2>Register lesen &amp; schreiben</h2>
+    <p class="hint" style="margin:0 0 10px 0;">
+      Liest beliebige Holding-Register (FC03) vom Deye. Hilft beim Verifizieren ob
+      TOU-Writes "gestickt" sind und welche Adressen welchen Wert haben.
+      Tipp: <code>148</code>/12 zeigt TOU-Time + TOU-Power, <code>166</code>/12 SOC + Charge-Bit,
+      <code>142</code>/6 Energy-Mode + Work-Mode + Solar-Sell.
+    </p>
+    <div class="formrow">
+      <label for="probeAddr">Adresse</label>
+      <input type="number" id="probeAddr" class="num num-l" min="0" max="65535" step="1" value="142">
+      <label style="min-width:0;">Anzahl</label>
+      <input type="number" id="probeCount" class="num num-s" min="1" max="2000" step="1" value="12">
+      <button class="primary" onclick="probeRead()">Lesen</button>
+      <span id="probeStatus" style="color:var(--mut);font-size:12px;"></span>
+    </div>
+    <div class="tscroll" style="margin-top:10px;">
+    <table id="probeResult">
+      <thead><tr>
+        <th style="width:56px;">Adr</th><th style="width:92px;">Hex</th>
+        <th style="width:84px;">Dez (U16)</th><th style="width:84px;">Dez (S16)</th>
+        <th style="width:230px;">Bedeutung</th><th style="width:320px;">Interpretation</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    </div>
+    <div class="formrow" style="margin-top:14px;">
+      <label for="wrAddr">Schreiben</label>
+      <input type="number" id="wrAddr" class="num num-l" min="0" max="65535" step="1" placeholder="Adresse" aria-label="Adresse">
+      <span class="hint">bis</span>
+      <input type="number" id="wrTo" class="num num-l" min="0" max="65535" step="1" placeholder="(leer)" aria-label="bis Adresse (optional)">
+      <span class="hint">Wert</span>
+      <input type="number" id="wrVal" class="num num-l" min="0" max="65535" step="1" placeholder="Wert" aria-label="Wert">
+      <button onclick="probeWrite()">Schreiben</button>
+      <span class="hint">&#9888; vorher genau wissen was die Adresse tut! &bdquo;bis&ldquo; leer = ein Register; sonst bekommen alle denselben Wert (h&ouml;chstens 64).</span>
+    </div>
+</div>
+
+<div class="card" data-sec="backup">
+  <h2>Register-Backup (Excel-Export / Import)</h2>
+    <p class="hint" style="margin:0 0 10px 0;">
+      <b>Export:</b> liest den Adressbereich komplett aus (FC03) und speichert ihn als
+      CSV (in Excel oeffnenbar). Spalten: <code>addr;value;hex;signed;name;interp</code>
+      (<code>interp</code> = Klartext-Bedeutung wie im Probe-Tool).<br>
+      <b>Import:</b> schreibt genau die Zeilen aus der Datei per FC16 in den
+      Wechselrichter &ndash; als Wert wird immer die Spalte <code>signed</code>
+      genommen (negative Werte werden korrekt auf U16 umgerechnet).
+      &#9888; In Excel vorher die Zeilen entfernen, die NICHT geschrieben werden
+      sollen (Mess-/Statusregister sind meist nur lesbar).
+    </p>
+    <div class="formrow">
+      <label for="expFrom">Bereich (von / bis)</label>
+      <input type="number" id="expFrom" class="num num-m" min="0" max="65535" step="1" value="0">
+      <span style="color:var(--mut);">bis</span>
+      <input type="number" id="expTo" class="num num-m" min="0" max="65535" step="1" value="749">
+      <button class="primary" onclick="exportRegs()">&#11015; Export (CSV)</button>
+      <button onclick="document.getElementById('impFile').click()">&#11014; Import &hellip;</button>
+      <input type="file" id="impFile" accept=".csv,.txt" style="display:none;" onchange="importRegs(this)">
+    </div>
+    <div class="formrow" style="margin-top:6px;">
+      <span id="ioStatus" style="color:var(--mut);font-size:12px;"></span>
+    </div>
+</div>
+
+<div class="secbar">
+  <span class="hint sec-msg"></span>
+  <button type="button" data-act="save" title="Diese Reihenfolge auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst sortiert hat">Als Standard speichern</button>
+  <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Standardreihenfolge zurück">Standardreihenfolge</button>
+  <button type="button" data-act="factory" title="Die eingebaute Reihenfolge">Werksreihenfolge</button>
+</div>
+</section>
+
+<section class="tab" id="tab-frm" hidden>
+  <p class="lead">Das Display als Modbus-TCP-Server im LAN: als Fronius-Z&auml;hler f&uuml;r den Deye
+     und als Br&uuml;cke, &uuml;ber die man den Deye per Modbus TCP abfragt. Beide teilen sich einen Port.</p>
+
+  <div class="formrow" style="margin:0 0 12px;">
+    <span class="seg" role="tablist" aria-label="Unterkarte" id="mbSub">
+      <button type="button" data-sub="frm" role="tab">Fronius-Simulator</button>
+      <button type="button" data-sub="gw" role="tab">Deye-Bridge</button>
+    </span>
+  </div>
+
+  <div class="card" data-sec="frmstate" data-sub="frm">
+    <h2>Fronius-Simulator</h2>
+    <div class="formrow" style="margin:0 0 12px;">
+      <span id="frmState" class="pill">&hellip;</span>
+    </div>
+    <div class="tiles">
+      <div class="tile" id="frmTP"><div class="lbl">Leistung</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="frmTI"><div class="lbl">Bezug</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="frmTE"><div class="lbl">Einspeisung</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="frmTR"><div class="lbl">Anfragen</div><div class="val">&ndash;</div><div class="foot"></div></div>
+    </div>
+  </div>
+
+  <div class="card" data-sec="frmcfg" data-sub="frm">
+    <h2>Einstellung</h2>
+    <div class="formrow">
+      <span class="sw"><input type="checkbox" id="frmEn"> <label for="frmEn" style="font-size:13px;color:var(--fg);">Z&auml;hler anbieten</label></span>
+      <label>Unit-ID
+        <select id="frmUnit"><option>2</option><option>3</option><option>4</option><option>5</option>
+          <option>6</option><option>7</option><option>8</option><option>9</option><option>10</option></select></label>
+      <span class="hint" id="frmPort"></span>
+    </div>
+    <div class="formrow">
+      <label>Seriennummer <input type="text" id="frmSn" inputmode="numeric" maxlength="10" style="width:120px;"></label>
+      <label>Text <input type="text" id="frmSnt" maxlength="7" style="width:90px;"></label>
+      <button class="primary" id="frmSave">Speichern</button>
+      <span class="hint" id="frmMsg"></span>
+    </div>
+  </div>
+
+  <div class="card" data-sec="frmhow" data-sub="frm">
+  <details class="fold" id="frmHow">
+    <summary><h2>Am Fronius einrichten</h2></summary>
+    <ol class="hint" style="margin:10px 0 0 18px; padding:0; line-height:1.6;">
+      <li>Weboberfl&auml;che des Fronius, Techniker-Zugang &rarr; Z&auml;hler &rarr; Z&auml;hler hinzuf&uuml;gen, Typ <b>Modbus TCP</b></li>
+      <li>IP <b id="frmIp"></b>, Port <b id="frmPort2"></b>, Modbus-Adresse <b id="frmUnit2"></b></li>
+      <li>Kategorie <b>Erzeuger</b>, dann <b>Scan</b></li>
+      <li>Seriennummer ge&auml;ndert: am Fronius neu scannen</li>
+    </ol>
+  </details>
+  </div>
+
+  <div class="card" data-sec="gwstate" data-sub="gw" hidden>
+    <h2>Deye-Bridge</h2>
+    <div class="formrow" style="margin:0 0 12px;">
+      <span id="gwState" class="pill">&hellip;</span>
+    </div>
+    <div class="tiles">
+      <div class="tile" id="gwTC"><div class="lbl">Clients</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="gwTO"><div class="lbl">Beantwortet</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="gwTE"><div class="lbl">Ohne Antwort</div><div class="val">&ndash;</div><div class="foot"></div></div>
+      <div class="tile" id="gwTR"><div class="lbl">Abgewiesen</div><div class="val">&ndash;</div><div class="foot"></div></div>
+    </div>
+  </div>
+
+  <div class="card" data-sec="gwcfg" data-sub="gw" hidden>
+    <h2>Einstellung</h2>
+    <div class="formrow">
+      <span class="sw"><input type="checkbox" id="gwEn"> <label for="gwEn" style="font-size:13px;color:var(--fg);">Bridge an</label></span>
+      <label>Port
+        <select id="gwPort"><option>502</option><option>503</option><option>1502</option><option>5020</option></select></label>
+      <label>Antwortzeit
+        <select id="gwTmo"><option value="300">300 ms</option><option value="500">500 ms</option>
+          <option value="800">800 ms</option><option value="1000">1000 ms</option><option value="1500">1500 ms</option>
+          <option value="2000">2000 ms</option><option value="3000">3000 ms</option><option value="5000">5000 ms</option></select></label>
+    </div>
+    <div class="formrow" id="gwBuses"></div>
+    <div class="formrow">
+      <button class="primary" id="gwSave">Speichern</button>
+      <span class="hint" id="gwMsg"></span>
+    </div>
+    <p class="hint" style="margin:8px 0 0;">Nur Busse in der Rolle Master werden gebr&uuml;ckt; auf einem
+       Slave-Bus fragt der Deye selbst ab, eine eingeschobene Anfrage w&uuml;rde kollidieren. Rolle,
+       Slave-ID und Baudrate stellt man am Display ein (Einstellungen &rarr; Mod RTU). Der Port gilt
+       auch f&uuml;r den Fronius-Simulator.</p>
+  </div>
+
+  <div class="card" data-sec="gwtest" data-sub="gw" hidden>
+    <h2>Testabfrage</h2>
+    <p class="hint" style="margin:0 0 10px;">Liest &uuml;ber denselben Weg wie ein Modbus-TCP-Client:
+       gleiche Zuordnung der Unit-ID, gleicher RS485-Bus, gleiche Antwortzeit.</p>
+    <div class="formrow">
+      <label>Unit-ID <input type="number" class="num" id="gwTU" min="1" max="247" value="1" style="width:70px;"></label>
+      <label>Funktion
+        <select id="gwTF"><option value="3">03 Holding</option><option value="4">04 Input</option></select></label>
+      <label>Register <input type="number" class="num" id="gwTA" min="0" max="65535" value="3" style="width:90px;"></label>
+      <label>Anzahl <input type="number" class="num" id="gwTN" min="1" max="32" value="5" style="width:60px;"></label>
+      <button class="primary" id="gwTGo">Lesen</button>
+      <span class="hint" id="gwTMsg">Register 3&ndash;7: Seriennummer des Deye</span>
+    </div>
+    <table id="gwTTbl" style="margin-top:10px;" hidden>
+      <thead><tr><th>Register</th><th>Dezimal</th><th>Hex</th><th>Vorzeichen</th><th>Text</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="card" data-sec="gwhow" data-sub="gw" hidden>
+  <details class="fold" id="gwHow">
+    <summary><h2>Deye per Modbus TCP abfragen</h2></summary>
+    <ol class="hint" style="margin:10px 0 0 18px; padding:0; line-height:1.6;">
+      <li>Im Client (Home Assistant, Modbus-Werkzeug, Skript) <b>Modbus TCP</b> w&auml;hlen, nicht RTU over TCP</li>
+      <li>IP <b id="gwIp"></b>, Port <b id="gwPort2"></b>, Unit-ID <b id="gwUnit2"></b> (Slave-ID des Deye)</li>
+      <li>Holding-Register lesen (Funktion 03), wie in der Deye-Registertabelle; Schreiben (06/16) geht ebenso</li>
+      <li>H&ouml;chstens <b id="gwMax"></b> Verbindungen gleichzeitig; nicht schneller als einmal pro Sekunde abfragen,
+          der Bus wird mit dem Display geteilt</li>
+      <li id="gwFrmNote" hidden>Unit-ID <b id="gwFrmUnit"></b> geh&ouml;rt dem Fronius-Simulator und geht nicht an den Deye</li>
+    </ol>
+  </details>
+  </div>
+
+<div class="secbar">
+  <span class="hint sec-msg"></span>
+  <button type="button" data-act="save" title="Diese Reihenfolge auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst sortiert hat">Als Standard speichern</button>
+  <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Standardreihenfolge zurück">Standardreihenfolge</button>
+  <button type="button" data-act="factory" title="Die eingebaute Reihenfolge">Werksreihenfolge</button>
+</div>
+</section>
+
+<section class="tab" id="tab-sys" hidden>
+  <p class="lead">Ger&auml;te-Info, Firmware- und Dateisystem-Update. Dieselben Endpunkte wie die
+     eigenst&auml;ndige <a href="/recovery" style="color:var(--link);">Recovery-Seite</a>, die bewusst
+     unver&auml;ndert bleibt: sie ist die Notfall-Oberfl&auml;che und darf nichts von dieser Seite brauchen.</p>
+
+  <div class="card" data-sec="dev">
+    <h2>Ger&auml;t</h2>
+    <div class="kv"><span>Version</span><b id="sVer">&hellip;</b></div>
+    <div class="kv"><span>Dateisystem-Build</span><b id="sFs">&hellip;</b></div>
+    <div class="kv"><span>Laufender Slot</span><b id="sRun">&hellip;</b></div>
+    <div class="kv"><span>Ziel-Slot (OTA)</span><b id="sTgt">&hellip;</b></div>
+    <div class="kv"><span>Laufzeit</span><b id="sUpt">&hellip;</b></div>
+    <div class="kv"><span>Letzter Neustart</span><b id="sRst">&hellip;</b></div>
+    <div class="kv"><span>Freier Speicher</span><b id="sHeap">&hellip;</b></div>
+    <div class="kv"><span>MAC</span><b id="sMac">&hellip;</b></div>
+    <div class="kv"><span>ESP-IDF</span><b id="sIdf">&hellip;</b></div>
+  </div>
+
+  <div class="card" data-sec="fw">
+    <h2>Firmware (deye_display.bin)</h2>
+    <input type="file" id="fwFile" accept=".bin">
+    <div class="bar" id="fwBar"><div></div></div>
+    <button class="primary" id="btnFw">Firmware flashen</button>
+  </div>
+
+  <div class="card" data-sec="fs">
+    <h2>Dateisystem (storage.bin)</h2>
+    <input type="file" id="fsFile" accept=".bin">
+    <div class="bar" id="fsBar"><div></div></div>
+    <button class="primary" id="btnFs">Dateisystem flashen</button>
+  </div>
+
+  <div class="card" data-sec="act">
+    <h2>Aktionen</h2>
+    <div class="formrow" style="margin:0;">
+      <button id="btnRollback">&#8634; Auf vorigen Slot wechseln (Rollback)</button>
+      <button id="btnReboot">Neustart</button>
+    </div>
+  </div>
+
+  <div class="card" data-sec="log"><div id="sysStatus"></div></div>
+
+<div class="secbar">
+  <span class="hint sec-msg"></span>
+  <button type="button" data-act="save" title="Diese Reihenfolge auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst sortiert hat">Als Standard speichern</button>
+  <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Standardreihenfolge zurück">Standardreihenfolge</button>
+  <button type="button" data-act="factory" title="Die eingebaute Reihenfolge">Werksreihenfolge</button>
+</div>
+</section>
+
+<script>@@include:10-system.js@@</script>
+
+<script>@@include:20-zaehler-deye.js@@</script>
+<script>@@include:30-wirkungsgrad.js@@</script>
+
+
+<script>@@include:40-register.js@@</script>
+
+<script>@@include:50-energie.js@@</script>
+
+<script>@@include:60-farbschema.js@@</script>
+<script>@@include:70-karten.js@@</script>
+<script>@@include:80-einstellungen.js@@</script>
+</body></html>

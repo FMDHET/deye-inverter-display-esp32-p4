@@ -143,10 +143,10 @@ Der Deye regelt am eigenen Zähler-Port auf „null am Übergabepunkt". Hängt d
 gemeldet an den Deye  =  echter Netzbezug  −  Sollwert
 ```
 
-Bei Sollwert `−350 W` sieht der Deye also 350 W mehr Einspeisung, als tatsächlich fließt, und regelt seinen Arbeitspunkt so, dass real 350 W eingespeist werden. Der Schieber links am Hauptbildschirm stellt −1000 … +1000 W in 50-W-Schritten ein; der Wert liegt in NVS.
+Beispiel: Am Netz fließen real 0 W, der Sollwert ist `−350 W`. Gemeldet wird `0 − (−350) = +350 W` — der Deye sieht also 350 W **Bezug**, die es nicht gibt, und erhöht seine Abgabe, bis der gemeldete Wert wieder bei null liegt. Real werden dann 350 W eingespeist. Das gilt ohne weitere Eingriffe (Phasenmanipulation aus). Ist ein **Fronius**-Zähler der Regelzähler, meldet die Emulation standardmäßig nur 20 % der Abweichung vom Sollwert (`MB_SLOW_GAIN_DEFAULT_PCT`), weil dessen Wert spät kommt; der Deye landet am selben Punkt, nur in kleineren Schritten ([Wiki → Modbus-TCP](../../wiki/Modbus-TCP)). Der Schieber links am Hauptbildschirm stellt −1000 … +1000 W in 50-W-Schritten ein; der Wert liegt in NVS.
 
 > [!WARNING]
-> Die Emulation ist an einen **frischen** Messwert gekoppelt (`modbus_tcp_grid_w_fresh()`, max. 12 s alt). Ist der Wert alt, meldet die Emulation bewusst **0 W** statt des letzten Werts — sie antwortet weiter, damit der Deye keinen Zählerausfall meldet, gibt ihm aber nichts zu regeln. Ein eingefrorener Messwert in einem laufenden Regelkreis hat hier einmal eine **Einspeisung von 15 kW** ausgelöst. Wer an diesem Pfad etwas ändert, muss diese Kopplung erhalten.
+> Die Emulation ist an einen **frischen** Messwert gekoppelt (`modbus_tcp_grid_w_fresh()`): für die Emulation darf er höchstens **4 s** alt sein (`MB_CTRL_MAX_AGE_MS`), für die SLS-Exportbegrenzung höchstens **12 s** (`MB_GRID_MAX_AGE_MS`). Ist der Wert älter, meldet die Emulation bewusst **0 W** statt des letzten Werts — als Überbrückung: der Deye meldet keinen Zählerausfall und hält, was er gerade tut. Nach standardmäßig **60 s** ohne frischen Wert (`MB_SLAVE_HOLD_DEFAULT_S`, einstellbar unter Mod RTU) **antwortet sie gar nicht mehr**, damit der Deye auf seinen eigenen Stromwandler zurückfällt; dauerhaftes Überbrücken („unbegrenzt") ist eine eigene Einstellung. Ein eingefrorener Messwert in einem laufenden Regelkreis hat hier einmal eine **Einspeisung von 15 kW** ausgelöst. Wer an diesem Pfad etwas ändert, muss diese Kopplung erhalten.
 
 ### Akku-Modus schreiben
 
@@ -201,8 +201,7 @@ Reines ESP-IDF, keine Arduino-Schicht. Die Komponenten (LVGL, Panel- und Touch-T
 make -C test        # Host-Tests, keine Hardware noetig, ein paar Sekunden
 ```
 
-Drei Suiten (über 200 Prüfungen): der Rechenkern des Regelpfads, das
-Passwort-Tor der Web-Schnittstellen und die Akku-Steuerung. Aufbau und Regeln in [`test/README.md`](test/README.md);
+Eine Suite je Baustein — Regelpfad, Akku-Steuerung, Energiemanager, Einstellungen und Sicherung, Passwort-Tor und mehr. Die aktuelle Liste steht in [`test/Makefile`](test/Makefile) (`SUITES`), was jede Suite abdeckt in [`test/README.md`](test/README.md);
 in CI laufen sie bei jedem Push.
 
 ### Über USB (Erstinstallation)
@@ -238,17 +237,21 @@ Zwei HTTP-Server: `:80` für Seiten und Steuerung, `:81` nur für den MJPEG-Stro
 | Endpunkt | Was es tut |
 | --- | --- |
 | `GET /` | **Web-Mirror**: das echte Panelbild als MJPEG (~8 fps, Hardware-JPEG-Encoder, Qualität 80) plus Maus- und Tastatureingabe zurück in LVGL. Inklusive Copy/Paste in Textfelder. |
-| `GET /deye` | **Werkbank** mit vier Tabs: „Zähler & Deye" (Deye-Messwerte mit Wirkungsgrad, Phasenkette vom Eltako bis zum Wechselrichter, Phasenmanipulation, Gerätetabelle), „Modbus-Register" (beliebige Holding-Register lesen (FC03), einzeln schreiben (FC16), Adressbereich als CSV exportieren und importieren), „Fronius-Simulator" (Deye als Erzeuger-Zähler für den Fronius, Seriennummer einstellbar) und „System & Update". |
+| `GET /deye` | **Werkbank** mit Reitern (die Leiste oben auf der Seite ist die maßgebliche Liste, derzeit sechs): „Zähler & Deye" (Deye-Messwerte mit Wirkungsgrad, Phasenkette vom Eltako bis zum Wechselrichter, Phasenmanipulation, Gerätetabelle), „Energie" (Energiemanager), „Einstellungen" (die Geräte-Einstellungen wie am Display), „Modbus-Register" (beliebige Holding-Register lesen (FC03), einzeln schreiben (FC16), Adressbereich als CSV exportieren und importieren), „Modbus-TCP-Simulator" (Deye als Erzeuger-Zähler für den Fronius, Seriennummer einstellbar; Modbus-Bridge) und „System & Update". |
 | `GET /meter` | Umleitung auf `/deye#meter` |
 | `GET /api/live` | Energiewerte, MQTT-/NTP-Status, Zeit als JSON |
 | `GET /api/devices` | Pro-Gerät-Livewerte als JSON |
 | `GET /api/meter` | Zählerkette in einem Poll: gemessene und gesendete Phasenwerte, Sollwert, Manipulation, alle Modbus-TCP-Geräte |
-| `GET /api/meter/manip` | Phasenmanipulation und Netz-Sollwert setzen |
-| `GET /api/meter/src?idx=N` | Netz-Zähler wählen, auf den der Deye regelt (Geräteplatz N, nur Rolle Netz-Zähler) |
-| `GET /api/mbtrace` | Modbus-TCP-Mitschnitt: Zähler je Gerät seit dem Start, letzte Anfragen (`n=`), Belegung der Netzwerk-Sockets; `level=off\|errors\|all` und `dev=0,4\|*` schalten die MQTT-Ausgabe (`<Basis>/mbtrace/…`) |
-| `GET /api/cfg` · `POST /api/cfg/<bereich>` | Geräte-Einstellungen wie am Display lesen bzw. setzen (JSON); Bereiche `dev`, `rtu`, `mqtt`, `ntp`, `disp`, `wg`, `wifi`. Kennwörter und Schlüssel werden nie ausgegeben |
+| `POST /api/meter/manip` | Phasenmanipulation und Netz-Sollwert setzen (Parameter in der Adresse) |
+| `POST /api/meter/src?idx=N` | Netz-Zähler wählen, auf den der Deye regelt (Geräteplatz N, nur Rolle Netz-Zähler) |
+| `GET /api/mbtrace` · `POST /api/mbtrace?level=…` | Modbus-TCP-Mitschnitt: Zähler je Gerät seit dem Start, letzte Anfragen (`n=`), Belegung der Netzwerk-Sockets; mit `POST` schalten `level=off\|errors\|all` und `dev=0,4\|*` die MQTT-Ausgabe (`<Basis>/mbtrace/…`) |
+| `GET /deye/read` · `POST /deye/write` | Holding-Register des Deye lesen bzw. schreiben (`addr=`, `val=`, `n=`) |
+| `GET` · `POST /config` | Einstellungen sichern bzw. zurückspielen ([Wiki → Einstellungen](../../wiki/Einstellungen)) |
+| `GET /api/cfg` · `POST /api/cfg/<bereich>` | Geräte-Einstellungen wie am Display lesen bzw. setzen (JSON); Bereiche `dev`, `rtu`, `mqtt`, `ntp`, `disp`, `wg`, `wifi`. Kennwörter und Schlüssel werden nie ausgegeben. Wer unter `dev` ein vorhandenes Gerät ändert oder löscht (`idx` ≥ 0), schickt dessen `key` und das `dev_rev` der Liste aus `GET /api/cfg` als `key` und `rev` mit; passt eines nicht mehr, wird abgelehnt (`stale: true`) |
+| `GET /api/deye/normal` | Vorschau „Was ändert ‚Normal'?": je Register der Wert im Wechselrichter jetzt und der Wert nach der Rückkehr zu Normal (142, 143, 126–128, 166–177), mit `differs` je Zeile. Liest den Deye (einige Sekunden), schreibt nichts |
 | `GET /api/deye/live` | Was der Wechselrichter selbst misst: PV, AC-Ausgang, Last, Netz und Batterie, dazu die Energiesummen für den Wirkungsgrad (`eff`) — fertig skaliert aus dem Poll-Cache, ohne RS485-Verkehr pro Anfrage |
-| `GET /api/frm` · `GET /api/frm/set` | Fronius-Simulator: Status bzw. ein/aus, Unit-ID und Seriennummer ([Wiki → Fronius-Zähler](../../wiki/Fronius-Zaehler)) |
+| `GET /api/frm` · `POST /api/frm/set` | Fronius-Simulator: Status bzw. ein/aus, Unit-ID und Seriennummer ([Wiki → Fronius-Zähler](../../wiki/Fronius-Zaehler)) |
+| `GET /api/gw` · `POST /api/gw/set` · `GET /api/gw/test` | Modbus-Bridge: Status, Einstellungen, Testabfrage |
 | `POST /api/deye/eff/reset` | Wirkungsgrad-Statistik (Entladen und Laden) zurücksetzen; der Langzeitwert bleibt |
 | `GET /api/deye/eff/curve` | Wirkungsgrad nach Leistung (29 Stufen je Richtung, Leerlauf) und Stand des Leistungsdurchlaufs ([Wiki → Deye-Steuerung](../../wiki/Deye-Steuerung#wirkungsgrad-nach-leistung)) |
 | `POST /api/deye/eff/curve?cmd=…` | `sweep` startet den Leistungsdurchlauf, `stop` bricht ihn ab, `reset` leert die Kurve |
@@ -259,6 +262,8 @@ Zwei HTTP-Server: `:80` für Seiten und Steuerung, `:81` nur für den MJPEG-Stro
 | `POST /ota/reboot` · `POST /ota/rollback` | Neustart bzw. Slot-Rückrollung |
 | `GET /recovery` | Notfallseite mit Upload-Feldern und Rollback |
 | `GET /scan` · `POST /connect` | WLAN-Suche und -Verbindung (Captive Portal) |
+
+Was etwas **ändert**, wird mit `POST` aufgerufen. Die früheren `GET`-Aufrufe von `/deye/write`, `/api/meter/manip`, `/api/meter/src`, `/api/mbtrace?level=…`, `/api/frm/set` und `/api/gw/set` funktionieren in dieser Version noch, sind aber abgekündigt und hinterlassen eine Warnung im Log. **Ab Version 1.1.0 werden sie abgelehnt.** Skripte und Automationen bis dahin auf `POST` umstellen, die Parameter bleiben in der Adresse ([Wiki → Web-Mirror](../../wiki/Web-Mirror#ändern-nur-noch-mit-post)).
 
 > [!CAUTION]
 > Ab Werk ist keiner dieser Endpunkte geschützt. Am Gerät lässt sich ein Passwort für alles setzen, was etwas **ändert** ([Wiki → Einstellungen](../../wiki/Einstellungen)) — das ist ein Schutz gegen Versehen im Heimnetz, keine Verschlüsselung. Das Gerät gehört in ein vertrauenswürdiges Netz, nicht ins offene Internet. Für Fernzugriff ist der eingebaute WireGuard-Client gedacht.
@@ -342,7 +347,7 @@ Dieses Projekt **schreibt in einen Wechselrichter**, der an einer Netzanlage mit
 * Arbeiten an Netzanschluss, Zähler und RS485-Verkabelung gehören in fachkundige Hände; die einschlägigen Vorschriften und die Vorgaben des Netzbetreibers gelten unverändert.
 * Die Registerbelegungen sind an einem konkreten Deye SG04LP3 ermittelt und können sich mit Firmware-Version oder Modell unterscheiden. Vor dem Schreiben prüfen — dafür ist das Werkzeug unter `/deye` da.
 * Der SLS-Schutz ist eine Software-Hilfe, kein Ersatz für die Schutzeinrichtungen der Anlage.
-* Es gibt keine Zugriffskontrolle auf den Web-Endpunkten. Betrieb nur im vertrauenswürdigen Netz.
+* **Zugriff im Auslieferungszustand offen:** Ohne weiteres Zutun darf jeder im selben Netz lesen **und** ändern. Das ist für den Betrieb im eigenen, vertrauenswürdigen LAN so gewollt. Optional lässt sich **am Display** unter Einstellungen → System ein **Web-Passwort** setzen (HTTP Basic, `main/webauth.c`). Es schützt dann alles, was etwas ändert oder Geheimnisse preisgibt: Firmware- und Dateisystem-Update, Neustart und Rollback (`POST /ota…`), Coredump, Register schreiben (`/deye/write`), Sollwert, Phasenmanipulation und Regelzähler (`/api/meter/manip`, `/api/meter/src`), Simulator und Bridge (`/api/frm/set`, `/api/gw/set`, `/api/gw/test`), alle `POST /api/…` (Einstellungen, Energiemanager, Wirkungsgrad), die Fernbedienung über den Web-Spiegel (`/touch`, `/key`, `/paste`), das Log (`/log`) und die Sicherung (`/config`). Anzeigeseiten und Messwerte bleiben auch mit Passwort lesbar. HTTP Basic über unverschlüsseltes HTTP hält Versehen und Mitbewohner fern, keinen Angreifer mit Netzwerkmitschnitt — was von außen erreichbar sein soll, gehört hinter den WireGuard-Tunnel. Details: [Wiki → Einstellungen](../../wiki/Einstellungen).
 
 Nutzung auf eigenes Risiko und eigene Verantwortung.
 
@@ -368,3 +373,11 @@ Dieses README ist die Kurzfassung für Leute, die mit Mikrocontrollern und PV-An
 | **Verstehen** | [Modbus-TCP](../../wiki/Modbus-TCP) · [Modbus-RTU](../../wiki/Modbus-RTU) · [Modbus-Brücke](../../wiki/Modbus-Bridge) · [Architektur](../../wiki/Architektur) |
 | **Benutzen** | [Deye-Steuerung](../../wiki/Deye-Steuerung) · [Fronius-Zähler](../../wiki/Fronius-Zaehler) · [MQTT und Home Assistant](../../wiki/MQTT-und-Home-Assistant) · [Web-Mirror](../../wiki/Web-Mirror) · [Zeit und VPN](../../wiki/Zeit-und-VPN) · [Updates über WLAN](../../wiki/OTA-und-Recovery) |
 | **Wenn es klemmt** | [Fehlersuche](../../wiki/Fehlersuche) |
+
+## Quellen der Weboberfläche
+
+Die Seite `/deye` liegt in `main/web/deye/`: `index.html` als Gerüst, `style.css` und je eine `.js`-Datei pro Bereich. Beim Bau setzt `scripts/web_build.py` sie unverändert zu einer Datei zusammen (`build/esp-idf/main/deye.html`), die in die Firmware eingebettet wird. Eine `main/deye.html` gibt es nicht mehr.
+
+## Einen vergangenen Tag durchspielen
+
+`tools/replay/` rechnet einen Tag aus dem CSV-Export des Geräts mit dem Planer der Firmware für zwei Einstellungen durch. Anleitung in `tools/replay/README.md`.

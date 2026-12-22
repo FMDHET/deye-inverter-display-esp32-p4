@@ -8,6 +8,10 @@ Das Zahnrad oben rechts öffnet die Einstellungen. Links stehen acht Reiter, obe
 
 Verbindungsstatus, Netzsuche und die Liste der gespeicherten Netze. Ausführlich erklärt unter [WLAN und Ersteinrichtung](WLAN-und-Captive-Portal#einrichtung-direkt-am-gerät).
 
+Speichern und Löschen melden ihr Ergebnis. Lässt sich ein Netz nicht speichern (Liste voll oder Speicherfehler), versucht das Gerät die Verbindung trotzdem und schreibt für 20 Sekunden „Netz NICHT gespeichert" in die Statuszeile. Lässt sich ein Netz nicht löschen, bleibt es in der Liste stehen und die Statuszeile sagt es — die Liste zeigt immer, was wirklich gespeichert ist. Die Weboberfläche und das Anmeldeportal melden dasselbe.
+
+Ein gelöschtes Netz bleibt gelöscht. Geräte aus der Zeit mit nur einem WLAN hatten ihren alten Einzeleintrag behalten; war die Liste leer, wurde er beim nächsten Start wieder übernommen — das zuletzt gelöschte Netz tauchte samt Passwort wieder auf. Jetzt wird der Alteintrag nach der Übernahme entfernt, und das Löschen des letzten Netzes nimmt ihn mit.
+
 ## Display
 
 | Einstellung | Was sie macht |
@@ -36,6 +40,22 @@ Hier steht die Liste der Geräte, die über das Netzwerk abgefragt werden. „+ 
 | **Regelt Deye** | Nur für Geräte mit der Rolle „Zähler am Netzübergabepunkt". Sind zwei Netz-Zähler angelegt (etwa der Eltako und der Fronius Smart Meter), bestimmt dieser Schalter, auf welchen der Deye regelt. Einschalten nimmt ihn allen anderen Geräten weg. Ist er nirgends an, regelt der erste Netz-Zähler der Liste. In der Liste steht „[regelt]" hinter dem Gerät. Dasselbe geht im Web unter „Zähler & Deye" → „Der Deye regelt auf". Mehr dazu in [Modbus-TCP](Modbus-TCP#zwei-netz-zähler-welcher-regelt). |
 
 Oben steht eine laufende Zeile mit Verbindungszählern und aktuellen Werten — praktisch, um sofort zu sehen, ob ein neu angelegtes Gerät antwortet.
+
+**Hersteller und Geräte-Typ müssen zusammenpassen.** Nicht jeder Treiber liefert jeden Typ, deshalb lehnen Display und Web unpassende Paare beim Speichern ab:
+
+| Hersteller | erlaubte Geräte-Typen |
+| --- | --- |
+| Fronius | Zähler am Netzübergabepunkt, Zähler vor dem Wechselrichter, Wechselrichter, Batterie |
+| Deye | Wechselrichter, Batterie — **kein Zähler**: der Deye-Treiber liefert keinen Netzwert, ein „Deye als Netzzähler" bliebe für die Regelung stumm |
+| Eltako | die drei Zähler-Typen (Netzübergabepunkt, vor dem Wechselrichter, vor dem Deye-WR) |
+
+**Gleichzeitig am Display und im Web bearbeiten.** Die Liste am Display ist eine Kopie der gespeicherten. Sie wird beim Öffnen der Einstellungen, beim Wechsel auf diesen Reiter und vor dem Öffnen eines Geräts neu geladen. Hat inzwischen jemand im Web etwas gespeichert (ein Gerät geändert, einen anderen Regelzähler gewählt), wird am Display **nichts** gespeichert: der Dialog schließt sich, die Liste zeigt den aktuellen Stand, und darunter steht der Hinweis. Früher schrieb das Display in diesem Fall seine alte Kopie zurück und drehte damit zum Beispiel die Zählerwahl aus dem Web um. Unter der Liste steht jetzt auch, ob das letzte Speichern oder Löschen gelungen ist.
+
+**Zwei Browser, eine Liste.** Auch die Weboberfläche nennt ein Gerät über seinen Platz in der Liste. Zeigen zwei Browser „Netz, Ost, West" und der erste löscht „Netz", stünde im zweiten an Platz 1 weiter „Ost", auf dem Gerät dort aber inzwischen „West". Deshalb liefert `GET /api/cfg` zu jedem Gerät einen Fingerabdruck (`key`) und einen für die ganze Liste (`dev_rev`). Beim Ändern oder Löschen schickt die Seite beide mit (`key`, `rev`). Passt einer nicht mehr zum gespeicherten Stand, ändert das Display **nichts** und antwortet „Die Geräteliste wurde inzwischen geändert … bitte neu laden" (`stale: true`); die Seite schließt den Dialog und lädt die Liste neu. Damit bleibt auch die Zuordnung der PV-Felder beim richtigen Gerät. Wer `POST /api/cfg/dev` aus eigenen Skripten mit `idx` ≥ 0 aufruft, muss `key` und `rev` aus der letzten Abfrage mitgeben; ein neues Gerät (`idx` −1) braucht beides nicht.
+
+**Der Regelzähler wechselt nicht nebenbei.** Würde ein Speichern oder Löschen den Zähler ändern, auf den der Deye regelt (ein anderer übernimmt, keiner bleibt übrig, oder IP, Slave-ID, Hersteller oder Vorzeichen des aktiven Zählers ändern sich), nennt der Dialog das in der Titelzeile und speichert erst beim zweiten Antippen.
+
+**Löschen und die PV-Felder des Energiemanagers.** Ein PV-Feld merkt sich sein Messgerät über den **Platz in dieser Liste**. Beim Löschen rücken die folgenden Geräte auf. Display und Web stellen deshalb im selben Schritt alle PV-Felder um: Felder am gelöschten Gerät stehen danach auf „keine Messung", Felder an späteren Geräten zeigen weiter auf **ihr** Gerät. Weil sich dabei die Platznummer ändert, beginnt der Korrekturfaktor der betroffenen Felder wieder bei 1,0 ([Energiemanager](Energiemanager#pv-prognose-und-kalibrierung)). Lässt sich die Geräteliste nicht speichern, wird die Umstellung zurückgenommen.
 
 ## Mod RTU — die Zweidrahtleitungen
 
@@ -93,9 +113,12 @@ Diese Grenze bremst die Zwangsentladung, damit dein Hausanschluss nicht überlas
 | Firmware- und Dateisystem-Update, Neustart, Rückfall (`/ota…`) | alle Anzeigeseiten und Messwerte (`/deye`, `/api/live`, `/api/meter`, `/api/deye/live`) |
 | Register schreiben (`/deye/write`) | Register lesen (`/deye/read`) |
 | Sollwert und Phasenmanipulation (`/api/meter/manip`), Regelzähler (`/api/meter/src`) | `GET /ota` (Version, Speicher, Neustartgrund) |
+| Fronius-Simulator und Modbus-Bridge einstellen (`/api/frm/set`, `/api/gw/set`), Mitschnitt umschalten (`/api/mbtrace?level=…`) | deren Status (`/api/frm`, `/api/gw`, `/api/mbtrace`) |
 | Fernbedienung über den Web-Spiegel (`/touch`, `/key`, `/paste`) | das Spiegelbild selbst |
 | Log (`/log`) und Sicherung (`/config`) | |
 | Wirkungsgrad-Statistik zurücksetzen (`/api/deye/eff/reset`) | |
+
+Was etwas ändert, wird mit `POST` aufgerufen; die alten `GET`-Aufrufe funktionieren in dieser Version noch und sind abgekündigt ([Web-Mirror](Web-Mirror#ändern-nur-noch-mit-post)). Das Web-Passwort darf höchstens 31 Byte lang sein.
 
 Leeres Feld = kein Schutz, genau wie vor dieser Funktion. Gesetzt wird das Passwort **nur hier am Gerät** — vor dem Display zu stehen ist der einzige Nachweis, den das Netzwerk nicht fälschen kann. Der Haken auf der Tastatur speichert.
 
@@ -116,7 +139,7 @@ curl -u :meinPasswort -X POST --data-binary @build/deye_display.bin http://<ip>/
 | „unter 8 Zeichen — das Notfall-WLAN wäre OFFEN" | WPA2 kennt keinen kürzeren Schlüssel, das Gerät macht daraus ein offenes Netz |
 | „eigenes Passwort gesetzt" | in Ordnung |
 
-Wirksam wird es, wenn das Notfall-WLAN das nächste Mal aufgeht — ein laufender Zugangspunkt wird nicht mitten im Betrieb umgestellt.
+Wirksam wird es, wenn das Notfall-WLAN das nächste Mal aufgeht — ein laufender Zugangspunkt wird nicht mitten im Betrieb umgestellt. Erlaubt sind 8 bis 63 **Byte** (ein Umlaut zählt doppelt); dieselbe Grenze gilt jetzt überall, auch in der Sicherung.
 
 **Einstellungen sichern** — `GET /config` liefert alles, was du je eingestellt hast, als eine JSON-Datei: WLAN-Netze samt Passwörtern, MQTT-Zugang, Geräteliste, Zähler-Einstellungen und den **privaten WireGuard-Schlüssel**. Genau der ist der Grund für diese Funktion: er steht nirgendwo sonst, und ein gelöschtes NVS bedeutet, den Tunnel auf beiden Seiten neu einzurichten.
 
@@ -125,6 +148,24 @@ curl -u :meinPasswort http://<ip>/config -o deye-display-config.json     # siche
 curl -u :meinPasswort -X POST --data-binary @deye-display-config.json      http://<ip>/config                                                  # zurueckspielen
 curl -u :meinPasswort -X POST http://<ip>/ota/reboot                     # wirksam werden
 ```
+
+Was die Sicherung zusichert (nach Build 432):
+
+* **Sie enthält, was im Gerät steht.** Passwörter mit Anführungszeichen, Rückstrich oder Umlauten werden korrekt als JSON kodiert, und das Passwort des Notfall-WLANs passt in voller Länge hinein (früher gingen 32 bis 63 Zeichen verloren und es stand stattdessen das Werkspasswort in der Datei). Lässt sich eine gespeicherte Einstellung nicht lesen, gibt es **keine** Datei, sondern HTTP 500 mit dem Grund — nie einen Ersatzwert.
+* **Zurückspielen ist alles oder nichts, was die Prüfung angeht.** Erst wird die ganze Datei geprüft: `device` muss `deye-display` sein, `format` muss `1` sein, jeder Wert in `scalars` muss Typ und Bereich einhalten, jeder Block in `blobs` muss sich dekodieren lassen und die richtige Länge haben. Stimmt irgendetwas nicht, antwortet das Gerät mit HTTP 400 und `{"ok":false,"error":"<Bereich>: <Grund>"}` und hat **nichts** geändert. Früher waren die ersten Werte dann schon geschrieben.
+* **Die Antwort sagt je Bereich, was geschah.** `areas` nennt für jeden Bereich `applied` (übernommen), `absent` (stand nicht in der Datei, bleibt wie es war) oder `failed` (stand gültig in der Datei, ließ sich aber nicht speichern). Dazu die Summen `applied`, `absent`, `failed`; `skipped` (= `absent` + `failed`) gibt es weiter für ältere Skripte. Bei `failed` > 0 ist `ok` `false` und der Status HTTP 500.
+* **Ein bekannter Zielkonflikt wird vorher gemeldet.** Läuft am Deye ein Zwangsbetrieb oder steht seine Rücknahme noch aus, ist das Steuerziel (Bus und Adresse) gesperrt. Eine Sicherung, deren `mb_rtu`-Block dieses Ziel ändern würde, wird als Ganzes abgelehnt (HTTP 400, `"error":"mb_rtu: wuerde Steuerbus oder Adresse des Deye aendern …"`), **bevor** irgendetwas geschrieben ist. Früher fiel das erst beim Schreiben dieses Blocks auf — Geräteliste und WLAN-Liste der Sicherung waren dann schon übernommen, die RTU-Einstellung nicht. Beginnt der Zwangsbetrieb erst *während* des Imports, bleibt es beim Bericht je Bereich (`mb_rtu`: `failed`).
+* **Die Kartenreihenfolge aller Reiter ist dabei.** Neben `sec_order` (Reiter „Zähler & Deye") stehen `sec_order_em`, `sec_order_cfg`, `sec_order_regs`, `sec_order_frm`, `sec_order_sys` und `sec_order_emtiles` (die Energie-Kacheln) in `scalars`. Leer heißt „eingebaute Reihenfolge". Fehlen sie in einer älteren Sicherung, bleibt die Reihenfolge des Geräts unberührt.
+* **Keine Sicherung aus Werkswerten.** Ist der Einstellungsspeicher beim Start nicht lesbar (siehe [Fehlersuche](Fehlersuche#der-einstellungsspeicher-ist-nicht-lesbar)), gibt es weder Export noch Import — eine Datei aus lauter Ersatzwerten sähe aus wie eine Sicherung und wirkte beim Zurückspielen wie ein Werksreset.
+* **Zugangsdaten stehen nie im Protokoll.** Fehlermeldungen und Log nennen nur den Bereich.
+
+```json
+{"ok":true,"applied":15,"absent":2,"failed":0,"skipped":2,
+ "areas":{"brightness":"applied","ap_psk":"applied","web_pw":"applied","mb_devices":"applied","wg":"absent","em":"applied"},
+ "note":"Neustart noetig (POST /ota/reboot)"}
+```
+
+(Im Beispiel gekürzt; `areas` führt immer alle 23 Bereiche auf.)
 
 Die Datei enthält Passwörter im Klartext — entsprechend aufbewahren. Zurückgespielt wird nur, was auch hineingehört: eine Datei ohne `"device": "deye-display"` wird abgelehnt, und ein Datenblock mit unerwarteter Länge (etwa aus einer neueren Firmware) wird übersprungen statt halb angewendet. Die Antwort sagt, wie viele Felder übernommen und wie viele übersprungen wurden.
 

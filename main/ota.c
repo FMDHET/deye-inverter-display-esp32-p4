@@ -9,6 +9,9 @@
 #include "webauth.h"
 #include "fronius_storage.h"
 #include "https_get.h"
+#include "energy_mgr.h"
+#include "nvs_store.h"
+#include "ota_probation.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
@@ -266,7 +269,37 @@ static esp_err_t coredump_handler(httpd_req_t *req)
 
 /* Off the 7 kB httpd stack (single task, handlers never overlap): this was
  * the deepest handler left after the em_* fixes of 2026-12-03. */
-static EXT_RAM_BSS_ATTR char s_info_json[1024];
+static EXT_RAM_BSS_ATTR char s_info_json[1536];
+
+/* Local start failures of this boot (ota_note_start_failure), comma separated
+ * fixed names -- nothing that needs JSON escaping. Decides the probation of a
+ * freshly installed image, see confirm_timer_cb. */
+static char s_start_fail[128];
+static bool s_probation_failed;
+/* The last attempt to confirm the running image failed (0 = none did). */
+static esp_err_t s_confirm_err;
+/* The running image was confirmed through POST /ota/repair in this boot:
+ * the automatic return was given up on the operator's order. */
+static bool s_repair_confirmed;
+
+/* The facts the start check and the upload path decide on (ota_probation.h). */
+static void prob_inputs(ota_prob_in_t *in)
+{
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    esp_ota_img_states_t   state;
+    wifi_mgr_status_t      st;
+    wifi_mgr_get_status(&st);
+    memset(in, 0, sizeof(*in));
+    in->pending    = run && esp_ota_get_state_partition(run, &state) == ESP_OK &&
+                     state == ESP_OTA_IMG_PENDING_VERIFY;
+    in->up_s       = esp_timer_get_time() / 1000000;
+    in->reachable  = (st.state == WIFI_MGR_STA_CONNECTED && st.sta_ip[0]) || st.ap_active;
+    in->start_fail = s_start_fail[0] != '\0';
+    in->em_created = em_mgr_started(0);
+    in->em_round   = em_mgr_started(2);
+    uint32_t age   = em_mgr_round_age_s();         /* UINT32_MAX = never */
+    in->em_round_age_s = age > (uint32_t)INT32_MAX ? INT32_MAX : (int)age;
+}
 
 static esp_err_t ota_info_handler(httpd_req_t *req)
 {
@@ -277,6 +310,8 @@ static esp_err_t ota_info_handler(httpd_req_t *req)
     bool other_ok = next && esp_ota_get_partition_description(next, &other_desc) == ESP_OK;
     wifi_mgr_status_t st;
     wifi_mgr_get_status(&st);
+    ota_prob_in_t pin;
+    prob_inputs(&pin);
 
     /* heap_min is the low-water mark since boot: an upload that dies from
      * memory pressure in the network stack shows up here even though the value
@@ -292,7 +327,10 @@ static esp_err_t ota_info_handler(httpd_req_t *req)
              "\"target_slot\":\"%s\",\"other_state\":\"%s\",\"other_version\":\"%s\","
              "\"idf\":\"%s\",\"mac\":\"%s\",\"uptime\":%lld,"
              "\"reset\":\"%s\",\"heap\":%u,\"heap_min\":%u,"
-             "\"dma\":%u,\"dma_max\":%u,\"dma_min\":%u,\"auth\":%d,",
+             "\"dma\":%u,\"dma_max\":%u,\"dma_min\":%u,\"auth\":%d,"
+             "\"start_fail\":\"%s\",\"probation_failed\":%s,"
+             "\"on_probation\":%s,\"confirm_err\":\"%s\",\"repair_confirmed\":%s,"
+             "\"wifi_start\":\"%s\",\"nvs\":\"%s\",\"nvs_reason\":\"%s\",",
              DEYE_BUILD_VERSION_FULL, DEYE_BUILD_NUMBER, assets_fs_build_number(),
              run ? run->label : "?", ota_state_name(run),
              next ? next->label : "?", ota_state_name(next),
@@ -305,7 +343,13 @@ static esp_err_t ota_info_handler(httpd_req_t *req)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
-             web_auth_enabled() ? 1 : 0);
+             web_auth_enabled() ? 1 : 0,
+             s_start_fail, s_probation_failed ? "true" : "false",
+             pin.pending ? "true" : "false",
+             s_confirm_err != ESP_OK ? esp_err_to_name(s_confirm_err) : "",
+             s_repair_confirmed ? "true" : "false",
+             wifi_mgr_start_name(wifi_mgr_start_result()),
+             nvs_store_degraded() ? "degraded" : "ok", nvs_store_degraded_reason());
     if (o < 0) o = 0;
     if ((size_t)o >= sizeof(s_info_json)) o = (int)sizeof(s_info_json) - 1;
     o = coredump_json(json, sizeof(s_info_json), o);
@@ -317,8 +361,23 @@ static esp_err_t ota_info_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, json);
 }
 
-/* POST /ota -> raw firmware image in the body; flash inactive slot + reboot. */
-static esp_err_t ota_post_upload(httpd_req_t *req)
+/* The answer to an upload that is not accepted because of the state of the
+ * RUNNING image. Nothing has been written at this point. 409, and the text
+ * is what the pages show, so it says what to do instead. */
+static esp_err_t ota_refuse(httpd_req_t *req, const char *msg)
+{
+    ESP_LOGW(TAG, "OTA refused: %s", msg);
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_sendstr(req, msg);
+    return ESP_FAIL;                    /* the rest of the body is not read */
+}
+
+/* POST /ota        -> raw firmware image in the body; flash inactive slot + reboot.
+ * POST /ota/repair -> the same, as the explicit repair of a firmware that is
+ *                     still unconfirmed (repair = true), see ota_probation.h. */
+static esp_err_t ota_upload(httpd_req_t *req, bool repair)
 {
     if (!web_auth_ok(req)) return ESP_OK;     /* 401 already sent */
 
@@ -367,11 +426,57 @@ static esp_err_t ota_post_upload(httpd_req_t *req)
     }
 
     /* A running image still on probation (see ota_arm_confirm) blocks
-     * esp_ota_begin with ESP_ERR_OTA_ROLLBACK_INVALID_STATE. But an OTA
-     * request arriving here IS the proof the probation waits for -- the
-     * device is reachable and can be reflashed -- so confirm now. Without
-     * this, a second update within the first minute after a reboot failed. */
-    ota_mark_app_valid();
+     * esp_ota_begin with ESP_ERR_OTA_ROLLBACK_INVALID_STATE, so it has to be
+     * confirmed BEFORE the first byte of the next one is stored -- which
+     * also means before anyone knows whether that upload will complete. An
+     * OTA request arriving here proves the device is reachable, nothing
+     * more. So the ordinary update confirms only an image whose local start
+     * is in order; one with a start failure on record stays unconfirmed (the
+     * previous firmware returns at the next restart, whatever happens to
+     * this request) unless the operator asked for the repair by name. */
+    ota_prob_in_t pin;
+    prob_inputs(&pin);
+    switch (ota_upload_decide(&pin, repair)) {
+    case OTA_UPL_GO:
+        break;
+    case OTA_UPL_REFUSE_WAIT:
+        free(buf);
+        return ota_refuse(req,
+            "Die laufende Firmware ist noch in ihrer Startpr\xc3\xbc""fung und nicht best\xc3\xa4tigt. "
+            "Bitte in etwa einer Minute noch einmal senden. Nichts wurde geschrieben.\n");
+    case OTA_UPL_REFUSE_FAILED: {
+        static char why[640];   /* static: off the httpd stack; one upload at a time */
+        snprintf(why, sizeof(why),
+            "Die laufende Firmware hat ihre Startpr\xc3\xbc""fung nicht bestanden (%s) und ist nicht "
+            "best\xc3\xa4tigt: beim n\xc3\xa4""chsten Neustart kehrt von selbst die vorige Version zur\xc3\xbc""ck. "
+            "Ein gew\xc3\xb6hnliches Update w\xc3\xbcrde diese R\xc3\xbc""ckkehr aufheben und wird deshalb "
+            "nicht angenommen; nichts wurde geschrieben. Entweder zur vorigen Version wechseln "
+            "(POST /ota/rollback) oder den Reparatur-Upload nehmen (Seite /recovery, POST /ota/repair) "
+            "-- der gibt die automatische R\xc3\xbc""ckkehr ausdr\xc3\xbc""cklich auf.\n",
+            s_start_fail[0] ? s_start_fail : "energy_mgr");
+        free(buf);
+        return ota_refuse(req, why);
+    }
+    case OTA_UPL_REPAIR_GO:
+        ESP_LOGE(TAG, "REPAIR upload: confirming the running image although its start check "
+                      "has not passed (start_fail='%s') -- the automatic return to the previous "
+                      "firmware is given up on the operator's order", s_start_fail);
+        /* fall through */
+    case OTA_UPL_CONFIRM_GO: {
+        esp_err_t cerr = ota_mark_app_valid();
+        if (cerr != ESP_OK) {
+            /* Not confirmed = esp_ota_begin would refuse anyway. Say why,
+             * and leave everything as it is. */
+            char why[160];
+            snprintf(why, sizeof(why), "Best\xc3\xa4tigen der laufenden Firmware fehlgeschlagen (%s) "
+                     "-- Upload nicht begonnen, nichts wurde geschrieben.\n", esp_err_to_name(cerr));
+            free(buf);
+            return ota_refuse(req, why);
+        }
+        if (repair) s_repair_confirmed = true;
+        break;
+    }
+    }
 
     ota_freeze_ui();                    /* no display flicker during the flash */
 
@@ -522,8 +627,16 @@ static esp_err_t ota_fs_upload(httpd_req_t *req)
      * GET /ota reported the stale fs_build until the next boot ("applies on
      * next boot"), and any internal SPIFFS write would have landed on top of
      * the fresh image. Unmount, rewrite, mount again -- fs_build is then
-     * correct immediately. */
-    assets_fs_unmount();
+     * correct immediately. A failed unmount stops here, BEFORE the first
+     * sector is erased: the old image is still intact and still mounted. */
+    if (assets_fs_unmount() != ESP_OK) {
+        ESP_LOGE(TAG, "FS OTA refused: unmount failed, nothing erased");
+        free(buf);
+        ota_thaw_ui();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "unmount failed, filesystem unchanged");
+        return ESP_FAIL;
+    }
 
     /* Erase sector by sector right before each write instead of the whole
      * 1 MB up front: shorter blackout before the first byte arrives, and the
@@ -549,13 +662,18 @@ static esp_err_t ota_fs_upload(httpd_req_t *req)
      * pages from the previous image survive behind it. */
     if ((uint32_t)written < fs->size) {
         uint32_t from = (written + OTA_RECV_CHUNK - 1) & ~(OTA_RECV_CHUNK - 1);
-        if (from < fs->size) esp_partition_erase_range(fs, from, fs->size - from);
+        if (from < fs->size &&
+            esp_partition_erase_range(fs, from, fs->size - from) != ESP_OK)
+            return fs_fail(req, buf, "erase of the rest behind the image");
     }
     free(buf);
-    assets_fs_mount();
+    esp_err_t merr = assets_fs_mount();
     ota_thaw_ui();                       /* FS OTA does not reboot -> resume UI */
 
-    int fs_build = assets_fs_build_number();
+    /* Written is not the same as usable: only an image that mounts and whose
+     * build.txt can be read counts. "FS OK, build #-1 mounted" used to be a
+     * possible answer. */
+    int fs_build = merr == ESP_OK ? assets_fs_build_number() : -1;
     /* The badge in the corner was set once at boot from the OLD image, so
      * after an FS update it kept claiming a mismatch that no longer existed
      * -- the screen asserting something untrue, which is exactly what the
@@ -563,6 +681,14 @@ static esp_err_t ota_fs_upload(httpd_req_t *req)
     if (app_lvgl_lock(200)) {
         ui_flow_set_fs_build(fs_build);
         app_lvgl_unlock();
+    }
+    if (merr != ESP_OK || fs_build < 0) {
+        const char *why = merr != ESP_OK ? "image written, but it does not mount"
+                                         : "image written and mounted, but build.txt is not readable";
+        ESP_LOGE(TAG, "FS OTA failed: %s", why);
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, why);
+        return ESP_FAIL;
     }
     ESP_LOGW(TAG, "FS OTA done (%d bytes) -- fs_build now #%d", written, fs_build);
     char msg[64];
@@ -611,7 +737,10 @@ static esp_err_t with_https_paused(httpd_req_t *req, esp_err_t (*upload)(httpd_r
     if (paused) https_resume();
     return r;
 }
+static esp_err_t ota_post_upload(httpd_req_t *req)   { return ota_upload(req, false); }
+static esp_err_t ota_repair_upload(httpd_req_t *req) { return ota_upload(req, true); }
 static esp_err_t ota_post_handler(httpd_req_t *req) { return with_https_paused(req, ota_post_upload); }
+static esp_err_t ota_repair_handler(httpd_req_t *req) { return with_https_paused(req, ota_repair_upload); }
 static esp_err_t ota_fs_handler(httpd_req_t *req)   { return with_https_paused(req, ota_fs_upload); }
 
 /* POST /ota/reboot -> just restart. */
@@ -636,9 +765,10 @@ static esp_err_t ota_rollback_handler(httpd_req_t *req)
     /* Firmware from before the BYD's forced modes puts back the block bits
      * but not InWRte: a forced charge/discharge would stay in the Fronius. */
     if (!fronius_storage_rollback_safe()) {
-        ESP_LOGW(TAG, "rollback refused: BYD forced mode not yet put back");
+        ESP_LOGW(TAG, "rollback refused: BYD forced mode not yet put back, or a device swap is open");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "BYD-Zwangsbetrieb erst beenden (Fronius-Karte), dann erneut versuchen");
+                            "BYD-Zwangsbetrieb erst beenden bzw. offene R\xc3\xbccknahme nach Ger\xc3\xa4tewechsel "
+                            "entscheiden (Fronius-Karte), dann erneut versuchen");
         return ESP_FAIL;
     }
 
@@ -700,21 +830,33 @@ static esp_err_t recovery_page_handler(httpd_req_t *req)
  * without physical access, which is the whole point. Demanding more (STA
  * associated, MQTT connected, Deye responding) would make a router outage or an
  * unplugged RS485 line look like a broken firmware and revert a good one. */
-void ota_mark_app_valid(void)
+esp_err_t ota_mark_app_valid(void)
 {
     const esp_partition_t *run = esp_ota_get_running_partition();
     esp_ota_img_states_t   state;
 
-    if (!run || esp_ota_get_state_partition(run, &state) != ESP_OK) return;
-    if (state != ESP_OTA_IMG_PENDING_VERIFY) return;   /* nothing to confirm */
+    if (!run || esp_ota_get_state_partition(run, &state) != ESP_OK) return ESP_OK;
+    if (state != ESP_OTA_IMG_PENDING_VERIFY) return ESP_OK;   /* nothing to confirm */
 
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    /* The return value alone is not trusted: what counts is what the
+     * bootloader will read. Still PENDING_VERIFY = not confirmed. */
+    if (err == ESP_OK &&
+        (esp_ota_get_state_partition(run, &state) != ESP_OK || state == ESP_OTA_IMG_PENDING_VERIFY))
+        err = ESP_FAIL;
     if (err == ESP_OK) {
+        if (s_confirm_err != ESP_OK) ESP_LOGW(TAG, "confirmation went through after earlier failure");
+        s_confirm_err = ESP_OK;
         ESP_LOGW(TAG, "image on '%s' confirmed -- rollback cancelled", run->label);
     } else {
-        ESP_LOGE(TAG, "mark_app_valid failed: %s -- this boot may be reverted",
-                 esp_err_to_name(err));
+        /* Callers must NOT treat this as confirmed: the previous firmware
+         * returns at the next restart until an attempt succeeds. */
+        if (s_confirm_err != err)
+            ESP_LOGE(TAG, "mark_app_valid failed: %s -- image still UNCONFIRMED, "
+                          "it is reverted at the next restart", esp_err_to_name(err));
+        s_confirm_err = err;
     }
+    return err;
 }
 
 /* Probation timer. ota_mark_app_valid() used to be called straight after
@@ -726,32 +868,79 @@ void ota_mark_app_valid(void)
  * fallback is up -- the AP comes after 20 s without STA, so a router outage
  * still confirms a good build). Whatever happens, confirm after ten minutes:
  * a UI-only device is still rescuable over USB, and never confirming would
- * revert a good image at the next power cut. */
-#define OTA_CONFIRM_MIN_S    60
-#define OTA_CONFIRM_MAX_S   600
+ * revert a good image at the next power cut.
+ *
+ * Time and WiFi alone were too generous, though: a build whose control tasks
+ * never started (no memory for the energy manager's mutex or task, the RS485
+ * buses, the HTTP server that carries /ota) answered on the network and was
+ * confirmed as working. So the LOCAL start results count as well:
+ *  - what app_main reports through ota_note_start_failure(), and
+ *  - the energy manager task having been round its loop at least once.
+ * Local facts only. A silent inverter, an unplugged RS485 line, no time
+ * server, no prices, no MQTT broker are none of this firmware's doing and
+ * never fail the probation. */
+/* OTA_CONFIRM_MIN_S / OTA_CONFIRM_MAX_S and the decision: ota_probation.h */
 #define OTA_CONFIRM_TICK_MS 5000
 static esp_timer_handle_t s_confirm_timer;
+static bool               s_revert_started;
+
+void ota_note_start_failure(const char *what)
+{
+    if (!what || !what[0]) return;
+    size_t n = strlen(s_start_fail);
+    if (n + 1 < sizeof(s_start_fail))
+        snprintf(s_start_fail + n, sizeof(s_start_fail) - n, "%s%s", n ? "," : "", what);
+    ESP_LOGE(TAG, "local start failure: %s", what);
+}
 
 static void confirm_timer_cb(void *arg)
 {
     (void)arg;
-    const esp_partition_t *run = esp_ota_get_running_partition();
-    esp_ota_img_states_t   state;
-    if (!run || esp_ota_get_state_partition(run, &state) != ESP_OK ||
-        state != ESP_OTA_IMG_PENDING_VERIFY) {
+    if (s_revert_started) return;
+    ota_prob_in_t in;
+    prob_inputs(&in);
+    ota_prob_t d = ota_prob_decide(&in);
+    if (d == OTA_PROB_NONE) {
         esp_timer_stop(s_confirm_timer);           /* nothing (left) to confirm */
         return;
     }
-    int64_t up_s = esp_timer_get_time() / 1000000;
-    wifi_mgr_status_t st;
-    wifi_mgr_get_status(&st);
-    bool reachable = (st.state == WIFI_MGR_STA_CONNECTED && st.sta_ip[0]) || st.ap_active;
-    if ((reachable && up_s >= OTA_CONFIRM_MIN_S) || up_s >= OTA_CONFIRM_MAX_S) {
-        ESP_LOGW(TAG, "probation over after %llds (%s) -- confirming image",
-                 (long long)up_s, reachable ? "reachable" : "timeout");
-        ota_mark_app_valid();
-        esp_timer_stop(s_confirm_timer);
+    if (d == OTA_PROB_WAIT) return;
+
+    if (d == OTA_PROB_CONFIRM) {
+        /* Not reachable at the deadline is a router that is off or out of
+         * reach -- the radio itself came up, or "wifi_init" / "wifi_worker"
+         * would be on record and this branch not taken. */
+        if (s_confirm_err == ESP_OK)
+            ESP_LOGW(TAG, "probation over after %llds (%s, wifi start %s, local start ok) -- "
+                          "confirming image", (long long)in.up_s,
+                     in.reachable ? "reachable" : "not reachable: router off?",
+                     wifi_mgr_start_name(wifi_mgr_start_result()));
+        /* Stop only once it IS confirmed. A failed attempt used to stop the
+         * timer just the same: nobody tried again, and the image stayed on
+         * probation while the log said "confirming". */
+        if (!ota_confirm_retry(ota_mark_app_valid() == ESP_OK))
+            esp_timer_stop(s_confirm_timer);
+        return;
     }
+
+    if (!s_probation_failed) {
+        s_probation_failed = true;
+        ota_em_t em = ota_prob_em(&in);
+        if (em == OTA_EM_STUCK)   ota_note_start_failure("energy_mgr_stuck");
+        if (em == OTA_EM_MISSING && !strstr(s_start_fail, "energy_mgr"))
+            ota_note_start_failure("energy_mgr_not_started");
+        ESP_LOGE(TAG, "probation FAILED after %llds: %s -- image NOT confirmed; the "
+                      "previous firmware returns at the next restart", (long long)in.up_s, s_start_fail);
+    }
+    /* Deliberately PASSIVE: the image stays unconfirmed and the bootloader
+     * goes back to the previous firmware at the next restart. No restart of
+     * our own -- this device regulates a plant, and a start routine that
+     * reports a failure for a reason of the installation (not of the image)
+     * must not be able to make the device reboot itself after every update.
+     * GET /ota shows start_fail / probation_failed; POST /ota/rollback goes
+     * back at once. */
+    s_revert_started = true;
+    esp_timer_stop(s_confirm_timer);
 }
 
 void ota_arm_confirm(void)
@@ -768,10 +957,19 @@ void ota_arm_confirm(void)
         .callback = confirm_timer_cb,
         .name     = "ota_confirm",
     };
-    if (esp_timer_create(&args, &s_confirm_timer) == ESP_OK) {
-        esp_timer_start_periodic(s_confirm_timer, (uint64_t)OTA_CONFIRM_TICK_MS * 1000);
-    } else {
-        ota_mark_app_valid();                      /* no timer -> better confirmed than reverted */
+    bool created = esp_timer_create(&args, &s_confirm_timer) == ESP_OK;
+    bool started = created &&
+                   esp_timer_start_periodic(s_confirm_timer, (uint64_t)OTA_CONFIRM_TICK_MS * 1000) == ESP_OK;
+    const char *fail = ota_arm_failure(created, started);
+    if (fail) {
+        /* No timer, no start check. That is not a reason to call the image
+         * good (it used to be confirmed right here): it is a failed start.
+         * The image stays unconfirmed, the previous firmware returns at the
+         * next restart, GET /ota says why. */
+        ota_note_start_failure(fail);
+        s_probation_failed = true;
+        s_revert_started   = true;
+        ESP_LOGE(TAG, "start check could not be armed -- image NOT confirmed");
     }
 }
 
@@ -779,6 +977,7 @@ void ota_register_routes(httpd_handle_t server)
 {
     httpd_uri_t info     = { .uri = "/ota",          .method = HTTP_GET,  .handler = ota_info_handler };
     httpd_uri_t post     = { .uri = "/ota",          .method = HTTP_POST, .handler = ota_post_handler };
+    httpd_uri_t repair   = { .uri = "/ota/repair",   .method = HTTP_POST, .handler = ota_repair_handler };
     httpd_uri_t fs       = { .uri = "/ota/fs",       .method = HTTP_POST, .handler = ota_fs_handler };
     httpd_uri_t reboot   = { .uri = "/ota/reboot",   .method = HTTP_POST, .handler = ota_reboot_handler };
     httpd_uri_t rollback = { .uri = "/ota/rollback", .method = HTTP_POST, .handler = ota_rollback_handler };
@@ -787,6 +986,7 @@ void ota_register_routes(httpd_handle_t server)
     httpd_register_uri_handler(server, &info);
     httpd_register_uri_handler(server, &coredump);
     httpd_register_uri_handler(server, &post);
+    httpd_register_uri_handler(server, &repair);
     httpd_register_uri_handler(server, &fs);
     httpd_register_uri_handler(server, &reboot);
     httpd_register_uri_handler(server, &rollback);

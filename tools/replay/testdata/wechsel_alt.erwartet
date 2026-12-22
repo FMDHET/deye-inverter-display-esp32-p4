@@ -1,0 +1,43 @@
+# Derselbe Tag wie wechsel.erwartet, aber als aelterer Export: die Spalten
+# netz_bezug_wh, netz_einspeisung_wh und messzeit_*_s gibt es nicht.
+#  * ist (die Zeile "Geraet") ist jetzt eine NAEHERUNG aus der mittleren
+#    Netzleistung mal 15 min. Von 12:00 bis 12:15 ist der Mittelwert 0 W
+#    (7,5 min 2 kW Bezug, 7,5 min 2 kW Einspeisung): 0,00 kWh Bezug, 0,00 kWh
+#    Einspeisung, 0,00 ct. Die wahren 0,25 kWh je Richtung und 5,50 ct
+#    Kosten stecken nicht mehr in der Datei.
+#  * ist.naeherung = 96: alle 96 Viertelstunden sind genaehert. Die Ausgabe
+#    fuer den Leser sagt das an der Zeile selbst ("<< NAEHERUNG" mit Umlaut)
+#    und nennt den Grund; make test prueft diesen Text eigens.
+#  * ist.mittelwert_abweichung_ct fehlt: ohne die Wh-Spalten gibt es nichts,
+#    woran sich die Naeherung messen liesse.
+#  * a wie in wechsel.erwartet: die Simulation rechnet in beiden Formaten
+#    mit denselben Mittelwerten.
+tag=2026-06-02
+viertelstunden=96
+luecken=0
+messzeit_kurz=0
+messzeit_unbekannt=0
+start_soc=50.0
+a.bezug_kwh=0.00
+a.einspeisung_kwh=0.00
+a.kosten_eur=0.00
+a.erloes_eur=0.00
+a.netzladung_kwh=0.00
+a.laden_slots=0
+a.halten_slots=0
+a.soc_ende=38.0
+a.soc_min=38.0
+a.ohne_plan_eur=0.00
+ist.viertelstunden=96
+ist.bezug_kwh=0.00
+ist.einspeisung_kwh=0.00
+ist.kosten_eur=0.00
+ist.erloes_eur=0.00
+ist.kosten_ct=0.00
+ist.erloes_ct=0.00
+ist.saldo_ct=0.00
+ist.naeherung=96
+ist.messzeit_kurz=0
+ist.soc_ende=50.0
+ist.rest_kwh=0.00
+exit=0

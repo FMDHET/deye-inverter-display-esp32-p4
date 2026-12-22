@@ -79,6 +79,15 @@ extern "C" {
 #define EM_TAPER_FROM_PCT 90.0f
 #define EM_TAPER_END      0.2f
 
+/* A state of charge is a VALUE only inside 0..100 %. Everything else -- NAN,
+ * 101, the 65535 of a register that reads "not implemented" -- is UNKNOWN
+ * and is never pulled into the range: clamped to 100 %, a broken reading was
+ * planned (and priced) as a full battery. 0 % and 100 % are values. */
+static inline bool em_soc_known(float soc_pct)
+{
+    return isfinite(soc_pct) && soc_pct >= 0.0f && soc_pct <= 100.0f;
+}
+
 typedef struct {
     int64_t  t0;                       /* unix time of slot 0 (quarter hour) */
     uint16_t n;                        /* slots given; the horizon ends at the first slot whose price, pv or load is NAN */
@@ -91,7 +100,7 @@ typedef struct {
     float    price_ct[EM_MAX_SLOTS];   /* end price ct/kWh                     */
     float    pv_kw[EM_MAX_SLOTS];      /* expected PV (AC) kW, whole house     */
     float    load_kw[EM_MAX_SLOTS];    /* expected house load kW               */
-    float    soc_pct;                  /* battery now                          */
+    float    soc_pct;                  /* battery now; not em_soc_known() → plan nothing */
     float    cap_kwh;                  /* usable capacity (0 → plan nothing)   */
     float    soc_min_pct, soc_max_pct; /* discharge floor / grid-charge ceiling */
     float    charge_kw;                /* max grid-charge AC power             */
@@ -213,6 +222,134 @@ typedef struct {
  * Unknown battery (cap_kwh <= 0, soc NAN): no moves, the slots still carry
  * the grid power and cost of PV + load alone. */
 void em_plan_compute(const em_plan_in_t *in, em_plan_t *out, em_plan_work_t *w);
+
+/* ------------------ a one-time reserve with a deadline -------------------
+ *
+ * "Tomorrow at 07:00 I need at least 60 % in the BYD." Not a question of
+ * cost like the plan above but an order: the battery is to hold the target at
+ * the deadline, bought in the cheapest quarter hours that are ALLOWED before
+ * it. For the BYD (the Fronius' battery, charged by a forced charge); the
+ * Deye's plan above is a cost simulation and takes no such constraint.
+ *
+ * What stays hard -- the reserve never overrides it, it is reported as not
+ * reachable instead:
+ *   max_chg_ct   the operator's "never buy above X for the battery"
+ *   charge_kw    what the battery takes from the grid
+ *   soc_max_pct  the upper charge limit (a target above it is cut to it)
+ *   the deadline only slots that END by it count
+ * What does not apply: min_spread / wear (the reserve is wanted, not earned)
+ * and the 24-h window of the regular BYD grid charge.
+ *
+ * The horizon. The deadline must lie within the slots given (prices known or
+ * forecast up to it); until then the state is EM_RSV_PENDING and nothing is
+ * charged -- "the cheapest slots before the deadline" cannot be named while
+ * part of them has no price. The plan is recomputed every quarter hour, so
+ * the reserve takes effect by itself once the prices reach the deadline.
+ *
+ * Model: need = (target - SoC) x capacity / eta_chg, AC; less pv_share of
+ * the PV surplus forecast before the deadline (0 = count on no sun, the safe
+ * choice for a reserve). Each slot gives charge_kw x 15 min, slot 0 only what
+ * is left of it at `now`. Cheapest first, of equal prices the earlier. No
+ * taper and no discharge in between: the caller keeps the battery from
+ * discharging below the target while the reserve is in force
+ * (em_rsv_floor_pct), so what is in stays in and a target once shown as
+ * reachable does not slip away through the evening's load.
+ *
+ * Pure: no clock, no allocation, no globals. */
+
+#define EM_RSV_OFF      0   /* none wanted                                     */
+#define EM_RSV_EXPIRED  1   /* the deadline is past: ignored, to be deleted    */
+#define EM_RSV_NODATA   2   /* SoC unknown (not em_soc_known()) or capacity
+                               unknown, or no charge power                    */
+#define EM_RSV_PENDING  3   /* deadline beyond the horizon: not yet in force   */
+#define EM_RSV_OK       4   /* reachable (or reached already: slots == 0)      */
+#define EM_RSV_SHORT    5   /* NOT reachable: every allowed slot is used and
+                               soc_at_pct says how far it gets               */
+/* Never returned by em_rsv_plan: the caller's state for a reserve that is
+ * stored but cannot be computed right now -- no prices to plan on, or the
+ * manager does not plan at all (mode off). Like NODATA it says "unknown",
+ * never the last "reachable". */
+#define EM_RSV_NOCALC   6
+
+typedef struct {
+    int64_t      t0;           /* unix time of slot 0 (quarter hour)            */
+    int64_t      now;          /* unix time; < t0 or 0 = t0                     */
+    uint16_t     n;            /* slots given; a NAN price is a slot not usable */
+    const float *price_ct;     /* [n] end price ct/kWh                          */
+    const float *pv_kw;        /* [n] or NULL                                   */
+    const float *load_kw;      /* [n] or NULL                                   */
+    float        pv_share;     /* 0..1 of the PV surplus before the deadline
+                                  that is counted on; 0/NAN = none             */
+    float        soc_pct;      /* battery now; not em_soc_known() = no data     */
+    float        cap_kwh;      /* usable capacity                               */
+    float        charge_kw;    /* grid-charge AC power                          */
+    float        eta_chg;      /* charge efficiency 0..1; else 1                */
+    float        soc_max_pct;  /* upper charge limit; 0/NAN = 100               */
+    float        max_chg_ct;   /* no grid charge above this price; 0/NAN = none */
+    bool         on;           /* the reserve is wanted                         */
+    float        target_pct;   /* at least this SoC ...                         */
+    int64_t      until;        /* ... at this unix time                         */
+} em_rsv_in_t;
+
+typedef struct {
+    uint8_t  state;            /* EM_RSV_*                                      */
+    bool     unreachable;      /* state == EM_RSV_SHORT                         */
+    bool     in_force;         /* OK or SHORT: charge slots and the floor apply */
+    uint16_t slots;            /* charge slots chosen                           */
+    uint16_t avail;            /* allowed slots before the deadline             */
+    int16_t  first, last;      /* first / last chosen slot, -1 = none           */
+    float    target_pct;       /* the target as wanted                          */
+    float    need_kwh;         /* AC energy to the target, after the PV counted */
+    float    pv_kwh;           /* PV surplus counted on, AC kWh                 */
+    float    grid_kwh;         /* expected grid energy for the reserve, AC kWh  */
+    float    cost_ct;          /* ... and what it costs                         */
+    float    soc_at_pct;       /* expected SoC at the deadline (>= the target
+                                  when reachable; NAN without data)            */
+} em_rsv_out_t;
+
+/* chg[i] = 1: charge in slot i for the reserve (i < in->n; chg is cleared
+ * first and may be NULL for a preview that only wants the numbers). `out`
+ * may be NULL. Returns the number of slots chosen. Off, expired, pending or
+ * without data: no slot, so OR-ing chg into another charge plan changes
+ * nothing. */
+uint16_t em_rsv_plan(const em_rsv_in_t *in, uint8_t *chg, em_rsv_out_t *out);
+
+/* The charge slots as windows: every run of 1s in chg[0..n) is one window
+ * [from, to) on the grid starting at t0. Two cheap quarter hours apart are
+ * two windows, not one span from the first to the last. Up to `max` are
+ * written; returns how many runs there are in all. Pure. */
+static inline uint8_t em_rsv_windows(const uint8_t *chg, uint16_t n, int64_t t0,
+                                     int64_t *from, int64_t *to, uint8_t max)
+{
+    unsigned runs = 0;
+    if (!chg) return 0;
+    for (uint16_t i = 0; i < n; i++) {
+        if (!chg[i]) continue;
+        uint16_t e = i;
+        while (e + 1 < n && chg[e + 1]) e++;
+        if (runs < max) {
+            if (from) from[runs] = t0 + (int64_t)i * 900;
+            if (to)   to[runs]   = t0 + (int64_t)(e + 1) * 900;
+        }
+        if (runs < 255) runs++;
+        i = e;
+    }
+    return (uint8_t)runs;
+}
+
+/* From the deadline on the reserve is void. */
+static inline bool em_rsv_expired(int64_t until, int64_t now) { return now >= until; }
+
+/* The discharge floor while a reserve is in force: the battery is not
+ * discharged below the target (cut to the upper limit the plan used), nor
+ * below the standing reserve. Otherwise just the standing reserve. */
+static inline float em_rsv_floor_pct(const em_rsv_out_t *r, float reserve_pct)
+{
+    if (!r || !r->in_force) return reserve_pct;
+    float t = r->state == EM_RSV_OK ? r->target_pct
+                                    : (r->soc_at_pct < r->target_pct ? r->soc_at_pct : r->target_pct);
+    return t > reserve_pct ? t : reserve_pct;
+}
 
 #ifdef __cplusplus
 }

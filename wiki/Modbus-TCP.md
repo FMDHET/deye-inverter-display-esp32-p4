@@ -87,9 +87,30 @@ Das kostet einen zusätzlichen Lesezugriff pro Abfrage. Er ist nach demselben Mu
 
 Es dürfen mehrere Geräte die Rolle `Netz-Zaehler` haben, zum Beispiel der Eltako DSZ16 und der Fronius Smart Meter, den der Symo Hybrid ohnehin am Hausanschluss hat. Genau **einer** davon ist der aktive Netz-Zähler. Nur sein Wert ist der Netzwert, und zwar überall: in der Zähler-Emulation, auf die der Deye regelt, im SLS-Schutz, im Netz-Kreis und im Energiemanager. Die anderen werden weiter gelesen und in der Gerätetabelle gezeigt, gehen aber nirgends ein. Zwei Zähler wechseln sich also nie im Regelkreis ab.
 
-Welcher aktiv ist, legt der Schalter **Regelt Deye** im Gerätedialog fest ([Einstellungen](Einstellungen)). Im Web geht es unter „Zähler & Deye" mit der Auswahl **Der Deye regelt auf**, per API mit `GET /api/meter/src?idx=N` (N = Platz in der Geräteliste, ab 0). Ist der Schalter bei keinem Gerät an, oder ist das markierte Gerät ausgeschaltet, gilt der erste eingeschaltete Netz-Zähler der Liste. So verhielt sich die Firmware schon vor dieser Wahl, ein Update ändert also nichts. Das Feld belegt das bisher freie Füllbyte des Gerätedatensatzes. Die Speichergröße bleibt gleich, alte Sicherungen passen weiter.
+Welcher aktiv ist, legt der Schalter **Regelt Deye** im Gerätedialog fest ([Einstellungen](Einstellungen)). Im Web geht es unter „Zähler & Deye" mit der Auswahl **Der Deye regelt auf**, per API mit `POST /api/meter/src?idx=N` (N = Platz in der Geräteliste, ab 0; `GET` geht in dieser Version noch, ist aber abgekündigt). Ist der Schalter bei keinem Gerät an, oder ist das markierte Gerät ausgeschaltet, gilt der erste eingeschaltete Netz-Zähler der Liste. So verhielt sich die Firmware schon vor dieser Wahl, ein Update ändert also nichts. Das Feld belegt das bisher freie Füllbyte des Gerätedatensatzes. Die Speichergröße bleibt gleich, alte Sicherungen passen weiter.
 
 Beim Umschalten wird nichts neu geladen: alle Netz-Zähler werden ohnehin laufend gelesen. Der Netzwert gilt nur so lange als ungültig, bis der neue Zähler seinen nächsten Wert geliefert hat, normalerweise unter einer Sekunde.
+
+### Zwei Zähler vergleichen, bevor man umschaltet
+
+Vor einem Zählertausch lassen sich die Netz-Zähler nebeneinander beobachten, ohne dass sich an der Regelung etwas ändert. Jeder eingeschaltete Netz-Zähler (bis zu drei) wird ohnehin gelesen; seine Werte werden zusätzlich in Abschnitten von 2 Sekunden über die letzten zehn Minuten abgelegt. Zwei Messwerte im selben Abschnitt gelten als zeitgleiches Paar.
+
+```bash
+curl -s http://<ip-des-geräts>/api/meter/compare
+```
+
+| Feld | Bedeutung |
+|---|---|
+| `ctrl` | Platz des Zählers, auf den der Deye regelt (−1 = keiner) |
+| `mqtt_energy` | Platz des Zählers, dessen Zählerstände über MQTT an Home Assistant gehen: der erste eingeschaltete **Eltako** mit Rolle Netz (−1 = keiner). Das kann ein anderes Gerät sein als `ctrl`; `same` sagt, ob es dasselbe ist |
+| `meters[]` | die verglichenen Zähler |
+| `pairs[]` | je Zählerpaar `a`/`b` (Plätze in der Geräteliste) die Auswertung |
+| `pairs`, `pairs_ph` | Abschnitte, in denen beide eine Summe bzw. beide ihre Phasen geliefert haben |
+| `diff_w`, `absdiff_w` | mittlere Abweichung b − a und ihr mittlerer Betrag, in Watt; unter `phase[]` dasselbe je Phase |
+| `sign` | Abschnitte, in denen die beiden im Vorzeichen widersprechen (nur gezählt, wenn beide klar von null weg sind: 100 W in der Summe, 50 W je Phase) |
+| `miss_a`, `miss_b` | Aussetzer: Abschnitte ohne Messwert dieses Zählers |
+
+So liest man es: Ein verkehrt angeschlossener Zähler zeigt fast nur Vorzeichen-Widersprüche in der Summe. Zwei vertauschte Phasen zeigen eine kleine Abweichung in der Summe und große in genau zwei Phasen. Aussetzer nur bei einem Zähler sprechen gegen ihn als Regelzähler. Der laufende Abschnitt wird nicht mitgezählt, und nach dem Speichern der Geräteliste beginnt der Vergleich neu. `available` ist `false`, solange weniger als zwei Netz-Zähler eingeschaltet sind.
 
 Den Fronius Smart Meter legt man so an: Hersteller Fronius, Rolle „Zähler am Netzübergabepunkt", IP des Symo Hybrid, Slave-ID 240. Er teilt sich die Verbindung mit dem Wechselrichter an derselben IP. Aus seinem SunSpec-Zählermodell liest die Firmware in **einem** Zugriff die Summe und die Wirkleistung je Phase (WphA…C), dazu Strom und Spannung. Beide Zähler zählen Bezug positiv und haben dieselbe Phasenreihenfolge.
 
@@ -98,7 +119,8 @@ Den Fronius Smart Meter legt man so an: Hersteller Fronius, Rolle „Zähler am 
 Der Deye regelt jede Phase einzeln und stellt etwa einmal pro Sekunde nach. Dafür braucht er vier Dinge, die am 2026-12-16 der Reihe nach gefehlt haben:
 
 * **Echte Phasenwerte.** Bekommt er auf allen drei Phasen dieselbe Zahl (Summe ÷ 3), sieht er nicht, wenn seine Phasen auseinanderlaufen: gemessen 9 kW auf L2 gegen −1,5 kW auf L1/L3 bei ausgeglichener Summe. Deshalb gehen die Phasen beider Zähler an den Deye.
-* **Frische Werte.** Die Emulation gibt einen Netzwert höchstens 4 s lang weiter (`MB_CTRL_MAX_AGE_MS`), danach 0 W („halten“). Vorher waren es 12 s: zwei ausgebliebene Antworten des ZGW, und der Deye lud auf einen stehenden Einspeise-Wert bis 7,5 kW hoch.
+* **Frische Werte.** Die Emulation gibt einen Netzwert höchstens 4 s lang weiter (`MB_CTRL_MAX_AGE_MS`), danach 0 W („halten“). Vorher waren es 12 s: zwei ausgebliebene Antworten des ZGW, und der Deye lud auf einen stehenden Einspeise-Wert bis 7,5 kW hoch. Die 4 s zählen ab dem **Empfang der Leistungsantwort**, nicht ab dem Ende der Geräteabfrage: der Regelwert wird veröffentlicht, sobald die Summe da ist — bevor ein getrennter Phasenblock oder die Energiezähler gelesen werden. Früher bekam ein Wert, der drei Sekunden auf den Zählerabruf wartete, erst danach das Alter null.
+* **Phasen ersetzen nie eine neuere Summe.** Fehlt der Phasenblock einer Messung (Lesefehler, unplausibler Wert), liegt noch der der vorigen vor. Der gewann früher: seine Summe ging an den Deye, obwohl die neue Gesamtleistung schon bekannt war. Jetzt gilt: Phasen aus derselben Messung wie die Summe gehen unverändert weiter; ältere Phasen (höchstens 4 s) werden gleichmäßig so verschoben, dass sie die **neue Summe** ergeben — die Aufteilung ist dann geschätzt und so gekennzeichnet (`/api/meter` → `served.est`, auf `/deye` „Phasen geschätzt“); ohne brauchbare Phasen Summe ÷ 3.
 * **Eine eigene Verbindung für den Zähler.** Der Fronius Smart Meter teilt die IP mit dem Wechselrichter. Hing er an dessen Verbindung, kam er nur alle 3–4 s dran. Geräte, die in die Regelung gehen, bekommen jetzt je Adresse eine eigene Verbindung und werden etwa jede Sekunde gelesen.
 * **Dämpfung für den späten Zähler.** Der Fronius-Wert liegt rund 2,5 s hinter dem des Eltako (Kreuzkorrelation beider Zähler). Mit der vollen Abweichung schwingt der Deye darauf in Sekunden auf. Beim Fronius-Zähler meldet die Emulation deshalb nur 20 % der Abweichung vom Sollwert (`MB_SLOW_GAIN_DEFAULT_PCT`). Null bleibt null, der Deye landet am selben Punkt, nur in kleineren Schritten (etwa 15 s nach einem Lastsprung). Zum Abstimmen: `GET /api/meter/src?gain=NN` (5–100 %, bis zum Neustart).
 
@@ -120,12 +142,22 @@ abgegebene Leistung  =  Solarleistung  +  was die Batterie beisteuert
 
 Wenn die Batterie gerade entlädt, ist die abgegebene Leistung also **größer** als die Solarleistung. Würde man einfach die abgegebene Leistung als „Solar" anzeigen, hätte man an einem trüben Abend plötzlich 4 kW Sonnenstrom — obwohl die Sonne längst weg ist und in Wahrheit die Batterie arbeitet.
 
-Die Firmware erkennt Hybride daran, dass sie **SunSpec-Modell 124** anbieten (den Speicher-Block). Dann rechnet sie:
+Die Firmware erkennt einen Hybrid daran, dass er **SunSpec-Modell 124** anbietet (den Speicher-Block) **und** dieses Modell mindestens einmal einen Ladestand geliefert hat. Das merkt sie sich für das Gerät. Dann rechnet sie:
 
 * **Solar** = die Gleichstromleistung der Module (Modell 160) — reine Erzeugung
 * **Batterie** = abgegebene Leistung − Solarleistung (positiv = entladen, negativ = laden)
 
-Fehlt Modell 124, ist es ein normaler Wechselrichter: Solar = abgegebene Leistung, keine Batterie.
+Fehlt Modell 124, ist es ein normaler Wechselrichter: Solar = abgegebene Leistung, keine Batterie. Dasselbe gilt für ein Gerät, das Modell 124 zwar anbietet, aber nie einen Ladestand liefert (ein Wechselrichter ohne angeschlossenen Speicher).
+
+Früher entschied sich das bei jeder Abfrage neu, je nachdem, ob das Lesen des Ladestands gerade gelang. Schlug nachts nur dieser eine Zugriff fehl, während der Speicher 2 kW lieferte, standen 2 kW Solarerzeugung im Energiemodell. Jetzt bleibt ein Hybrid ein Hybrid, und bei einem Teilausfall wird nur gebucht, was sich noch belegen lässt:
+
+| Es antwortet | Solar | Batterieleistung |
+|---|---|---|
+| Wechselstrom- und Gleichstromseite | Gleichstromleistung | Differenz |
+| nur die Gleichstromseite | Gleichstromleistung | unbekannt |
+| nur die Wechselstromseite | unbekannt | unbekannt |
+
+„Unbekannt“ heißt: kein Solarwert bzw. kein Hausverbrauch in dieser Runde, `--` statt einer Zahl. In der Geräteliste steht dann „unbekannt“, auf der BYD-Kachel „Leistung ?“ statt „idle“, und die [Kalibrierung der Solarprognose](Energiemanager) lässt den Zeitraum aus. Solange ein Gerät mit Modell 124 noch keinen Ladestand geliefert hat (direkt nach einem Neustart), wird höchstens die Gleichstromleistung als Solar gebucht, wenn die Wechselstromseite deutlich mehr abgibt. Fällt in dieser Phase auch das Lesen der Gleichstromseite aus, ist der Solarwert der Runde unbekannt: die Wechselstromleistung allein wurde dort früher noch als Solar gebucht. Nur ein Gerät, das gar kein Gleichstrom-Modell (160) hat, wird weiter wie ein einfacher Wechselrichter behandelt.
 
 ## Alle gleichzeitig fragen, nicht der Reihe nach
 
@@ -171,6 +203,10 @@ Scheitert auch der Verbindungsaufbau, gelten die restlichen Geräte der Runde al
 
 Der letzte gelesene Wert eines Geräts blieb früher für immer im Gesamtbild stehen. Der Effekt: nachts zeigte die Solaranzeige weiter die Leistung von 20:14 Uhr. Ein Beitrag zählt jetzt nur, solange sein Gerät auch antwortet — nach dem Dreifachen seines Abfrageintervalls, mindestens aber 15 Sekunden, fällt er heraus, und der Kreis auf dem Bildschirm zeigt „--" statt einer Zahl, die niemand mehr gemessen hat.
 
+Das gilt **je Größe**, nicht nur für das Gerät: PV, Haus, Netz, Deye-Leistung, Deye-SoC, BYD-Leistung und BYD-SoC werden in jeder Runde einzeln bewertet und sind ohne Quelle „kein Wert“ — auf dem Display `--`, in `/api/live` und im MQTT-Zustand `null`, im Lastprofil und im Verlauf eine Lücke. Vorher blieb etwa der BYD-Ladestand des ausgefallenen Fronius stehen, solange irgendein anderes Gerät (der Eltako) noch antwortete, und Energiemanager, Akkukosten und Home Assistant rechneten damit weiter. Auch die Kacheln werden jetzt in jeder Runde gesetzt oder geleert — also auch dann, wenn gar kein TCP-Gerät mehr verbunden ist oder nur der Deye über RS485 eingerichtet ist.
+
+Der Regelwert für die Zähler-Emulation ist davon unberührt: er hat seine eigene Quelle und seine eigene Altersgrenze (siehe [Frische-Garantie](#die-frische-garantie)).
+
 ## Wie der Hausverbrauch berechnet wird
 
 Der Hausverbrauch wird **nicht gemessen** — dafür bräuchte man einen weiteren Zähler. Er wird ausgerechnet:
@@ -190,6 +226,24 @@ Ein Beispiel: Solar liefert 6,9 kW, die Akkus laden mit zusammen 3,6 kW (also �
 Genau das zeigt der Screenshot auf der Startseite.
 
 Wenn eine Quelle fehlt, gibt es Ersatzwege: ist ein Deye eingerichtet, liefert der notfalls seine eigenen Messwerte für Solar und Netz. Fehlt beides, wird direkt sein gemessener Hausverbrauch genommen.
+
+Beim Deye am RS485 werden drei Fälle getrennt: **kein Master eingerichtet** (es gibt keinen solchen Summanden), **Messung ausgefallen** (der Deye antwortet nicht, oder sein letzter Wert ist älter als 20 Sekunden) und **0 W gemessen**. Nur im mittleren Fall fehlt etwas. Früher ging ein ausdrücklich ausgefallener Wert mit 0 W in die Summe ein: bei 2 kW Solar, 1 kW Netzbezug und 3 kW Entladung wurden aus 6 kW Hausverbrauch plötzlich 3 kW. Misst ein eigener Zähler vor dem Deye dessen Leistung, wird der RS485-Wert dafür nicht gebraucht, und der Ausfall bleibt ohne Folgen für die Summe.
+
+Fehlt dagegen die Leistung eines **Akkus**, der in dieser Konfiguration schon geliefert hat (der Hybrid mit dem BYD antwortet nicht oder nur zum Teil, der Deye am RS485 schweigt), wird kein Hausverbrauch ausgegeben: der Summe fehlte sonst stillschweigend ein Summand, und das Lastprofil würde daraus lernen. 
+
+### Mehrere Solarquellen: Summe, Nacht oder nur ein Teil
+
+Jeder eingeschaltete Fronius-Wechselrichter und jeder Erzeugungszähler ist eine **erwartete** Solarquelle. Liefert eine davon nichts (seit dem Start nie gelesen, verstummt, oder sie antwortet ohne Solarwert), blieb früher einfach die Erzeugung der übrigen als Gesamtwert stehen. Ost 2 kW, West 3 kW, 1 kW Netzbezug ergeben 6 kW Hausverbrauch; fiel nur die Abfrage von West aus, standen bei unveränderter Anlage 3 kW da, und das Lastprofil lernte sie. Eine stumme Quelle wird jetzt eingeordnet:
+
+| Zustand | woran erkannt | Folge |
+|---|---|---|
+| **Nacht** | die Sonne steht unter dem Horizont; oder sie steht tief (unter 8°) und das Gerät hat sich mit höchstens 100 W verabschiedet; oder es ist ein dunkler Tag: die Quellen, die antworten, liefern alle höchstens 100 W, und dieses Gerät ist nicht unter Last verstummt | zählt als gemessene 0 W |
+| **Lücke** | es ist hell (Sonnenstand, oder eine andere Quelle liefert mehr als 100 W) | die Summe ist nur ein **Teil**: kein Solarwert, kein Hausverbrauch (`--`, `null`), das Lastprofil lernt nichts |
+| **nicht entscheidbar** | weder Uhrzeit noch Standort bekannt, nie gelesen oder schlafen gegangen, keine andere Quelle zum Vergleich | bleibt wie bisher unberücksichtigt |
+
+Der Sonnenstand kommt aus Uhrzeit und Standort der [Solarprognose](Energiemanager) (Einstellungen → Energiemanager → Standort). Ohne Standort bleibt nur der Vergleich der Geräte untereinander. Der Teilwert geht nicht verloren: `modbus_tcp_status_t.pv_part_w` trägt ihn für Anzeigen, die „mindestens“ sagen wollen; gerechnet und gelernt wird damit nicht. Im Log steht einmal „PV sum is partial“ und bei der Rückkehr „all PV sources accounted for again“. Sobald die Quelle wieder antwortet, gilt sofort wieder die volle Summe.
+
+Grenzen: Ein Wechselrichter, der tagsüber schläft (Schnee, Verschattung), während ein anderer mehr als 100 W liefert, gilt als Lücke. Solange das so ist, gibt es keinen Hausverbrauch. Das ist gewollt: von außen ist er nicht von einem Gerät zu unterscheiden, dessen Netzwerkverbindung ausgefallen ist.
 
 ### Warum manchmal `--` dasteht
 
@@ -222,7 +276,7 @@ Bei den eigentlichen Leseoperationen gilt eine Untergrenze von 2 Sekunden, egal 
 
 Das ist die wichtigste Funktion im ganzen Programm. Sie heißt `modbus_tcp_grid_w_fresh()` und beantwortet die Frage: *„Wie hoch ist die Netzleistung — aber nur, wenn du es wirklich weißt?"*
 
-Sie gibt nur dann einen Wert heraus, wenn er innerhalb einer vorgegebenen Zeitspanne wirklich von einem Zähler gelesen wurde. Sonst sagt sie „nein". „Nein" kommt in drei Fällen: kein Netzzähler eingerichtet, der Wert ist zu alt, oder es wurde gerade umkonfiguriert und noch nichts gelesen. Die Zeitspanne ist eine gemeinsame Grenze (`MB_GRID_MAX_AGE_MS`, 12 Sekunden) — dieselbe für die Zähler-Emulation und für den SLS-Exportschutz.
+Sie gibt nur dann einen Wert heraus, wenn er innerhalb einer vorgegebenen Zeitspanne wirklich von einem Zähler gelesen wurde. Sonst sagt sie „nein". „Nein" kommt in drei Fällen: kein Netzzähler eingerichtet, der Wert ist zu alt, oder es wurde gerade umkonfiguriert und noch nichts gelesen. Die Zeitspanne gibt der Aufrufer vor: **4 Sekunden** für die Zähler-Emulation (`MB_CTRL_MAX_AGE_MS`), **12 Sekunden** für den SLS-Exportschutz (`MB_GRID_MAX_AGE_MS`). Wie alt der Wert gerade ist, sagt `modbus_tcp_grid_age_ms()`; daraus leitet sich die Meldung „Regelzähler veraltet“ ab ([Modbus-RTU](Modbus-RTU#ist-der-regelzähler-veraltet-fünf-zustände)).
 
 **Regelwert und Anzeigewert sind zwei verschiedene Zahlen.** Auf dem Bildschirm darf ein Ersatzwert stehen, damit der Netz-Kreis nicht leer bleibt — in die Regelung darf er nicht. Der wichtigste Fall: der Deye hat einen eigenen Stromwandler und meldet dessen Messwert in Register 619. Der sah wie ein prima Netzwert aus, ist aber genau die Zahl, die unsere eigene Emulation ihm eine Sekunde vorher geschickt hat. Wer damit regelt, hat einen Kreis gebaut, der sich selbst füttert. Deshalb: Register 619 wird angezeigt, aber `modbus_tcp_grid_w_fresh()` liefert ausschließlich Werte von einem Gerät mit der Rolle `Netz-Zaehler`. Ist keines eingerichtet, sagt die Funktion „nein" — und im Log steht beim Start `no device has role 'Netz-Zaehler'`.
 
@@ -230,6 +284,8 @@ Sie gibt nur dann einen Wert heraus, wenn er innerhalb einer vorgegebenen Zeitsp
 > **Alles, was den Wechselrichter steuert, muss über diese Funktion gehen und bei „nein" die Finger stillhalten.** Ein Regelkreis, der auf eine eingefrorene Zahl reagiert, dreht immer weiter auf — er sieht ja keine Wirkung. Hier hat das einmal 15 kW Einspeisung erzeugt. Die ganze Geschichte: [Fehlersuche](Fehlersuche#die-15-kw-geschichte).
 
 Aus dem gleichen Grund wird der Netzwert nach jedem Speichern der Geräteliste absichtlich für ungültig erklärt, bis wieder frisch gelesen wurde.
+
+**Antworten aus der alten Geräteliste zählen nicht.** Eine Abfrage kopiert die Geräteliste, wartet auf das Gerät und kommt zurück. Wurde die Liste inzwischen gespeichert (andere IP auf demselben Platz, Vorzeichen umgekehrt), beschreibt ihre Antwort ein Gerät, das so nicht mehr eingerichtet ist. Jede Neukonfiguration erhöht deshalb eine Versionsnummer; ein Ergebnis wird nur übernommen, wenn es unter der aktuellen Version gelesen wurde — das gilt für den Regelwert, die Phasen, die Zählerstände und die gemerkte SunSpec-Aufteilung. Bis zur ersten passenden Antwort bleibt die Emulation in der Überbrückung (0 W). Im Log: `answer belongs to the previous device configuration -- dropped`.
 
 ## Wie die Einstellungen gespeichert werden
 
@@ -249,5 +305,11 @@ curl -s http://<ip-des-geräts>/api/devices
  {"name":"Ost","ip":"10.0.0.30","slave":1,"mfr":"Fronius","role":"Wechselrichter",
   "conn":1,"pv":690,"w":0,"soc":0}]
 ```
+
+Die Zahlen `pv`, `w` und `soc` beginnen bei 0 und sagen allein nicht, ob gemessen wurde. `GET /api/meter` liefert deshalb je Gerät drei Wahrheitswerte: `pv_ok` (Solarleistung gemessen), `bat_ok` (Akkuleistung gemessen) und `soc_ok` (Ladestand gemessen, auch 0 % ist ein Wert). Ein Hybrid mit 65 % Ladestand, dessen Gleichstromseite gerade nicht lesbar war, hat `soc_ok: true` und `bat_ok: false`; „Akku 0 W“ wäre dort falsch. Scheitert nur das Lesen des Ladestands, ist es umgekehrt. Ein Netz-Zähler hat alle drei auf `false`, sein Wert steht in `ptot`. Ohne Verbindung (`conn` 0) sind alle drei `false`.
+
+**Hat das Gerät überhaupt einen Akku?** Das sagt ein eigener Wahrheitswert, `bat_has`, in `/api/meter` und `/api/devices`. Er beschreibt die **Ausstattung**, nicht die Messung der letzten Runde: ein Gerät mit der Rolle `Batterie` hat immer einen Akku; ein Wechselrichter erst, wenn er ihn gezeigt hat (ein Fronius, dessen Speichermodell einen Ladestand geliefert hat; ein Deye über TCP mit messbarer Akkuspannung ab 10 V oder einem Ladestand über 0 %); ein Zähler nie. Antwortet das Gerät nicht mehr, bleibt `bat_has` stehen. Nach dem Start oder einer Änderung der Geräteliste muss ein Wechselrichter seinen Akku erst wieder zeigen. Die Gerätetabelle auf `/deye` zeigt die Akku-Angabe nur danach: ein leerer, ruhender Hybridakku erscheint als „Akku 0 W · 0 %“ (früher verschwand die Zeile), ein Hybrid, dessen Akkuteil nicht antwortet, als „Akku – · –“, ein reiner PV-Wechselrichter ganz ohne Akku-Angabe (früher bekam er eine leere). Zusätzlich liefert `/api/meter` je Gerät `last`: welche der drei Größen die letzte **beantwortete** Runde gemessen hat (Bit 0 PV, Bit 1 Akkuleistung, Bit 2 Ladestand). Damit zeigt die Tabelle bei einem verstummten Gerät den letzten Stand gedämpft an („zuletzt: …“) und für nicht gemessene Größen einen Strich.
+
+**Ladestand des Deye über TCP.** Register 588 zählt nur als Ladestand, wenn es 0 bis 100 enthält. `0xFFFF` oder 101 ist „kein Wert“: `soc_ok` ist dann `false`, der Deye-Ladestand im Energiefluss ist leer (`null`), Leistung und PV derselben Antwort bleiben gültig. Früher ging der Rohwert 65535 als Ladestand weiter.
 
 `conn` ist 1, wenn das Gerät antwortet. Dieselben Angaben zeigt auch das Fenster, das aufgeht, wenn du auf dem Hauptbildschirm den Solar-Kreis antippst.

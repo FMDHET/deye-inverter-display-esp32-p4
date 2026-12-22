@@ -166,6 +166,7 @@ static em_plane_t plane(const char *name, float kwp, int tilt, int az, int meter
 static void restart(void)
 {
     s_inited = false;
+    s_loc_ok = false;                         /* known again with the first tick */
     memset(s_raw, 0, sizeof(s_raw));
     memset(s_raw_sig, 0, sizeof(s_raw_sig));
     s_wx_n = 0; s_wx_t0 = 0;                  /* the weather is RAM too */
@@ -233,6 +234,7 @@ static void run_day(int64_t day_t0, float fac0, float fac1, float facd, int cut0
         f_dev[1].connected = true;
         f_dev[1].pv_w      = fac1 * group_fc(1, tm) * 1000.0f;
         f_deye.valid = f_deye.online = true;
+        f_deye.blocks      = MB_DEYE_BLK_BAT | MB_DEYE_BLK_PV;
         f_deye.pv_total    = facd * group_fc(EM_METER_DEYE, tm) * 1000.0f;
         tick(t);
     }
@@ -582,6 +584,7 @@ static void test_shared_meter_groups(void)
         f_dev[0].connected = true;
         f_dev[0].pv_w = (0.5f * raw_at(0, tm) + 1.0f * raw_at(2, tm)) * 1000.0f;
         f_deye.valid = f_deye.online = true;
+        f_deye.blocks   = MB_DEYE_BLK_BAT | MB_DEYE_BLK_PV;
         f_deye.pv_total = 1.2f * raw_at(1, tm) * 1000.0f;
         if (!isfinite(f_dev[0].pv_w)) f_dev[0].pv_w = 0.0f;
         if (!isfinite(f_deye.pv_total)) f_deye.pv_total = 0.0f;
@@ -841,6 +844,115 @@ static void test_a_gap_is_not_integrated(void)
     CHECK_F(g_fc.p[0].meas_kwh_today, 4.0 * 20 / 3600.0, 1e-5);
 }
 
+/* B7: the Deye as PV meter. Its poll round reads the battery first and the
+ * PV strings later; when only the PV block fails, the round is "online" and
+ * pv_total is the number of an earlier round. 4 kW held for five minutes
+ * were 0.33 kWh that nobody measured. */
+static void test_a_deye_without_its_pv_block_is_a_gap(void)
+{
+    reset();
+    f_cfg.plane[0].meter = EM_METER_DEYE;
+    int64_t t = loc(2026, 6, 15, 12, 0);       /* in the sun */
+    f_deye.valid = f_deye.online = true;
+    f_deye.blocks   = MB_DEYE_BLK_BAT | MB_DEYE_BLK_OUT | MB_DEYE_BLK_PV;
+    f_deye.pv_total = 4000.0f;
+    tick(t);
+    tick(t + 10);
+    CHECK_F(g_fc.p[0].meas_kwh_today, 4.0 * 10 / 3600.0, 1e-5);
+    double fc0 = s_grp_fc_kwh[0];
+    CHECK(fc0 > 0.0);
+
+    /* five minutes: the battery still answers, the PV registers do not */
+    f_deye.blocks = MB_DEYE_BLK_BAT | MB_DEYE_BLK_OUT;
+    for (int k = 2; k <= 31; k++) tick(t + 10 * k);
+    CHECK_F(g_fc.p[0].meas_kwh_today, 4.0 * 10 / 3600.0, 1e-5);   /* not + 0.33 kWh */
+    CHECK_F(s_grp_meas_kwh[0], 4.0 * 10 / 3600.0, 1e-5);
+    CHECK_F(s_grp_fc_kwh[0], fc0, 1e-9);       /* a gap on both sides of the comparison */
+    int slot = (int)((t + 150 - s_day_t0) / EM_SLOT_S);
+    CHECK(s_keep.sec[0][slot] <= 10);          /* and in the day's curve */
+
+    /* the block is back: measured again from here on */
+    f_deye.blocks |= MB_DEYE_BLK_PV;
+    tick(t + 320);
+    CHECK_F(g_fc.p[0].meas_kwh_today, 4.0 * 20 / 3600.0, 1e-5);
+}
+
+/* E / 2.2, end to end: a Fronius hybrid as the plane's meter, its battery
+ * discharging 2 kW all day. Device rule (mb_fronius_split) -> device table
+ * (pv_w / pv_unknown, as the poll worker fills it) -> day's measurement ->
+ * calibration factor. `sun` = the modules deliver sun x the forecast (0 = the
+ * review's case: no solar DC at all). The SoC read fails all morning, then
+ * alternates; before the first SoC every third DC read fails too -- the
+ * round in which AC alone used to be booked as production. */
+static void hybrid_day(int64_t day_t0, float sun)
+{
+    int64_t end = next_midnight(day_t0);
+    bool proven = false;
+    int  round  = 0;
+    for (int64_t t = day_t0 + STEP / 2; t < end; t += STEP, round++) {
+        int64_t tm  = t - STEP / 2;
+        int     sod = (int)(tm - day_t0);                /* local: the sun shines 12..14 h */
+        float   dc  = sun * group_fc(0, tm) * 1000.0f;
+        float   ac  = dc + 2000.0f;                      /* + the battery */
+        bool have_soc = sod >= 12 * 3600 + 30 * 60 && (round % 2) == 0;
+        bool have_dc  = proven || (round % 3) != 0;
+        if (have_soc) proven = true;
+        mb_fro_split_t sp;
+        mb_fronius_split(true, proven, true, true, true, ac, have_dc, dc, &sp);
+        f_dev[0].connected  = true;
+        f_dev[0].pv_w       = sp.pv_v ? sp.pv : 0.0f;
+        f_dev[0].pv_unknown = sp.pv_missing;
+        tick(t);
+    }
+}
+
+static void test_battery_discharge_never_reaches_the_calibration(void)
+{
+    int64_t d = loc(2026, 6, 15, 0, 0);
+
+    /* 0 W solar DC, 2 kW from the battery: nothing was produced */
+    reset();
+    hybrid_day(d, 0.0f);
+    CHECK_F(g_fc.p[0].meas_kwh_today, 0.0, 1e-6);    /* not 2 kW x the day */
+    CHECK_F(s_grp_meas_kwh[0], 0.0, 1e-6);
+    /* the rounds without DC before the first SoC are gaps, the rest of the
+     * sunny window was measured (as 0): the day counts */
+    CHECK(s_grp_fc_kwh[0] > PV_CAL_MIN_COVER * KWH5);
+    CHECK(s_grp_fc_kwh[0] < 0.97 * KWH5);
+    tick(next_midnight(d) + 15);
+    CHECK_F(g_fc.p[0].cal, 0.8, 1e-3);               /* 1 + 0.2 x (0 - 1): towards "no sun" */
+    CHECK(g_fc.p[0].cal <= 1.0f);                    /* never upwards */
+
+    /* the modules deliver 80 % of the forecast next to the discharging
+     * battery: the factor learns 0.8, exactly as without a battery */
+    reset();
+    hybrid_day(d, 0.8f);
+    CHECK_F(s_grp_meas_kwh[0] / s_grp_fc_kwh[0], 0.8, 1e-3);
+    tick(next_midnight(d) + 15);
+    CHECK_F(g_fc.p[0].cal, 0.96, 1e-3);
+}
+
+/* The sun for the device aggregation (modbus_tcp: asleep or missing?). */
+static void test_sun_elevation(void)
+{
+    reset();
+    float e = 99;
+    CHECK(!pv_forecast_sun_elev(loc(2026, 6, 15, 12, 0), &e));   /* before the first tick */
+    tick(loc(2026, 6, 15, 12, 0));
+    CHECK(pv_forecast_sun_elev(loc(2026, 6, 15, 13, 20), &e));   /* around solar noon, 48.8 N */
+    CHECK(e > 62.0f && e < 66.0f);
+    CHECK(pv_forecast_sun_elev(loc(2026, 6, 15, 1, 0), &e));
+    CHECK(e < -10.0f);
+    CHECK(pv_forecast_sun_elev(loc(2026, 12, 21, 12, 20), &e));  /* winter solstice, noon */
+    CHECK(e > 16.0f && e < 19.5f);
+    CHECK(pv_forecast_sun_elev(loc(2026, 12, 21, 18, 0), &e));
+    CHECK(e < 0.0f);
+    CHECK(!pv_forecast_sun_elev(1000, &e));                      /* no clock */
+    f_cfg.lat = f_cfg.lon = 0.0f;                                /* no location */
+    tick(loc(2026, 6, 15, 12, 0) + 10);
+    CHECK(!pv_forecast_sun_elev(loc(2026, 6, 15, 12, 0), &e));
+}
+
 /* The facade: 8.5 kWp behind a 5 kW hybrid inverter. The forecast never
  * promises more than the inverter can deliver, and clipped hours do not
  * teach the factor that the plane underperforms. */
@@ -1019,6 +1131,9 @@ int main(void)
     RUN(test_error_texts);
     RUN(test_nothing_without_location_planes_or_clock);
     RUN(test_a_gap_is_not_integrated);
+    RUN(test_a_deye_without_its_pv_block_is_a_gap);
+    RUN(test_battery_discharge_never_reaches_the_calibration);
+    RUN(test_sun_elevation);
     RUN(test_ac_limit);
     RUN(test_measured_slots);
     RUN(test_measured_survives_restart);

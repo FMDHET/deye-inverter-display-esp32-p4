@@ -785,7 +785,10 @@ static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n, em_plan_work_
     c->chg_max  = sane(in->charge_kw, 0.0f);
 
     float cap = sane(in->cap_kwh, 0.0f);
-    c->battery = cap > 0.0f && isfinite(in->soc_pct);
+    /* F04: a state of charge outside 0..100 % is no state of charge. It used
+     * to be clamped (101 or a raw 65535 became 100 %) and the plan then
+     * counted on a full battery that nobody had measured. */
+    c->battery = cap > 0.0f && em_soc_known(in->soc_pct);
     if (!c->battery) {
         /* No battery to speak of: zero-sized, so the same simulator yields
          * plain PV + load and every move finds nothing to move. */
@@ -799,7 +802,7 @@ static void ctx_init(ctx_t *c, const em_plan_in_t *in, uint16_t n, em_plan_work_
     float smax = isfinite(in->soc_max_pct) ? in->soc_max_pct : 100.0f;
     if (smax > 100.0f) smax = 100.0f;
     if (smax < smin)   smax = smin;
-    float soc = in->soc_pct < 0.0f ? 0.0f : (in->soc_pct > 100.0f ? 100.0f : in->soc_pct);
+    float soc = in->soc_pct;               /* inside 0..100, see c->battery */
 
     c->e_full = cap;
     c->e_min  = cap * smin / 100.0f;
@@ -928,4 +931,124 @@ void em_plan_compute(const em_plan_in_t *in, em_plan_t *out, em_plan_work_t *w)
     out->end_value_ct = term_value(&c, e[n]);
     for (uint16_t i = 0; i < n; i++)
         out->s[i].soc_end = c.battery ? e[i + 1] * 100.0f / c.e_full : 0.0f;
+}
+
+/* ------------------ a one-time reserve with a deadline ------------------ */
+
+/* AC energy slot i can take, kWh: the full quarter hour, of slot 0 what is
+ * left of it. */
+static inline float rsv_slot_kwh(const em_rsv_in_t *in, uint16_t i, float frac0)
+{
+    return in->charge_kw * DT_H * (i == 0 ? frac0 : 1.0f);
+}
+
+uint16_t em_rsv_plan(const em_rsv_in_t *in, uint8_t *chg, em_rsv_out_t *out)
+{
+    em_rsv_out_t o;
+    memset(&o, 0, sizeof(o));
+    o.first = o.last = -1;
+    o.soc_at_pct = NAN;
+    if (in && chg) memset(chg, 0, in->n);
+    if (!in || !in->on) goto done;                       /* EM_RSV_OFF */
+
+    o.target_pct = in->target_pct;
+    int64_t now = in->now > in->t0 ? in->now : in->t0;
+    if (em_rsv_expired(in->until, now)) { o.state = EM_RSV_EXPIRED; goto done; }
+    /* F04: an SoC outside 0..100 % is "no data" like NAN -- clamped to 100 %
+     * it read "held already" and the reserve was never charged for. */
+    if (!(in->cap_kwh > 0.0f) || !em_soc_known(in->soc_pct) || !isfinite(in->target_pct) ||
+        !(in->charge_kw > 0.0f) || !in->price_ct) {
+        o.state = EM_RSV_NODATA;
+        goto done;
+    }
+    uint16_t n = in->n < EM_MAX_SLOTS ? in->n : EM_MAX_SLOTS;
+    if (in->until > in->t0 + (int64_t)n * EM_SLOT_S) { o.state = EM_RSV_PENDING; goto done; }
+
+    /* Slots that end by the deadline. */
+    uint16_t nb = (uint16_t)((in->until - in->t0) / EM_SLOT_S);
+    if (nb > n) nb = n;
+    float frac0 = (float)(in->t0 + EM_SLOT_S - now) / (float)EM_SLOT_S;
+    if (frac0 < 0.0f) frac0 = 0.0f;
+    if (frac0 > 1.0f) frac0 = 1.0f;
+
+    float eta  = in->eta_chg > 0.0f && in->eta_chg <= 1.0f ? in->eta_chg : 1.0f;
+    float smax = isfinite(in->soc_max_pct) && in->soc_max_pct > 0.0f && in->soc_max_pct < 100.0f
+                 ? in->soc_max_pct : 100.0f;
+    float soc  = in->soc_pct;                            /* inside 0..100, see above */
+    /* The upper limit is hard: the charge goes that far and no further. */
+    float goal = in->target_pct < smax ? in->target_pct : smax;
+    float cap  = isfinite(in->max_chg_ct) && in->max_chg_ct > 0.0f ? in->max_chg_ct : 0.0f;
+
+    /* PV surplus before the deadline, as far as it is counted on. */
+    float share = isfinite(in->pv_share) && in->pv_share > 0.0f ? (in->pv_share < 1.0f ? in->pv_share : 1.0f) : 0.0f;
+    if (share > 0.0f && in->pv_kw) {
+        float sur = 0.0f;
+        for (uint16_t i = 0; i < nb; i++) {
+            float pv = isfinite(in->pv_kw[i]) ? in->pv_kw[i] : 0.0f;
+            float ld = in->load_kw && isfinite(in->load_kw[i]) ? in->load_kw[i] : 0.0f;
+            if (pv > ld) sur += (pv - ld) * DT_H * (i == 0 ? frac0 : 1.0f);
+        }
+        o.pv_kwh = sur * share;
+    }
+
+    float per_pct = in->cap_kwh / 100.0f / eta;          /* AC kWh per % SoC */
+    float gap  = goal - soc;                             /* % still missing  */
+    /* Within half a percent the target counts as held (the same tolerance
+     * the regular BYD charge ends on): no charge for the last few Wh. */
+    float need = gap > 0.5f ? gap * per_pct - o.pv_kwh : 0.0f;
+    if (need < 0.01f) need = 0.0f;
+    o.need_kwh = need;
+
+    for (uint16_t i = 0; i < nb; i++) {
+        if (!isfinite(in->price_ct[i]) || (cap > 0.0f && in->price_ct[i] > cap)) continue;
+        if (rsv_slot_kwh(in, i, frac0) <= 0.0f) continue;
+        o.avail++;
+    }
+
+    /* Cheapest first until the need is covered. Without a mask of its own
+     * (chg == NULL) the choice is remembered as "the last one taken": the
+     * next is the cheapest slot after it in (price, index) order. */
+    float left = need;
+    float lp = -INFINITY;
+    int   li = -1;
+    while (left > 0.0f) {
+        int best = -1;
+        for (uint16_t i = 0; i < nb; i++) {
+            float p = in->price_ct[i];
+            if (!isfinite(p) || (cap > 0.0f && p > cap)) continue;
+            if (rsv_slot_kwh(in, i, frac0) <= 0.0f) continue;
+            if (p < lp || (p == lp && (int)i <= li)) continue;        /* taken */
+            if (best < 0 || p < in->price_ct[best]) best = i;
+        }
+        if (best < 0) break;                             /* nothing allowed is left */
+        lp = in->price_ct[best];
+        li = best;
+        float k = rsv_slot_kwh(in, (uint16_t)best, frac0);
+        if (k > left) k = left;                          /* the last slot ends at the SoC */
+        left       -= k;
+        o.grid_kwh += k;
+        o.cost_ct  += k * in->price_ct[best];
+        o.slots++;
+        if (chg) chg[best] = 1;
+        if (o.first < 0 || best < o.first) o.first = (int16_t)best;
+        if (best > o.last) o.last = (int16_t)best;
+    }
+
+    /* Where it gets: what is in now plus what is bought and what the sun is
+     * counted on for; never above the goal (the charge ends there). */
+    float got = soc;                                     /* held already */
+    if (gap > 0.5f)
+        got = left <= 0.0f ? goal : soc + (o.grid_kwh + o.pv_kwh) / per_pct;
+    if (got > goal && gap > 0.5f) got = goal;
+    o.soc_at_pct = got;
+    /* Not reachable: the allowed slots do not cover the need, or the target
+     * lies above the upper limit and the battery is not there already. */
+    bool shortfall = left > 0.0f || (goal < in->target_pct && soc < in->target_pct - 0.5f);
+    o.state       = shortfall ? EM_RSV_SHORT : EM_RSV_OK;
+    o.unreachable = shortfall;
+    o.in_force    = true;
+
+done:
+    if (out) *out = o;
+    return o.slots;
 }

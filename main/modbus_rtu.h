@@ -105,15 +105,93 @@ typedef struct {
     bool     online;     /* master: Deye responded                         */
     uint32_t polls;      /* master: ok reads; slave: requests served       */
     uint32_t errs;
-    float    a, b;       /* master: deye_w, deye_soc; slave: grid_w served  */
+    float    a, b;       /* master: deye_w, deye_soc; slave: grid_w served.
+                          * deye_soc is NAN while register 588 holds no
+                          * percentage (mb_deye_live_t.bat_soc_ok)          */
 } mb_rtu_bus_status_t;
 
 typedef struct {
     mb_rtu_bus_status_t bus[MB_RTU_BUSES];
+    int8_t deye_bus;     /* the Deye control bus (modbus_rtu_deye_bus), -1 = none */
 } mb_rtu_status_t;
 
 esp_err_t   modbus_rtu_start(void);
+/* True only when modbus_rtu_start() created EVERYTHING the module needs
+ * locally: the mutex for Deye register requests, both bridge slots and both
+ * bus tasks. The request mutex used to go unchecked -- without it every
+ * modbus_rtu_deye_read/_write ends at once with -101, and the start still
+ * reported success. For the start-up check (OTA confirmation). */
+bool        modbus_rtu_started(void);
 void        modbus_rtu_get_status(mb_rtu_status_t *out);
+
+/* ---------------- which bus is "the Deye" ------------------------------
+ * Both buses may be MASTER. Everything that means THE Deye -- the register
+ * access behind /deye and deye_ctrl (modbus_rtu_deye_read/_write), the live
+ * values, the battery reading for the energy flow -- belongs to exactly ONE
+ * of them, the control bus: the enabled master with the lowest index. Both
+ * bus tasks used to serve the one global request with their own slave id, so
+ * a write could go out on bus 0 and its read-back on bus 1, and the live
+ * values alternated between two inverters.
+ * A second master stays what it is useful for: a bus for the TCP bridge. It
+ * is not polled on our own and never sees a Deye write. */
+static inline int mb_rtu_deye_bus_of(const mb_rtu_cfg_t *c)
+{
+    for (int i = 0; i < MB_RTU_BUSES; i++)
+        if (c->bus[i].enabled && c->bus[i].role == MB_RTU_MASTER) return i;
+    return -1;
+}
+int         modbus_rtu_deye_bus(void);       /* -1 = no enabled master bus */
+
+/* ---------------- the control target, bound to an intervention ---------
+ * A forced mode is written to ONE inverter: the control bus and the slave id
+ * of that moment. Taking it back must reach the same device. The
+ * configuration could be changed in between -- a second master enabled below
+ * the control bus, another slave id -- and "Normal" then went to a different
+ * device and was booked as done.
+ *
+ * modbus_rtu_deye_target() names the device every Deye access goes to right
+ * now (bus -1 / slave 0 = none). While the target is LOCKED (deye_ctrl: a
+ * forced mode is in force or Normal is still owed), modbus_rtu_set_cfg() and
+ * the settings import refuse every change that would move it
+ * (ESP_ERR_INVALID_STATE): another control bus, another slave id or baud rate
+ * on it, its role or its switch, or enabling a master with a lower index that
+ * would take over. Everything else -- the other bus, the bridge, the hold
+ * window -- stays changeable. With no target at all (no enabled master)
+ * nothing is bound to a device and nothing is refused.
+ * The lock lives in RAM: after a restart the owner sets it again. */
+void        modbus_rtu_deye_target(int *bus, uint8_t *slave);
+void        modbus_rtu_deye_target_lock(bool on);
+bool        modbus_rtu_deye_target_locked(void);
+
+/* Pick the control target AND lock it, in one step. Reading the target and
+ * setting the lock as two calls left a gap: a configuration change in between
+ * moved the target, and the order was then bound to a device it was never
+ * meant for. This runs under the same lock as modbus_rtu_set_cfg(), which
+ * holds it from its target check until the new configuration is in force --
+ * so a change either happens completely before (the new target is returned
+ * and locked) or is refused afterwards.
+ * ESP_OK: *bus / *slave name the target and it is locked (it stays locked if
+ * it already was). ESP_ERR_NOT_FOUND: no enabled master, nothing to bind an
+ * order to; NOTHING was locked, *bus = -1, *slave = 0 -- the caller must
+ * refuse the order instead of storing it for a device configured later.
+ * Release with modbus_rtu_deye_target_lock(false). */
+esp_err_t   modbus_rtu_deye_target_acquire(int *bus, uint8_t *slave);
+
+/* The rule, pure: would going from `cur` to `next` move the control target?
+ * Both configurations as they are stored (defaults filled in). */
+static inline bool mb_rtu_target_moves(const mb_rtu_cfg_t *cur, const mb_rtu_cfg_t *next)
+{
+    int cb = mb_rtu_deye_bus_of(cur), nb = mb_rtu_deye_bus_of(next);
+    if (cb < 0) return false;            /* nothing is bound to a device      */
+    if (nb != cb) return true;           /* gone, or another bus takes over   */
+    return cur->bus[cb].slave_id != next->bus[cb].slave_id ||
+           cur->bus[cb].baud     != next->bus[cb].baud;
+}
+
+/* What modbus_rtu_set_cfg() would say to `next`, without storing anything:
+ * ESP_ERR_INVALID_STATE while the target is locked and `next` moves it, else
+ * ESP_OK. For writers that store the blob themselves (the settings import). */
+esp_err_t   modbus_rtu_cfg_check(const mb_rtu_cfg_t *next);
 
 /* Grid setpoint (W) for the zero-export trick: the SLAVE emulation reports
  * (real grid - setpoint) to the Deye, so the Deye drives the real grid point to
@@ -158,16 +236,64 @@ typedef struct {
     float    served_total;
     float    served_v[3];     /* voltage / current the emulation synthesises  */
     float    served_i[3];
-    uint32_t requests;        /* SDM630 requests answered since boot          */
-    uint32_t age_ms;          /* since the last answered request (0 = never)  */
+    /* What the Deye ASKS and what we ANSWER are counted apart. `requests`
+     * used to count answers only, so an emulation that had gone silent on
+     * purpose (grid reading stale, bridge over) looked exactly like a Deye
+     * that had stopped asking -- and after five minutes the display told the
+     * operator to cut the power. */
+    uint32_t requests;        /* valid SDM630 requests RECEIVED since boot
+                               * (our id, FC03/04, CRC ok) -- answered or not */
+    uint32_t age_ms;          /* since the last such request (0 = never)      */
+    uint32_t answered;        /* ...of which we sent an answer                */
+    uint32_t answer_age_ms;   /* since the last answer sent (0 = never)       */
+    uint32_t skipped;         /* ...of which we deliberately left unanswered
+                               * (quiet, see below)                           */
     bool     slave_running;   /* a bus is actually in SDM630-slave mode       */
     bool     quiet;           /* bridge over: emulation is not answering      */
     uint16_t hold_s;          /* the bridge window in force (0 = never quiet) */
     uint32_t stale_s;         /* seconds the grid reading has been stale      */
+    bool     phase_est;       /* served phases are ESTIMATED: the previous
+                               * phase split shifted to the newer total
+                               * (MB_SPLIT_EST, modbus_tcp.h)                 */
+    /* Everything above `requests` is a PREVIEW, recomputed at the moment of
+     * the call. This is the last answer that really went out on the wire --
+     * the last one that CARRIED power registers: an answer to a voltage or
+     * frequency request tells the Deye nothing about the grid. */
+    bool     sent_valid;      /* such an answer has been sent since boot      */
+    bool     sent_fresh;      /* it carried a real reading (false = 0 W bridge) */
+    float    sent_p[3];
+    float    sent_total;
 } mb_served_t;
 
 void        modbus_rtu_get_served(mb_served_t *out);
 void        modbus_rtu_get_manip(mb_manip_cfg_t *out);
+
+/* ---------------- is the Deye fed a real grid reading? -----------------
+ * For the alarm "Regelzaehler veraltet". It used to look at mb_served_t.quiet
+ * -- the emulation's silence -- which is only updated when the Deye asks, and
+ * is never reached at all with unbounded bridging (slave_hold_s = 255): a
+ * meter dead for hours raised nothing. This goes by the AGE of the control
+ * value itself, whoever asks, and names bridging and deliberate silence as
+ * states of their own:
+ *   NONE     no grid meter is configured -- nothing that could be stale
+ *   FRESH    the reading is younger than MB_CTRL_MAX_AGE_MS
+ *   BRIDGED  stale; a meter bus answers 0 W (inside the bridge window, or
+ *            for good with unbounded bridging)
+ *   SILENT   stale for longer than the bridge window; the meter bus stays
+ *            silent on purpose, the Deye falls back to its own CT
+ *   STALE    stale, and no bus emulates a meter: nothing regulates on it
+ * Everything except NONE and FRESH means "the grid meter is stale".
+ * *age_ms (optional): age of the last reading, UINT32_MAX when there has
+ * been none since the meter was configured or chosen. */
+typedef enum {
+    MB_GRID_FEED_NONE = 0,
+    MB_GRID_FEED_FRESH,
+    MB_GRID_FEED_BRIDGED,
+    MB_GRID_FEED_SILENT,
+    MB_GRID_FEED_STALE,
+} mb_grid_feed_t;
+mb_grid_feed_t modbus_rtu_grid_feed_state(uint32_t *age_ms);
+const char    *modbus_rtu_grid_feed_text(mb_grid_feed_t st);   /* German, "" for NONE/FRESH */
 
 /* A standing intervention must not outlive the person who started it: phase
  * manipulation switches itself off after this long, and a restart switches it
@@ -206,12 +332,30 @@ typedef struct {
 
 typedef struct {
     bool     valid;        /* at least one block has ever been read        */
-    bool     online;       /* the last poll round answered                 */
+    bool     online;       /* the last poll round answered -- and it is not
+                            * older than MB_DEYE_ONLINE_MAX_AGE_MS: a round
+                            * that never comes (requests jumping the queue,
+                            * a stuck task) used to leave this true for ever */
     uint8_t  blocks;       /* MB_DEYE_BLK_* that answered last round       */
     uint32_t age_ms;       /* since the last successful round (0 = never)  */
 
-    /* Battery (586..592). p is + discharge / - charge, like the RTU status. */
+    /* Battery (586..592). p is + discharge / - charge, like the RTU status.
+     *
+     * The state of charge has its own validity, apart from the block's: the
+     * read can succeed and register 588 still hold 0xFFFF or a number above
+     * 100. bat_soc is NAN then -- never the raw 65535, which passed every
+     * "above the lower limit" test -- and bat_soc_ok is false, while power,
+     * voltage, current and temperature of the same answer stay measurements
+     * (MB_DEYE_BLK_BAT stays set). 0 % and 100 % are valid values.
+     *   bat_soc_ok  bat_soc was MEASURED, as a percentage, in a round that
+     *               still counts (true implies online and MB_DEYE_BLK_BAT).
+     *               False: the register held no percentage, the battery read
+     *               failed, or the record has aged out -- bat_soc is then NAN
+     *               or an older value, and nothing may act on it.
+     * A consumer that watches a limit goes by modbus_rtu_deye_soc() as
+     * before: the last GOOD value with the age of its measurement. */
     float bat_temp, bat_v, bat_soc, bat_p, bat_i;
+    bool  bat_soc_ok;
 
     /* Grid side (598..625). Sign follows the meter convention: + = import.
      * `inner` is the inverter's internal transformer measurement, `ct` the
@@ -236,7 +380,10 @@ typedef struct {
     float ups_p[3], ups_total;                    /* backup (UPS) output   */
     float load_v[3], load_i[3], load_p[3], load_total, load_freq;
 
-    /* PV strings (672..683). pv_total is the sum of the four string powers. */
+    /* PV strings (672..683). pv_total is the sum of the four string powers.
+     * Like every block: a measurement of THIS round only while
+     * (blocks & MB_DEYE_BLK_PV) is set -- otherwise the numbers are those of
+     * an earlier round, carried over (pv_forecast.c leaves a gap then). */
     float pv_p[4], pv_v[4], pv_i[4], pv_total;
 
     /* Conversion energy in Wh, integrated by poll_deye over the rounds in
@@ -276,6 +423,24 @@ typedef struct {
 } mb_deye_live_t;
 
 #define MB_DEYE_ECTR_POLL_MS 30000
+
+/* Past this age of the last successful battery read the Deye no longer counts
+ * as online (5 poll intervals). */
+#define MB_DEYE_ONLINE_MAX_AGE_MS 10000
+
+/* The Deye's state of charge together with the age of its MEASUREMENT.
+ * The age counts on a monotonic clock from the moment register 588 was last
+ * read successfully -- it grows through failed reads, through rounds that
+ * never happen and through anything else that does not deliver a new value,
+ * and nothing but a new measurement resets it. A consumer that watches a
+ * limit must go by this age, not by `online`/`valid`: a formally valid value
+ * from three minutes ago is no basis for "still above the limit".
+ *   modbus_rtu_deye_soc_age_ms()  UINT32_MAX = never measured (since boot or
+ *                                 since the control bus was reconfigured)
+ *   modbus_rtu_deye_soc()         false = never measured; else *soc (%) and
+ *                                 *age_ms, either may be NULL */
+uint32_t    modbus_rtu_deye_soc_age_ms(void);
+bool        modbus_rtu_deye_soc(float *soc, uint32_t *age_ms);
 
 /* ---------------- efficiency by power (the curve) ----------------------
  * Every round that counts for the sums above also lands in a power bin, so
@@ -327,6 +492,49 @@ bool        modbus_rtu_hold_active(void);
  * in force, and neither lifts the other. */
 void        modbus_rtu_set_lock(uint32_t for_s);
 bool        modbus_rtu_lock_active(void);
+
+/* What has become of a hold/lock. A running timer alone (hold_active /
+ * lock_active) only says that it was ASKED for. The hold works through the
+ * meter emulation and needs three more things: a fresh grid reading, a fresh
+ * output reading of the Deye, and a Deye that actually polls our slave bus.
+ * Without any one of them nothing is corrected and the battery keeps
+ * discharging behind a display that says "gesperrt".
+ *   requested  a hold or lock timer is running
+ *   sent       the last answer with POWER registers that went out on the
+ *              UART (not older than MB_HOLD_SENT_MAX_MS) carried the hold
+ *              correction. An answer to a voltage or frequency request, or
+ *              one the UART did not take, does not count: nothing of the
+ *              correction reached the Deye with it.
+ *   effect     MB_HOLD_EFFECT_*: measured at the battery register
+ *   violated   the battery has been discharging for longer than
+ *              MB_HOLD_TOL_S although a hold is requested */
+#define MB_HOLD_SENT_MAX_MS   10000
+#define MB_HOLD_TOL_S         90      /* the Deye ramps down over some seconds */
+#define MB_HOLD_TOL_W         150.0f  /* standby + register noise              */
+enum {
+    MB_HOLD_EFFECT_UNKNOWN = 0,   /* no fresh battery reading                 */
+    MB_HOLD_EFFECT_OK,            /* battery is not discharging               */
+    MB_HOLD_EFFECT_PENDING,       /* still discharging, inside the tolerance  */
+    MB_HOLD_EFFECT_NONE,          /* still discharging past it -> violated    */
+};
+enum {
+    MB_HOLD_WHY_OK = 0,
+    MB_HOLD_WHY_NO_SLAVE,         /* no bus in meter (slave) mode             */
+    MB_HOLD_WHY_NOT_POLLED,       /* the Deye does not ask / we stay silent   */
+    MB_HOLD_WHY_GRID_STALE,       /* no fresh grid reading: 0 W is served     */
+    MB_HOLD_WHY_NO_OUTPUT,        /* no fresh Deye output reading             */
+};
+typedef struct {
+    bool     requested;
+    bool     sent;
+    uint8_t  why;            /* MB_HOLD_WHY_*: why nothing is sent (requested && !sent) */
+    uint8_t  effect;         /* MB_HOLD_EFFECT_* (UNKNOWN when not requested)  */
+    bool     violated;
+    uint32_t discharge_s;    /* how long the battery has been discharging under the hold */
+    float    bat_w;          /* battery power, + discharge (NAN = unknown)     */
+} mb_hold_state_t;
+void        modbus_rtu_get_hold_state(mb_hold_state_t *out);
+const char *modbus_rtu_hold_why_text(uint8_t why);   /* German, "" for OK */
 /* Start the curve over (user action). Saved to NVS right away. */
 void        modbus_rtu_reset_eff_curve(void);
 
@@ -337,9 +545,32 @@ void        modbus_rtu_reset_deye_eff(void);
 
 /* On-demand Deye holding-register access for the /deye web page, served by the
  * Deye-master bus task between polls (no UART contention). Read up to 64 regs
- * (FC03) or write one (FC06). Return 0 on success, negative on error/timeout. */
+ * (FC03) or write one (FC06). Return 0 on success, negative on error/timeout.
+ *
+ * Every request is bound to its target when it is queued: the control bus and
+ * its slave id (modbus_rtu_deye_target) together with the bus configuration
+ * they were read from, and a running request number. It is sent only while
+ * that configuration is still in force, to the slave id it carries, and its
+ * answer is handed to that request number alone. If the bus configuration
+ * changes while it waits or while its answer is on the way, it ends with
+ * MB_DEYE_REQ_ERR_TARGET: it is not re-addressed to the device configured
+ * now, and a write is then NOT confirmed (it may or may not have reached the
+ * old device) -- read back before assuming anything.
+ *   -100  bad arguments            -101  module not started
+ *   -102  another request did not finish in time
+ *   -103  no control bus (at once), or the bus task did not come round (3 s)
+ *   MB_DEYE_REQ_ERR_TARGET  see above; from the _at variants also: the device
+ *                            named is not the control target
+ *   -1..-4, -10  the exchange itself (timeout, wrong id/function, CRC, echo)
+ * The _at variants name the device the caller means -- the one it locked
+ * with modbus_rtu_deye_target_acquire(), say: nothing is sent unless exactly
+ * that (bus, slave) is the control target. */
+#define MB_DEYE_REQ_ERR_TARGET (-110)
 int         modbus_rtu_deye_read(uint16_t addr, uint16_t count, uint16_t *out);
 int         modbus_rtu_deye_write(uint16_t addr, uint16_t val);
+int         modbus_rtu_deye_read_at(int bus, uint8_t slave, uint16_t addr,
+                                    uint16_t count, uint16_t *out);
+int         modbus_rtu_deye_write_at(int bus, uint8_t slave, uint16_t addr, uint16_t val);
 void        modbus_rtu_get_cfg(mb_rtu_cfg_t *out);
 esp_err_t   modbus_rtu_set_cfg(const mb_rtu_cfg_t *cfg);
 const char *modbus_rtu_role_name(uint8_t role);
@@ -357,7 +588,11 @@ const char *modbus_rtu_role_name(uint8_t role);
  *   req  = [slave id][PDU...]   WITHOUT CRC (it is appended here)
  *   resp = [slave id][PDU...]   WITHOUT CRC (it is verified and stripped)
  * Returns the response length (>0) or a negative error. Only buses that
- * modbus_rtu_bus_can_gateway() accepts are served. */
+ * modbus_rtu_bus_can_gateway() accepts are served -- and that is checked
+ * again when the frame is sent: a frame parked under a bus configuration
+ * that has changed since, or for a bus that is no bridge bus any more, ends
+ * with MB_RTU_TXN_ERR_CFG and nothing goes onto the wire. */
+#define MB_RTU_TXN_ERR_CFG (-109)
 int  modbus_rtu_txn(int bus, const uint8_t *req, int req_len,
                     uint8_t *resp, int resp_max, uint32_t timeout_ms);
 

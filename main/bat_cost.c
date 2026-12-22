@@ -18,7 +18,13 @@ static const char *TAG = "bat_cost";
 #define DEF_ETA         0.95f   /* Deye, until its long-term measurement has  */
 #define MIN_LT_WH       5000.0  /* ... this much energy behind it             */
 
-/* NVS record. Fields are only ever appended. */
+/* NVS record. Fields are only ever appended. Each battery's part (pot, have
+ * flag, counters) is judged on its own when it is loaded (load_part); a
+ * negative price inside the plausible band is a value.
+ * Going BACK to a build up to 439: the layout is the same, but that loader
+ * drops the WHOLE record when one of the two prices is negative -- both
+ * batteries then start again at the feed-in tariff with empty counters.
+ * Nothing is misread. */
 typedef struct {
     bc_pack_t  deye, byd;
     bc_stats_t sd, sb;
@@ -55,18 +61,55 @@ static void save(bool force)
 
 void bat_cost_save_now(void) { save(true); }
 
+/* F10: ONE battery's part of the stored record, judged on its own. A price
+ * that is no number or lies outside the plausible band (bat_cost_calc.h) --
+ * a NEGATIVE one inside the band is a value -- resets that battery's pot: it
+ * starts again at the feed-in tariff when it is next seen. Its counters stay
+ * unless they are broken themselves. The loader used to ask both prices for
+ * ">= 0" at once: one negative price (which the mixing computes at negative
+ * grid prices) dropped the whole record, the other battery's price, grid
+ * share and counters included. */
+static void load_part(const char *name, bc_pack_t *p, bc_stats_t *st, uint8_t *have)
+{
+    *have = *have ? 1 : 0;
+    if (*have && !bc_pack_ok(p)) {
+        ESP_LOGW(TAG, "stored %s price not plausible (%.2f ct/kWh, grid share %.2f): this battery starts again "
+                 "at the feed-in tariff", name, p->ct, p->grid);
+        *have = 0;
+    }
+    if (!*have) memset(p, 0, sizeof(*p));
+    if (!bc_stats_ok(st)) {
+        ESP_LOGW(TAG, "stored %s counters not plausible: reset", name);
+        memset(st, 0, sizeof(*st));
+    }
+}
+
 void bat_cost_init(void)
 {
     rec_t r;
     memset(&r, 0, sizeof(r));
-    if (nvs_store_get_bat_cost(&r, sizeof(r)) == ESP_OK &&
-        isfinite(r.deye.ct) && isfinite(r.byd.ct) && r.deye.ct >= 0 && r.byd.ct >= 0) {
+    if (nvs_store_get_bat_cost(&r, sizeof(r)) == ESP_OK) {
+        /* What NVS holds, as it is: a record cleaned below differs from it
+         * and is so written back with the next save. */
+        s_saved = r;
+        load_part("Deye", &r.deye, &r.sd, &r.have_deye);
+        load_part("BYD",  &r.byd,  &r.sb, &r.have_byd);
+        /* The last grid price: a real one or none (then the default applies
+         * until the feed has delivered). */
+        r.have_grid = r.have_grid && isfinite(r.grid_ct) && r.grid_ct > (float)BC_GRID_CT_MIN ? 1 : 0;
+        if (!r.have_grid) r.grid_ct = 0.0f;
+        /* `since` dates the counters: with nothing left to date it starts
+         * over when a battery is first seen. */
+        static const bc_stats_t none;
+        if (r.since < 0 || (!r.have_deye && !r.have_byd && !memcmp(&r.sd, &none, sizeof(none)) &&
+                            !memcmp(&r.sb, &none, sizeof(none))))
+            r.since = 0;
         portENTER_CRITICAL(&s_mux);
         s_rec = r;
         portEXIT_CRITICAL(&s_mux);
-        s_saved = r;
-        ESP_LOGI(TAG, "loaded: Deye %.2f ct/kWh (cells, %.0f %% grid), BYD %.2f ct/kWh",
-                 r.deye.ct, r.deye.grid * 100, r.byd.ct);
+        ESP_LOGI(TAG, "loaded: Deye %s %.2f ct/kWh (cells, %.0f %% grid), BYD %s %.2f ct/kWh",
+                 r.have_deye ? "at" : "not priced,", r.deye.ct, r.deye.grid * 100,
+                 r.have_byd ? "at" : "not priced,", r.byd.ct);
     }
     s_view.deye.content_kwh = s_view.byd.content_kwh = NAN;
     /* No shutdown handler of its own: IDF has room for five, and they are
@@ -119,20 +162,28 @@ void bat_cost_tick(int64_t now, const em_cfg_t *c, float price_now_ct)
     bc_bat_t deye = { NAN, NAN, ec_d, ed_d };
     if (deye_ok) {
         deye.dc_w = l.bat_p;                                 /* cell side, + discharge */
-        if (c->deye_kwh > 0) deye.content_kwh = l.bat_soc / 100.0f * c->deye_kwh;
+        /* F04: only a SoC inside 0..100 % is a content. A register reading
+         * 65535 or 101 was multiplied with the capacity as it came; now the
+         * content is unknown for that step (the power stays usable, so the
+         * Deye still counts as a source while it discharges). */
+        float deye_soc = bat_soc_or_nan(l.bat_soc_ok, l.bat_soc);   /* flag: measured this round */
+        if (c->deye_kwh > 0 && isfinite(deye_soc)) deye.content_kwh = deye_soc / 100.0f * c->deye_kwh;
     }
 
     float rt = (c->byd_eff_pct ? c->byd_eff_pct : EM_DEF_BYD_EFF) / 100.0f;
     float e_b = sqrtf(rt);
     modbus_tcp_status_t ts;
     modbus_tcp_get_status(&ts);
-    bool byd_ok = ts.dev_count && ts.connected && ts.byd_soc > 0.0f;
+    /* B5: an empty BYD (0 %) is priced like any other content; only NAN is
+     * "unknown". */
+    float byd_soc = bat_soc_or_nan(ts.dev_count && ts.connected, ts.byd_soc);
+    bool  byd_ok  = isfinite(byd_soc);
     bc_bat_t byd = { NAN, NAN, e_b, e_b };
     if (byd_ok) {
         /* byd_w is the battery's share on the AC side (+ discharge): back to
          * the cells with the assumed efficiency */
         byd.dc_w = ts.byd_w > 0 ? ts.byd_w / e_b : ts.byd_w * e_b;
-        if (c->byd_kwh > 0) byd.content_kwh = ts.byd_soc / 100.0f * c->byd_kwh;
+        if (c->byd_kwh > 0) byd.content_kwh = byd_soc / 100.0f * c->byd_kwh;
     }
 
     float grid_w = NAN;
@@ -151,7 +202,13 @@ void bat_cost_tick(int64_t now, const em_cfg_t *c, float price_now_ct)
         r.grid_ct = g; r.have_grid = hg;
         ESP_LOGI(TAG, "reset: both batteries start again at the feed-in tariff");
     }
-    bool live = isfinite(price_now_ct) && price_now_ct > -100.0f;
+    /* F11: the price is the one of THIS moment (energy_mgr: price_at(now)).
+     * NAN -- a gap in the prices -- is "unknown": nothing is valued in this
+     * round (no step, no counter moves; the pots keep their prices). The
+     * last real price used to stand in, and a gap was booked at the price of
+     * the quarter hour before it. grid_ct below is only what is SHOWN
+     * (grid_live says whether it is the price of now). */
+    bool live = isfinite(price_now_ct) && price_now_ct > (float)BC_GRID_CT_MIN;
     if (live) { r.grid_ct = price_now_ct; r.have_grid = 1; }
     float grid_ct = r.have_grid ? r.grid_ct : DEF_GRID_CT;
 
@@ -162,12 +219,12 @@ void bat_cost_tick(int64_t now, const em_cfg_t *c, float price_now_ct)
         if (!r.have_byd  && bc_bat_known(&byd))  { bc_pack_init(&r.byd,  c->feedin_ct, byd.eta_c);  r.have_byd  = 1; }
         if ((r.have_deye || r.have_byd) && !r.since) r.since = now;
 
-        if (grid_ok && dt_h > 0 && dt_h * 3600 <= MAX_STEP_S) {
+        if (live && grid_ok && dt_h > 0 && dt_h * 3600 <= MAX_STEP_S) {
             /* a battery without a pot yet is no source either */
             bc_bat_t d = deye, b = byd;
             if (!r.have_deye) d.content_kwh = d.dc_w = NAN;
             if (!r.have_byd)  b.content_kwh = b.dc_w = NAN;
-            bc_step(&r.deye, &r.byd, &d, &b, grid_w, grid_ct, c->feedin_ct, dt_h, &r.sd, &r.sb);
+            bc_step(&r.deye, &r.byd, &d, &b, grid_w, price_now_ct, c->feedin_ct, dt_h, &r.sd, &r.sb);
         }
     }
 

@@ -73,6 +73,13 @@ void pv_forecast_tick(int64_t now);
  * Callable from any task. */
 void pv_forecast_request(void);
 
+/* Elevation of the sun above the horizon in degrees at unix time t, for the
+ * location of the PV forecast. False when it cannot be said: the clock is not
+ * set, no location is entered, or the first tick has not run yet. For anyone
+ * who must tell an inverter that sleeps at night from one that is missing by
+ * day (modbus_tcp.c, mb_pv_src_judge). Callable from any task. */
+bool pv_forecast_sun_elev(int64_t t, float *elev_deg);
+
 /* Copy of the current forecast, taken under a spinlock; callable from any
  * task. pv_fc_t is ~18 kB: pass a static PSRAM buffer, never one on the stack. */
 void pv_forecast_get(pv_fc_t *out);

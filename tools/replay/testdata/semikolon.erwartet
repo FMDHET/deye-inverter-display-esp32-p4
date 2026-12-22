@@ -1,0 +1,33 @@
+# Dieselben Zahlen wie zweipreis.erwartet: Semikolon und Dezimalkomma duerfen
+# am Ergebnis nichts aendern.
+tag=2026-06-02
+viertelstunden=96
+luecken=0
+messzeit_kurz=0
+messzeit_unbekannt=0
+start_soc=10.0
+a.bezug_kwh=25.20
+a.einspeisung_kwh=0.00
+a.kosten_eur=8.19
+a.erloes_eur=0.00
+a.netzladung_kwh=0.00
+a.laden_slots=0
+a.halten_slots=0
+a.soc_ende=10.0
+a.soc_min=10.0
+a.ohne_plan_eur=8.19
+b.bezug_kwh=25.86
+b.einspeisung_kwh=0.00
+b.kosten_eur=5.97
+b.erloes_eur=0.00
+b.netzladung_kwh=8.53
+b.laden_slots=8
+b.halten_slots=12
+b.laden_preis_max_ct=10.00
+b.soc_ende=10.0
+b.soc_min=10.0
+b.ohne_plan_eur=8.19
+diff.bezug_kwh=0.66
+diff.saldo_eur=-2.22
+diff.endbestand_kwh=0.00
+exit=0

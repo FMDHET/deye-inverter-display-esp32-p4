@@ -38,6 +38,8 @@ if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)
   .warn{background:#f5a23a;color:#0b0d10}
   .danger{background:#f07a70;color:#0b0d10}
   .ghost{background:var(--ghost);color:var(--fg);border:1px solid var(--bdi)}
+  .note{border-color:var(--err);font-size:14px}
+  .note p{margin:.5em 0;color:var(--fg)}
   button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
   .bar{height:10px;background:var(--barbg);border-radius:6px;overflow:hidden;margin:6px 0;display:none}
   .bar>div{height:100%;width:0;background:#4cd97b;transition:width .15s}
@@ -56,6 +58,44 @@ if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)
     <div class="kv"><span>Laufzeit</span><b id="upt">&hellip;</b></div>
     <div class="kv"><span>Letzter Neustart</span><b id="rst">&hellip;</b></div>
     <div class="kv"><span>IDF</span><b id="idf">&hellip;</b></div>
+    <div class="kv"><span>Startpr&uuml;fung</span><b id="prob">&hellip;</b></div>
+    <div class="kv"><span>Einstellungsspeicher</span><b id="nvs">&hellip;</b></div>
+  </div>
+
+  <!-- Nur sichtbar, wenn die laufende Firmware unbestaetigt ist UND ihre
+       Startpruefung nicht bestanden hat: dann nimmt das Geraet ein
+       gewoehnliches Update nicht an (es wuerde die Rueckkehr aufheben). -->
+  <div class="card note" id="probCard" style="display:none">
+    <b>Die laufende Firmware ist nicht best&auml;tigt.</b>
+    <p id="probTxt"></p>
+    <p>Solange das so bleibt, kehrt beim n&auml;chsten Neustart von selbst die vorige
+       Version zur&uuml;ck. Ein gew&ouml;hnliches Update nimmt das Ger&auml;t in diesem Zustand
+       nicht an, weil es diese R&uuml;ckkehr stillschweigend aufheben w&uuml;rde.</p>
+    <p><b>Empfohlen:</b> unten &bdquo;Auf vorigen Slot wechseln&ldquo; &ndash; die vorige Version l&auml;uft sofort wieder.</p>
+    <p><b>Reparatur-Upload:</b> spielt trotzdem eine neue Firmware ein. Dazu wird die laufende
+       Version vorab best&auml;tigt &ndash; <b>die automatische R&uuml;ckkehr ist damit aufgegeben</b>,
+       auch wenn der Upload abbricht. Danach hilft nur noch ein weiterer Upload, der
+       Rollback-Knopf oder ein USB-Kabel.</p>
+    <button class="danger" onclick="repairFlash()">Reparatur-Upload (gibt die automatische R&uuml;ckkehr auf)</button>
+  </div>
+
+  <!-- Nur sichtbar, wenn NVS beim Start nicht geoeffnet werden konnte. -->
+  <div class="card note" id="nvsCard" style="display:none">
+    <b>Der Einstellungsspeicher ist nicht lesbar.</b>
+    <p id="nvsTxt"></p>
+    <p>Die Firmware hat <b>nichts gel&ouml;scht</b>: die Daten liegen noch im Ger&auml;t. Bis dahin
+       l&auml;uft es mit Werkseinstellungen, kann nichts speichern, nimmt keinen neuen Zwangsbetrieb
+       an Deye oder Fronius an und nimmt von sich aus nichts zur&uuml;ck &ndash; es wei&szlig; nicht, was
+       zur&uuml;ckzunehmen w&auml;re.</p>
+    <p><b>Ausweg 1:</b> die Firmware zur&uuml;ckholen, die den Speicher geschrieben hat (Rollback
+       unten oder deren Datei einspielen) &ndash; dann ist alles wieder da.</p>
+    <p><b>Ausweg 2:</b> l&ouml;schen. Verloren gehen dann <b>alle Einstellungen, die WLAN-Zug&auml;nge
+       und Passw&ouml;rter</b> &ndash; und die <b>R&uuml;cknahmedaten</b>: ob der Deye in einem
+       Zwangsbetrieb steht und an welcher Adresse, und die Originalwerte des Fronius. Die
+       Wechselrichter selbst werden dadurch nicht zur&uuml;ckgestellt: vorher an beiden pr&uuml;fen,
+       dass kein Zwangsbetrieb l&auml;uft. Ohne gespeichertes WLAN ist das Ger&auml;t nach einem
+       Neustart nur noch &uuml;ber sein Notfall-WLAN erreichbar.</p>
+    <button class="danger" onclick="nvsErase()">Einstellungsspeicher l&ouml;schen &hellip;</button>
   </div>
 
   <h2>Firmware (deye_display.bin)</h2>
@@ -106,8 +146,81 @@ if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)
       var rst = j.reset || '-', bad = ['PANIC','INT_WDT','TASK_WDT','WDT','BROWNOUT'].indexOf(rst) >= 0;
       var e = document.getElementById('rst'); e.textContent = rst; e.className = bad ? 'bad' : '';
       document.getElementById('idf').textContent = j.idf;
+      showState(j);
       return j;
     });
+  }
+
+  /* Startpruefung und Einstellungsspeicher. Aeltere Firmware liefert die
+   * Felder nicht -- dann bleibt alles wie frueher (Karten zu, Upload frei). */
+  var needRepair = false;
+  var FAIL_NAMES = {
+    nvs: 'Einstellungsspeicher nicht lesbar', wifi_init: 'WLAN-Start fehlgeschlagen',
+    wifi_worker: 'WLAN-Arbeitsaufgabe fehlt (kein Wiederverbinden)',
+    energy_mgr: 'Energiemanager nicht gestartet', energy_mgr_not_started: 'Energiemanager nicht gestartet',
+    energy_mgr_stuck: 'Energiemanager steht', http_server: 'Webserver', modbus_tcp: 'Modbus TCP',
+    modbus_rtu: 'RS485', deye_ctrl: 'Deye-Steuerung',
+    ota_confirm_timer: 'Startprüfung konnte nicht anlaufen',
+    ota_confirm_timer_start: 'Startprüfung konnte nicht anlaufen'
+  };
+  function failText(sf){
+    return (sf || '').split(',').filter(function(x){ return x; })
+      .map(function(x){ return FAIL_NAMES[x] || x; }).join(', ');
+  }
+  function showState(j){
+    var p = document.getElementById('prob'), fails = failText(j.start_fail);
+    var pending = (j.on_probation === true) || j.running_state === 'PENDING_VERIFY';
+    var failed = !!j.start_fail || j.probation_failed === true;
+    var t, bad = false;
+    if (pending && failed)      { t = 'nicht bestanden – unbestätigt'; bad = true; }
+    else if (pending)           { t = 'läuft – noch unbestätigt'; }
+    else if (j.repair_confirmed){ t = 'per Reparatur-Upload bestätigt (automatische Rückkehr aufgegeben)'; bad = true; }
+    else if (failed)            { t = 'bestätigt, aber Startfehler: ' + fails; bad = true; }
+    else                        { t = 'bestätigt'; }
+    if (j.confirm_err)          { t += ' – Bestätigen fehlgeschlagen (' + j.confirm_err + '), wird wiederholt'; bad = true; }
+    if (j.wifi_start && j.wifi_start !== 'ok') { t += ' – WLAN-Start: ' + j.wifi_start; bad = true; }
+    p.textContent = t; p.className = bad ? 'bad' : '';
+
+    needRepair = pending && failed;
+    document.getElementById('probCard').style.display = needRepair ? '' : 'none';
+    document.getElementById('probTxt').textContent = 'Startprüfung nicht bestanden: ' + (fails || 'siehe Log') + '.';
+
+    var n = document.getElementById('nvs'), deg = j.nvs === 'degraded';
+    n.textContent = j.nvs ? (deg ? 'nicht lesbar – nichts gelöscht' : 'in Ordnung') : '-';
+    n.className = deg ? 'bad' : '';
+    document.getElementById('nvsCard').style.display = deg ? '' : 'none';
+    document.getElementById('nvsTxt').textContent = 'Grund: ' + (j.nvs_reason || 'unbekannt') + '.';
+  }
+
+  /* Der Reparatur-Upload ist ein eigener Befehl (/ota/repair), kein Schalter
+   * am gewoehnlichen: wer ihn ausloest, hat den Satz davor gelesen. */
+  function repairFlash(){
+    if (busy) return;
+    if (!document.getElementById('fw').files[0]) { setStatus('Bitte zuerst oben eine Firmware-Datei wählen.', true); return; }
+    if (!confirm('Reparatur-Upload: Die laufende, nicht bestandene Firmware wird vorab bestätigt. ' +
+                 'Die automatische Rückkehr zur vorigen Version ist damit aufgegeben – auch wenn ' +
+                 'der Upload abbricht. Wirklich fortfahren?')) return;
+    flash('fw', '/ota/repair', 'fwbar');
+  }
+
+  function nvsErase(){
+    if (busy) return;
+    var w = prompt('Löscht ALLE Einstellungen, WLAN-Zugänge und Passwörter sowie die Rücknahmedaten ' +
+                   'für Deye (Zwangsbetrieb, Adresse) und Fronius (Originalwerte). Das lässt sich nicht ' +
+                   'zurücknehmen. Zum Bestätigen in Großbuchstaben eintippen: ALLES LOESCHEN');
+    if (w !== 'ALLES LOESCHEN') { if (w !== null) setStatus('Nicht gelöscht – Bestätigung stimmte nicht.', true); return; }
+    setBusy(true);
+    fetch('/api/cfg/nvs_erase', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ confirm: w }) })
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        setBusy(false);
+        if (j.ok) setStatus('Einstellungsspeicher gelöscht. Das Gerät läuft mit Werkseinstellungen weiter und kann ' +
+                            'wieder speichern. Jetzt neu einrichten oder die Sicherung einspielen (POST /config).');
+        else setStatus('Nicht gelöscht: ' + (j.err || 'unbekannter Fehler'), true);
+        loadInfo().catch(function(){});
+      })
+      .catch(function(){ setBusy(false); setStatus('Keine Antwort vom Gerät – Zustand oben prüfen.', true); });
   }
 
   /* Nach einem Firmware-OTA startet das Geraet neu und braucht mit WLAN ueber
@@ -134,7 +247,16 @@ if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)
     if (busy) return;
     var f = document.getElementById(inputId).files[0];
     if(!f){ setStatus('Bitte zuerst eine Datei waehlen.'); return; }
-    var isFw = (url === '/ota');
+    var isFw = (url === '/ota' || url === '/ota/repair');
+    /* Das Geraet wuerde ablehnen (409) -- aber erst, waehrend der Browser
+     * schon sendet, und der zeigt dann oft nur "Verbindung getrennt". Also
+     * vorher sagen, warum, und wohin. */
+    if (url === '/ota' && needRepair) {
+      setStatus('Die laufende Firmware ist unbestätigt und hat ihre Startprüfung nicht bestanden. ' +
+                'Ein gewöhnliches Update wird in diesem Zustand nicht angenommen – siehe den Kasten oben: ' +
+                'Rollback (empfohlen) oder Reparatur-Upload.', true);
+      return;
+    }
     /* /ota/fs nimmt jede Datei, die in die Partition passt -- ein Firmware-Abbild
      * dort loescht das Dateisystem und schreibt Muell. Beim Namen nachfragen. */
     if ((isFw && /storage|spiffs/i.test(f.name)) || (!isFw && /firmware|deye_display/i.test(f.name))) {

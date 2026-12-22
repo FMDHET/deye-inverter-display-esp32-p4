@@ -7,6 +7,7 @@
 #include "modbus_tcp.h"
 #include "modbus_rtu.h"
 #include "deye_ctrl.h"
+#include "ctl_who.h"
 #include "ntp_client.h"
 #include "fonts.h"
 #include "lvgl.h"
@@ -96,6 +97,7 @@ static lv_obj_t   *s_deye_mode_btn[DEYE_MODE_COUNT];
 static lv_obj_t   *s_deye_pwr_row;     /* power label+slider block (hidden in Normal) */
 static lv_obj_t   *s_deye_pwr_lbl;
 static lv_obj_t   *s_deye_pwr_slider;
+static lv_obj_t   *s_deye_err_lbl;     /* "order refused" line, hidden until needed */
 static deye_mode_t s_deye_sel_mode;    /* mode currently selected in the popup */
 
 /* ---------- Animated dotted flow lines ---------- */
@@ -723,6 +725,17 @@ static void notice_timer_cb(lv_timer_t *t)
     char line[128] = "";
     lv_color_t col = COL_ERR;
 
+    /* Who regulates the batteries right now (ctl_who.h). A problem there --
+     * Normal owed, an order the inverter did not confirm -- outranks every
+     * other hint; plain information ("Deye · Display · Laden bis 18:30")
+     * shows only when nothing below has anything to say. */
+    static ctl_who_t who_d, who_b, who_a;        /* LVGL task only */
+    ctl_who_deye(&who_d);
+    ctl_who_byd(&who_b);
+    ctl_who_auto(&who_a);
+    const ctl_who_t *who_err = (who_d.show && who_d.level == CTL_WHO_ERR) ? &who_d
+                             : (who_b.show && who_b.level == CTL_WHO_ERR) ? &who_b : NULL;
+
     /* Worst first -- one line, so it has to be the one that matters most. */
     mb_served_t sv;
     modbus_rtu_get_served(&sv);
@@ -741,7 +754,14 @@ static void notice_timer_cb(lv_timer_t *t)
         if (!live[i].connected) n_missing++;
     }
 
-    if (sv.slave_running && sv.requests > 0 && sv.age_ms > NOTICE_SLAVE_SILENT_MS) {
+    /* sv.requests / sv.age_ms count what the Deye ASKS (valid requests seen),
+     * not what we answer. They used to count answers, so an emulation that
+     * was silent on purpose -- no grid reading, bridge over -- showed up here
+     * after five minutes as "the Deye has stopped asking, cut the power",
+     * while the fitting hint (quiet, below) never got its turn. */
+    if (who_err) {
+        snprintf(line, sizeof(line), LV_SYMBOL_WARNING "  %s", who_err->line);
+    } else if (sv.slave_running && sv.requests > 0 && sv.age_ms > NOTICE_SLAVE_SILENT_MS) {
         /* The one that needs a hand at the device, so it says what to do. */
         snprintf(line, sizeof(line),
                  LV_SYMBOL_WARNING "  Deye fragt den Z\xc3\xa4hler seit %lu min nicht mehr "
@@ -766,6 +786,20 @@ static void notice_timer_cb(lv_timer_t *t)
                  n_missing, n_en);
     }
 
+    if (line[0] == '\0') {
+        const ctl_who_t *w = who_d.show ? &who_d : who_b.show ? &who_b : who_a.show ? &who_a : NULL;
+        if (w) {
+            col = w->level == CTL_WHO_WARN ? COL_PV : COL_SUB;     /* information, not an alarm */
+            snprintf(line, sizeof(line), "%s", w->line);
+        }
+    }
+    /* The settings store could not be read at boot: everything shown runs on
+     * defaults and no automation acts. Nothing outranks that. */
+    if (nvs_store_degraded()) {
+        col = COL_ERR;
+        snprintf(line, sizeof(line), "Einstellungsspeicher nicht lesbar \xe2\x80\x93 Standardwerte, keine Automatik "
+                                     "(Einstellungen > System)");
+    }
     if (line[0] == '\0') {
         lv_obj_add_flag(s_notice_lbl, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -977,7 +1011,10 @@ static void gen_node_cb(lv_event_t *e)
         lv_obj_set_style_text_color(name, dl[i].connected ? COL_TEXT : COL_SUB, 0);
 
         lv_obj_t *val = lv_label_create(row);
-        if (dl[i].connected) {
+        if (dl[i].connected && dl[i].pv_unknown) {
+            /* answers, but its PV could not be told apart this round */
+            lv_label_set_text(val, "unbekannt");
+        } else if (dl[i].connected) {
             char vb[24];
             snprintf(vb, sizeof(vb), "%.0f W", dl[i].pv_w);   /* C-lib %f */
             lv_label_set_text(val, vb);
@@ -1025,7 +1062,36 @@ static void deye_popup_close_cb(lv_event_t *e)
 {
     (void)e;
     if (s_deye_popup) { lv_obj_del(s_deye_popup); s_deye_popup = NULL; }
-    s_deye_pwr_row = s_deye_pwr_lbl = s_deye_pwr_slider = NULL;
+    s_deye_pwr_row = s_deye_pwr_lbl = s_deye_pwr_slider = s_deye_err_lbl = NULL;
+}
+
+/* Hand the popup's choice to deye_ctrl. A refusal at acceptance used to be
+ * dropped: the popup closed as if the order stood, and the dashboard went on
+ * showing Normal. Now the popup stays open and says why. */
+static void deye_popup_apply(deye_mode_t mode, int power)
+{
+    esp_err_t e = deye_ctrl_apply_from(DEYE_SRC_DISPLAY, mode, power, NULL);
+    if (e == ESP_OK && mode == DEYE_MODE_NORMAL) {
+        /* F02: Normal without a control target only ends the request here --
+         * nothing is written, what the inverter holds is unknown. Said in the
+         * popup instead of closing it as if the inverter were back in Normal. */
+        static deye_ctrl_status_t cs;                /* LVGL task only */
+        deye_ctrl_get_status(&cs);
+        if (cs.nb_bus == 0xFF && !cs.target_moved && s_deye_err_lbl) {
+            lv_label_set_text(s_deye_err_lbl, LV_SYMBOL_WARNING "  Normal angenommen, aber NICHT geschrieben: "
+                                              "kein Steuerbus eingerichtet. Zustand des Wechselrichters ungeprüft.");
+            lv_obj_clear_flag(s_deye_err_lbl, LV_OBJ_FLAG_HIDDEN);
+            return;
+        }
+    }
+    if (e == ESP_OK) { deye_popup_close_cb(NULL); return; }
+    if (!s_deye_err_lbl) return;
+    /* One text per cause (F16), the same table web and MQTT use. */
+    const char *why = e == DEYE_ERR_NO_BUS
+                        ? "kein Steuerbus: unter RS485 ist kein Master für den Deye eingerichtet"
+                        : deye_ctrl_refusal_de(e);
+    lv_label_set_text_fmt(s_deye_err_lbl, LV_SYMBOL_WARNING "  Nicht übernommen: %s.", why);
+    lv_obj_clear_flag(s_deye_err_lbl, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* Reflect the selected mode: highlight its button and show the power slider
@@ -1051,8 +1117,8 @@ static void deye_mode_btn_cb(lv_event_t *e)
     s_deye_sel_mode = m;
     deye_refresh_sel();
     if (m == DEYE_MODE_NORMAL) {
-        deye_ctrl_apply(DEYE_MODE_NORMAL, 0);
-        deye_popup_close_cb(NULL);
+        /* The power preset stays what it was (it used to be reset to 1 kW). */
+        deye_popup_apply(DEYE_MODE_NORMAL, deye_ctrl_get_user_power());
     }
 }
 
@@ -1075,8 +1141,7 @@ static void deye_apply_cb(lv_event_t *e)
     (void)e;
     int power = s_deye_pwr_slider ? lv_slider_get_value(s_deye_pwr_slider) : 0;
     power = ((power + 50) / 100) * 100;
-    deye_ctrl_apply(s_deye_sel_mode, power);
-    deye_popup_close_cb(NULL);
+    deye_popup_apply(s_deye_sel_mode, power);
 }
 
 /* Tapping the Deye battery node opens the battery-mode chooser. */
@@ -1115,6 +1180,19 @@ static void deye_node_cb(lv_event_t *e)
     lv_label_set_text(title, LV_SYMBOL_BATTERY_FULL "  Batterie Deye - Modus");
     lv_obj_set_style_text_font(title, F_LG, 0);
     lv_obj_set_style_text_color(title, COL_DEYE, 0);
+
+    /* Who regulates right now, and did the inverter take it (ctl_who.h). */
+    {
+        static ctl_who_t w;                          /* LVGL task only */
+        ctl_who_deye(&w);
+        lv_obj_t *wl = lv_label_create(card);
+        lv_obj_set_width(wl, LV_PCT(100));
+        lv_label_set_long_mode(wl, LV_LABEL_LONG_WRAP);
+        lv_label_set_text_fmt(wl, "%s\n%s", w.line, w.detail);
+        lv_obj_set_style_text_font(wl, F_SM, 0);
+        lv_obj_set_style_text_color(wl, w.level == CTL_WHO_ERR ? COL_ERR
+                                      : w.level == CTL_WHO_WARN ? COL_PV : COL_SUB, 0);
+    }
 
     /* Three mode buttons in a row. */
     lv_obj_t *btn_row = lv_obj_create(card);
@@ -1168,7 +1246,8 @@ static void deye_node_cb(lv_event_t *e)
     lv_obj_set_style_text_font(s_deye_pwr_lbl, F_MD, 0);
     lv_obj_set_style_text_color(s_deye_pwr_lbl, COL_TEXT, 0);
 
-    int pw = deye_ctrl_get_power();
+    int pw = deye_ctrl_get_user_power();        /* the preset, not a throttled value */
+    if (pw < DEYE_POWER_MIN) pw = DEYE_POWER_MIN;   /* a sweep step may be lower */
     s_deye_pwr_slider = lv_slider_create(s_deye_pwr_row);
     lv_obj_set_width(s_deye_pwr_slider, LV_PCT(100));
     lv_obj_set_height(s_deye_pwr_slider, 16);
@@ -1190,6 +1269,15 @@ static void deye_node_cb(lv_event_t *e)
         snprintf(b, sizeof(b), "%d W", pw);
         lv_label_set_text(s_deye_pwr_lbl, b);
     }
+
+    /* Why an order was not taken (deye_popup_apply); empty until then. */
+    s_deye_err_lbl = lv_label_create(card);
+    lv_obj_set_width(s_deye_err_lbl, LV_PCT(100));
+    lv_label_set_long_mode(s_deye_err_lbl, LV_LABEL_LONG_WRAP);
+    lv_label_set_text(s_deye_err_lbl, "");
+    lv_obj_set_style_text_font(s_deye_err_lbl, F_SM, 0);
+    lv_obj_set_style_text_color(s_deye_err_lbl, COL_ERR, 0);
+    lv_obj_add_flag(s_deye_err_lbl, LV_OBJ_FLAG_HIDDEN);
 
     /* Action row: Apply (green) + Close (blue). */
     lv_obj_t *act = lv_obj_create(card);
@@ -1513,6 +1601,17 @@ static void set_battery(node_t *n, int flow_idx, float kw_signed, float soc_pct)
     char buf[16];
     snprintf(buf, sizeof(buf), "%.0f %%", soc_pct);
     lv_label_set_text(n->val_lbl, buf);
+    if (!isfinite(kw_signed)) {
+        /* The SoC is known, the power is not (NAN from the aggregator: a
+         * hybrid of which only a part answered). That is not "idle" -- a
+         * battery discharging at 3 kW looked exactly like one at rest.
+         * "Leistung ?" and not "Leistung unbekannt": the line has ~80 px
+         * inside the ring. No flow line either: the direction is unknown. */
+        lv_label_set_text(n->sub_lbl, "Leistung ?");
+        node_set_arc_pct(n, soc_pct);
+        flow_set_dir(flow_idx, 0);
+        return;
+    }
     if (fabsf(kw_signed) < 0.05f) {
         lv_label_set_text(n->sub_lbl, "idle");
     } else {

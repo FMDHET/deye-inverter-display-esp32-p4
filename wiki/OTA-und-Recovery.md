@@ -39,8 +39,43 @@ Entscheidend ist, **woran** „gesund" festgemacht wird. Die Begründung dahinte
 Konkret meldet sich die Firmware auf einem von drei Wegen gesund:
 
 * **Nach einer Minute Laufzeit, wenn sie erreichbar ist** — also eine IP vom Router hat oder ihr eigenes Notfall-WLAN aufgespannt hat (das kommt nach 20 Sekunden ohne Router von selbst, ein Router-Ausfall rollt also nichts zurück).
-* **Sobald ein Update hereinkommt.** Wer eine neue Firmware schickt, beweist damit, dass das Gerät erreichbar ist — genau das, worauf die Bewährung wartet. Deshalb kann man auch direkt nach einem Update das nächste schicken.
-* **Spätestens nach zehn Minuten**, egal was ist. Ein Gerät, das nur seinen Bildschirm hat, ist über USB immer noch zu retten; es beim nächsten Stromausfall zurückzurollen wäre schlimmer.
+* **Sobald ein Update hereinkommt — wenn der eigene Start in Ordnung ist.** Wer eine neue Firmware schickt, beweist damit, dass das Gerät erreichbar ist. Mehr aber nicht: Der Chip verlangt die Bestätigung, *bevor* das erste Byte der nächsten Firmware geschrieben wird, also bevor feststeht, ob dieser Upload überhaupt ankommt. Deshalb bestätigt ein gewöhnliches Update die laufende Version nur, wenn kein lokaler Startfehler vorliegt und der Energiemanager seine Runde dreht. Dann kann man wie bisher direkt nach einem Update das nächste schicken (in den allerersten Sekunden kommt „bitte in einer Minute noch einmal").
+* **Spätestens nach zehn Minuten, wenn nur der Router fehlt.** Ein Gerät, das nur seinen Bildschirm hat, ist über USB immer noch zu retten; es beim nächsten Stromausfall zurückzurollen wäre schlimmer. Das gilt für einen ausgeschalteten oder unerreichbaren Router — **nicht** für einen WLAN-Start, der fehlgeschlagen ist (siehe unten).
+
+**Zeit und WLAN allein reichen aber nicht.** Eine Firmware, deren Steuerung gar nicht gestartet ist, antwortet trotzdem im Netz. Deshalb zählt nach Build 432 auch, ob der **eigene Start** gelungen ist:
+
+| Geprüft wird | Nicht geprüft wird |
+| --- | --- |
+| Webserver gestartet (er trägt `/ota` selbst) | ob der Deye antwortet oder das RS485-Kabel steckt |
+| Modbus-TCP- und Modbus-RTU-Aufgaben angelegt | ob Fronius, BYD oder Eltako erreichbar sind |
+| Energiemanager: Sperre und Aufgabe angelegt, und die Aufgabe hat ihre Schleife mindestens einmal durchlaufen | Uhrzeit, Zeitserver, Preise, Prognose, MQTT, VPN |
+
+| WLAN-Start (`wifi_mgr_init`) und die WLAN-Arbeitsaufgabe, die Wiederverbinden und Notfall-WLAN trägt | ob der Router an ist |
+| Einstellungsspeicher (NVS) ließ sich öffnen | |
+| Der Bewährungs-Timer selbst ließ sich anlegen und starten | |
+
+Links stehen nur Dinge, die allein an der Firmware und dem Gerät liegen. Ein fehlender Wechselrichter oder Zeitserver rollt deshalb nie etwas zurück. Schlägt dagegen ein lokaler Start fehl, wird das Image **nicht** bestätigt. Das Gerät startet deswegen nicht von selbst neu: Beim nächsten Neustart nimmt der Bootloader die vorige Version, mit `POST /ota/rollback` geht es sofort. `GET /ota` zeigt den Grund in `start_fail` (zum Beispiel `"energy_mgr"`, `"modbus_rtu"`, `"http_server"`, `"energy_mgr_stuck"`) und `probation_failed`.
+
+**Drei Arten, nicht im Netz zu sein — und nur eine davon ist harmlos:**
+
+| Fall | `start_fail` | `wifi_start` | Folge für eine neue Firmware |
+| --- | --- | --- | --- |
+| Router aus oder außer Reichweite | leer | `ok` | nach zehn Minuten bestätigt, wie bisher (Log: „not reachable: router off?") |
+| WLAN-Start fehlgeschlagen | `wifi_init,energy_mgr_not_started` | `init_failed` | **nie** bestätigt — ohne WLAN-Start gibt es weder Webserver noch Energiemanager, also auch keine automatische Rücknahme am Fronius. RS485 und Deye-Steuerung laufen weiter |
+| WLAN läuft, aber die Arbeitsaufgabe fehlt | `wifi_worker` | `no_worker` | nicht bestätigt — das Gerät ist jetzt erreichbar (für die Reparatur), fände nach dem ersten Abriss aber nicht zurück |
+
+Den zweiten Fall sieht man nur im seriellen Log und daran, dass nach dem nächsten Neustart wieder die vorige Version läuft; die beiden anderen stehen in `GET /ota`.
+
+**Ein fehlgeschlagenes Bestätigen ist keine Bestätigung.** Meldet der Chip beim Bestätigen einen Fehler (oder steht der Abschnitt danach immer noch auf „unbestätigt"), versucht es der Timer alle fünf Sekunden erneut; `confirm_err` in `GET /ota` nennt den Fehler. Lässt sich der Timer gar nicht erst anlegen, gilt das als Startfehler (`ota_confirm_timer`) — früher wurde in beiden Fällen so getan, als sei bestätigt.
+
+### Wenn die laufende Version ihre Startprüfung nicht bestanden hat
+
+Dann ist sie unbestätigt, und beim nächsten Neustart kommt von selbst die vorige zurück. Ein **gewöhnliches** Update (`POST /ota`) wird in diesem Zustand mit HTTP 409 abgelehnt, bevor etwas geschrieben ist: Es müsste die laufende Version vorab bestätigen und würde damit die automatische Rückkehr aufheben — auch dann, wenn der Upload danach abbricht. Genau das konnte bis Build 432 passieren.
+
+Es bleiben zwei Wege, beide auf der Notfallseite:
+
+* **Rollback** (`POST /ota/rollback`) — die vorige Version läuft sofort wieder. Das ist der empfohlene Weg.
+* **Reparatur-Upload** (`POST /ota/repair`) — spielt trotzdem eine neue Firmware ein. Die laufende Version wird dafür ausdrücklich bestätigt; **die automatische Rückkehr ist damit aufgegeben**, auch wenn der Upload abbricht. Danach hilft ein weiterer Upload, der Rollback-Knopf oder USB. `GET /ota` zeigt das als `repair_confirmed`.
 
 Früher wurde das Image schon beim Start bestätigt, noch bevor irgendetwas gelaufen war. Eine Firmware, die zwei Sekunden später abstürzte, galt damit als gesund — und startete in einer Endlosschleife neu, ohne dass der Wachhund je eingriff. Die Minute Bewährung fängt genau das ab.
 
@@ -51,9 +86,10 @@ Früher wurde das Image schon beim Start bestätigt, noch bevor irgendetwas gela
 
 | Methode | Adresse | Wirkung |
 | --- | --- | --- |
-| `GET` | `/ota` | Auskunft: Version, Build-Nummer, welcher Abschnitt läuft, Laufzeit, Grund des letzten Neustarts, freier Speicher, DMA-Speicher (`dma`, `dma_max`, `dma_min`) |
+| `GET` | `/ota` | Auskunft: Version, Build-Nummer, welcher Abschnitt läuft, Laufzeit, Grund des letzten Neustarts, freier Speicher, DMA-Speicher (`dma`, `dma_max`, `dma_min`), lokale Startfehler (`start_fail`, leer = keine), `probation_failed`, `on_probation`, `confirm_err`, `repair_confirmed`, `wifi_start` (`ok`, `no_worker`, `init_failed`) und der Einstellungsspeicher (`nvs`: `ok` oder `degraded`, `nvs_reason`) |
 | `POST` | `/ota` | Firmware schreiben, danach automatisch Neustart. Die Datei wird **vor** dem Löschen geprüft: keine Firmware, falscher Chip oder fremdes Projekt → Ablehnung, der andere Abschnitt bleibt unangetastet |
-| `POST` | `/ota/fs` | Dateisystem schreiben; wird sofort neu eingehängt, **kein** Neustart nötig |
+| `POST` | `/ota/repair` | wie `POST /ota`, aber als ausdrückliche Reparatur einer unbestätigten Version: bestätigt die laufende Firmware vorab und **gibt die automatische Rückkehr auf**. Auf einer bestätigten Version ein gewöhnlicher Upload |
+| `POST` | `/ota/fs` | Dateisystem schreiben; wird sofort neu eingehängt, **kein** Neustart nötig. Erfolg (`FS OK, build #N mounted`) gibt es erst, wenn das neue Dateisystem eingehängt **und** `build.txt` lesbar ist; sonst HTTP 500 mit dem Grund |
 | `POST` | `/ota/reboot` | Neustart |
 | `POST` | `/ota/rollback` | zurück auf die vorige Version |
 | `GET` | `/recovery` | Notfallseite im Browser |
@@ -86,6 +122,8 @@ curl -s http://$IP/ota
 
 **Warum zuerst das Dateisystem?** Weil es ohne Neustart wirkt: das Gerät hängt das Dateisystem aus, schreibt die Partition und hängt sie wieder ein. Die Firmware danach startet dann direkt mit dem passenden Dateisystem. (Früher wurde das Dateisystem erst beim nächsten Hochfahren gelesen und `fs_build` zeigte bis dahin den alten Stand.)
 
+Das Dateisystem-Update prüft jeden Schritt: Lässt sich das alte Dateisystem nicht aushängen, wird **nichts** gelöscht (`unmount failed, filesystem unchanged`). Scheitert das Löschen des Rests hinter einem kürzeren Abbild, das Einhängen oder das Lesen von `build.txt`, kommt HTTP 500 statt einer Erfolgsmeldung — die frühere Antwort „FS OK, build #-1 mounted" gibt es nicht mehr.
+
 Zur Build-Nummer und warum sie überall gleich sein muss: [Bauen und Flashen](Bauen-und-Flashen#warum-die-build-nummer-so-ein-thema-ist).
 
 ## Kein Flackern beim Flashen
@@ -108,6 +146,8 @@ Danach wird alles zurückgenommen — auch dann, wenn das Update fehlgeschlagen 
 * Dateisystem-Datei auswählen und flashen
 * **Rollback** auf die vorige Version (mit Rückfrage)
 * **Neustart** (mit Rückfrage)
+* Zeile **Startprüfung**: bestätigt, läuft noch, oder nicht bestanden mit dem Grund. Im letzten Fall erscheint ein Kasten, der erklärt, warum das gewöhnliche Update gesperrt ist, und den **Reparatur-Upload** als eigenen Knopf anbietet — mit dem Satz, dass damit die automatische Rückkehr aufgegeben wird.
+* Zeile **Einstellungsspeicher**: in Ordnung oder „nicht lesbar – nichts gelöscht". Im zweiten Fall erscheint der Kasten zum Löschen, siehe [Fehlersuche](Fehlersuche#der-einstellungsspeicher-ist-nicht-lesbar).
 
 Nützlich, wenn gerade kein `curl` zur Hand ist — oder wenn jemand ohne Entwicklungsumgebung das Gerät wieder gerade ziehen soll. Ein Link und eine Datei reichen.
 
@@ -116,6 +156,8 @@ Nützlich, wenn gerade kein `curl` zur Hand ist — oder wenn jemand ohne Entwic
 **`bad size`** — die Datei ist größer als der Speicherabschnitt. Meist hat man versehentlich die falsche Datei erwischt.
 
 **`not a firmware image`, `firmware for another chip`, `not a deye_display image`** — die ersten Bytes der Datei passen nicht: kein Firmware-Kopf, falscher Chip oder ein fremdes Projekt. Das wird geprüft, *bevor* der Zielabschnitt gelöscht wird — die vorige Version im anderen Abschnitt bleibt also erhalten und der Rollback funktioniert weiterhin. Typischer Auslöser: `storage.bin` im Firmware-Feld der Recovery-Seite. (Früher wurde der Abschnitt zuerst komplett gelöscht und die Datei erst dann geprüft; danach hatte man keinen Rückfall-Abschnitt mehr.)
+
+**HTTP 409 beim Firmware-Upload** — die laufende Version ist unbestätigt. Entweder ist ihre Startprüfung noch nicht durch (in einer Minute noch einmal senden) oder sie hat sie nicht bestanden (Rollback oder Reparatur-Upload, siehe oben). Geschrieben wurde nichts.
 
 **`image invalid`** — die Firmware ist beschädigt. Das merkt der Chip an einer Prüfsumme am Ende der Übertragung, *bevor* er umschaltet. Die alte Version läuft weiter.
 

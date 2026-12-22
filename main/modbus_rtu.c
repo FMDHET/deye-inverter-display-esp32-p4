@@ -43,6 +43,8 @@ _Static_assert(sizeof(mb_eff_curve_t) == 8 + (2 * MB_EFF_BINS + 1) * 12, "mb_eff
 
 /* Interval of the regular Deye battery poll on a MASTER bus. */
 #define DEYE_POLL_MS    2000
+/* A poll overdue by this much goes ahead of queued requests (do_master). */
+#define DEYE_POLL_STARVE_MS 4000
 
 /* MB_GRID_MAX_AGE_MS (the age at which the grid reading stops counting as real)
  * lives in modbus_tcp.h -- the same bound guards the SLS export protection. */
@@ -71,19 +73,58 @@ static volatile uint32_t     s_lock_until_ms;/* the operator's lock (deye_lock),
 /* Per-phase manipulation of the values served to the Deye (under s_mux), plus
  * how often the Deye has actually asked -- the /meter page shows both. */
 static mb_manip_cfg_t        s_manip;         /* master switch defaults to OFF */
-static uint32_t              s_requests;      /* SDM630 requests answered       */
-static uint32_t              s_request_ms;    /* ms of the last answered request */
+static uint32_t              s_req_seen;      /* valid SDM630 requests received  */
+static uint32_t              s_req_seen_ms;   /* ms of the last one (0 = never)  */
+static uint32_t              s_answers;       /* ...answered                     */
+static uint32_t              s_answer_ms;     /* ms of the last answer (0 = never) */
+static uint32_t              s_skipped;       /* ...left unanswered on purpose   */
+static float                 s_sent_p[3], s_sent_total;   /* the last answer's values */
+static bool                  s_sent_fresh;    /* ...and whether they were real   */
+static uint32_t              s_sent_pw_ms;    /* ms of the last answer that carried
+                                               * power registers (0 = never)    */
+/* The hold/lock as it really happens (mb_hold_state_t), under s_mux. */
+static uint32_t              s_hold_sent_ms;  /* last answer WITH the hold correction (0 = none) */
+static uint32_t              s_hold_dis_ms;   /* battery discharging under a hold since (0 = not) */
+static bool                  s_hold_warned;
 static uint32_t              s_manip_ms;      /* when manipulation was switched on */
 static bool                  s_slave_quiet;   /* bridge over -> not answering   */
 static uint32_t              s_stale_ms;      /* how long the value is stale    */
 static volatile bool         s_selftest_req  = false;
 static mb_rtu_selftest_result_t s_selftest_result = { .state = MB_RTU_SELFTEST_IDLE, .latency_ms = -1 };
+/* What the queued self-test was checked for (under s_mux): the bus that asks,
+ * the id it asks for, the bus configuration they come from, and a running
+ * number -- like every queued request, see deye_req_t. */
+static int8_t                s_selftest_bus;
+static uint8_t               s_selftest_slave;
+static uint32_t              s_selftest_gen;
+static uint32_t              s_selftest_seq;
 
 /* The inverter's own live measurements (see mb_deye_live_t). Written only by
  * the master bus task, read by the web handler -- copied under s_mux so the
  * page never sees half of one round next to half of the previous one. */
 static mb_deye_live_t        s_live;
 static uint32_t              s_live_ms;      /* ms of the last successful round */
+/* The state of charge and WHEN it was measured (under s_mux). 64-bit
+ * microseconds since boot: monotonic, and no wrap to make an old value young
+ * again. Only a successful read of register 588 moves it -- see
+ * modbus_rtu_deye_soc_age_ms(). */
+static int64_t               s_soc_us;       /* 0 = never measured              */
+static float                 s_soc_val;
+/* The control target may not be moved by a configuration change (deye_ctrl:
+ * a forced mode is in force or Normal is owed). RAM only. */
+static volatile bool         s_target_lock;
+/* Serialises "which device is the control target" against "the configuration
+ * changes": held by modbus_rtu_set_cfg() from its target check until the new
+ * configuration is in force (the NVS write lies in between, so a spinlock
+ * cannot do it), by modbus_rtu_deye_target_acquire(), and by the poll while
+ * it hands a reading to modbus_tcp. Created in modbus_rtu_start(); before
+ * that there is no second task to race with. */
+static SemaphoreHandle_t     s_cfg_mtx;
+/* Counts every change of the bus configuration (under s_mux). A poll round
+ * notes it together with the configuration it asks by; a result whose number
+ * is no longer current belongs to another device and is dropped. */
+static uint32_t              s_cfg_gen;
+static bool                  s_started;      /* modbus_rtu_start() got everything */
 static energy_ctr_t          s_ectr_chg, s_ectr_dis;  /* 516/518, 0.1 kWh  */
 static int64_t               s_ectr_try_us;  /* last counter read attempt       */
 static int64_t               s_eff_us;       /* last round integrated into e_*  */
@@ -116,7 +157,18 @@ static int64_t               s_curve_saved_us;
 /* On-demand Deye register access for the /deye web page. The HTTP handler fills
  * a request and the Deye-master bus task serves it between its regular polls
  * (so the single RS485 UART is never touched by two tasks at once). A mutex
- * serialises concurrent HTTP callers. */
+ * serialises concurrent HTTP callers.
+ *
+ * A request says WHOM it is for. It used to be a bare "read these registers":
+ * the bus task sent it to the slave id of the configuration copy it happened
+ * to hold, and handed the answer to whatever request was waiting by then. So
+ * a read queued for device 2 right after the id was switched went to device
+ * 1 while the task was still in a poll of the old configuration -- and the
+ * read-back of a register came from the wrong inverter. Now the target (bus
+ * and slave id), the bus configuration it was taken from (gen) and a running
+ * number (seq) are fixed when the request is queued, in the critical section
+ * that reads the configuration; the bus task checks them before it sends and
+ * again when it hands the answer over (serve_deye_req). All under s_mux. */
 #define DEYE_REQ_MAX 64
 typedef struct {
     volatile bool pending;
@@ -125,16 +177,25 @@ typedef struct {
     uint16_t      addr;
     uint16_t      count;        /* read count (<= DEYE_REQ_MAX); 1 for write */
     uint16_t      wval;         /* value to write */
+    int8_t        bus;          /* the control bus when it was queued ...   */
+    uint8_t       slave;        /* ... and the device on it: the target     */
+    uint32_t      gen;          /* s_cfg_gen at that moment                 */
+    uint32_t      seq;          /* running number, never 0                  */
     uint16_t      result[DEYE_REQ_MAX];
     int           rc;           /* 0 = ok, <0 = error */
 } deye_req_t;
 static deye_req_t        s_deye_req;
+static uint32_t          s_deye_req_seq;     /* the last number handed out  */
 static SemaphoreHandle_t s_deye_req_mtx;
 
 /* Bridge slot, one per bus: modbus_gw.c parks a raw RTU frame here and the bus
  * task runs it between its own polls (same "never touch the UART from two
  * tasks" rule as s_deye_req, but per-bus so two masters can serve in
- * parallel). `lock` serialises the TCP clients, `done` wakes the waiter. */
+ * parallel). `lock` serialises the TCP clients, `done` wakes the waiter.
+ * The frame names its device itself (first byte); what has to hold when it is
+ * sent is that the bus still is a bridge bus under the configuration the
+ * frame was parked under (gen), and the answer goes to the request it belongs
+ * to (seq) -- serve_txn. */
 typedef struct {
     volatile bool     pending;
     SemaphoreHandle_t lock;
@@ -144,6 +205,8 @@ typedef struct {
     uint8_t           resp[MB_RTU_ADU_MAX];
     int               rc;                    /* rtu_raw(): len > 0, or < 0  */
     uint32_t          timeout_ms;
+    uint32_t          gen;                   /* s_cfg_gen when it was parked */
+    uint32_t          seq;                   /* running number per slot      */
 } rtu_txn_t;
 static rtu_txn_t s_txn[MB_RTU_BUSES];
 
@@ -332,11 +395,24 @@ static int sdm630_response(const uint8_t *req, uint8_t *out, const float p[3], f
  * chain even while no Deye is polling us -- otherwise the page would read all
  * zeroes on a setup that has no RTU slave bus running. Optional outputs may be
  * NULL. */
+typedef struct {
+    bool est;            /* phases estimated from an older split (MB_SPLIT_EST) */
+    bool held;           /* a hold or lock is requested                         */
+    bool hold_applied;   /* ...and its correction is in these values            */
+} served_info_t;
+
 static void compute_served(bool fresh, float grid_w, bool *per_phase_out,
-                           float real_out[3], float p_out[3], float *total_out)
+                           float real_out[3], float p_out[3], float *total_out,
+                           served_info_t *info)
 {
-    float real[3];
-    bool per_phase = fresh && modbus_tcp_grid_phases_fresh(real, MB_CTRL_MAX_AGE_MS);
+    /* Phases as new as the total are served as measured. Phases that are
+     * OLDER than the total never replace it any more: they are shifted so
+     * that they add up to it (estimated split, flagged), see mb_phase_split.
+     * `per_phase` here means "real[] carries the sum"; only a measured split
+     * is reported as per-phase to the outside. */
+    float real[3] = { 0.0f, 0.0f, 0.0f };
+    mb_split_t split = fresh ? modbus_tcp_grid_split(real, MB_CTRL_MAX_AGE_MS) : MB_SPLIT_EVEN;
+    bool per_phase = split != MB_SPLIT_EVEN;
     if (!per_phase) real[0] = real[1] = real[2] = grid_w / 3.0f;
 
     mb_manip_cfg_t m;
@@ -358,6 +434,7 @@ static void compute_served(bool fresh, float grid_w, bool *per_phase_out,
     uint32_t hold_until = s_hold_until_ms, lock_until = s_lock_until_ms;
     bool held = (hold_until && (int32_t)(hold_until - now_ms) > 0) ||
                 (lock_until && (int32_t)(lock_until - now_ms) > 0);
+    bool hold_applied = false;
     if (fresh && held) {
         float out_w; uint32_t out_ms; bool out_ok;
         portENTER_CRITICAL(&s_mux);
@@ -369,6 +446,7 @@ static void compute_served(bool fresh, float grid_w, bool *per_phase_out,
             float normal = (per_phase ? real[0] + real[1] + real[2] : grid_w) - (float)s_grid_sp;
             float target = fminf(normal, -out_w);
             hold_shift = (target - normal) / 3.0f;   /* <= 0, spread over the phases */
+            hold_applied = true;                     /* in force, even where it is 0 */
         }
     }
 
@@ -395,8 +473,23 @@ static void compute_served(bool fresh, float grid_w, bool *per_phase_out,
         if (real_out) real_out[k] = fresh ? real[k] : 0.0f;
         total += v;
     }
-    if (per_phase_out) *per_phase_out = per_phase;
+    if (per_phase_out) *per_phase_out = (split == MB_SPLIT_REAL);
     if (total_out)     *total_out     = total;
+    if (info) {
+        info->est          = (split == MB_SPLIT_EST);
+        info->held         = held;
+        info->hold_applied = hold_applied;
+    }
+}
+
+/* Does a read of `cnt` registers from `addr` touch a POWER register -- the
+ * phase powers 0x000C..0x0011 or the total 0x0034/35? Only such an answer
+ * tells the Deye anything about the grid, and so only such an answer can
+ * carry the hold correction. A voltage or frequency request does not. */
+static bool sdm630_has_power(uint16_t addr, uint16_t cnt)
+{
+    uint32_t lo = addr, hi = (uint32_t)addr + cnt;        /* [lo, hi) */
+    return (lo < 0x0012u && hi > 0x000Cu) || (lo < 0x0036u && hi > 0x0034u);
 }
 
 static void do_slave(int idx, int port, const mb_rtu_bus_cfg_t *c)
@@ -411,6 +504,15 @@ static void do_slave(int idx, int port, const mb_rtu_bus_cfg_t *c)
         uart_flush_input(port);
         return;
     }
+
+    /* A valid request, counted HERE: the Deye is asking, whatever we decide
+     * to do about it below. Counting only the answers made our own deliberate
+     * silence indistinguishable from a deaf bus. */
+    portENTER_CRITICAL(&s_mux);
+    s_req_seen++;
+    s_req_seen_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    if (!s_req_seen_ms) s_req_seen_ms = 1;      /* 0 means "never" */
+    portEXIT_CRITICAL(&s_mux);
 
     /* Zero-export trick: report (real grid - setpoint) so the Deye drives the
      * real grid point to the setpoint instead of to 0. CRITICAL: only do this
@@ -459,6 +561,8 @@ static void do_slave(int idx, int port, const mb_rtu_bus_cfg_t *c)
         portENTER_CRITICAL(&s_mux);
         s_slave_quiet = true;
         s_stale_ms    = (uint32_t)(nowm - s_stale_since);
+        s_skipped++;                            /* asked, deliberately not answered */
+        s_hold_sent_ms = 0;
         portEXIT_CRITICAL(&s_mux);
         return;                                 /* no response at all */
     }
@@ -484,16 +588,41 @@ static void do_slave(int idx, int port, const mb_rtu_bus_cfg_t *c)
                  MB_MANIP_MAX_S / 60);
 
     float served_p[3], served_total;
-    compute_served(fresh, grid_w, NULL, NULL, served_p, &served_total);
+    served_info_t info;
+    compute_served(fresh, grid_w, NULL, NULL, served_p, &served_total, &info);
 
     uint8_t resp[260];
     int rn = sdm630_response(req, resp, served_p, served_total);
     if (rn > 0) {
-        uart_write_bytes(port, resp, rn);
+        /* Only what the UART took has been said. A refused write used to be
+         * booked like an answer -- including "hold correction sent". */
+        if (uart_write_bytes(port, resp, rn) != rn) {
+            portENTER_CRITICAL(&s_mux);
+            s_st.bus[idx].errs++;
+            portEXIT_CRITICAL(&s_mux);
+            return;
+        }
+        const bool has_power = sdm630_has_power((uint16_t)((req[2] << 8) | req[3]),
+                                                (uint16_t)((req[4] << 8) | req[5]));
+        uint32_t sent_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        if (!sent_ms) sent_ms = 1;                  /* 0 means "never" */
         portENTER_CRITICAL(&s_mux);
         s_st.bus[idx].polls++; s_st.bus[idx].a = served_total;
-        s_requests++;
-        s_request_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        s_answers++;
+        s_answer_ms = sent_ms;
+        /* What really went out, next to the preview modbus_rtu_get_served()
+         * recomputes -- and whether the hold was part of it. Both only for
+         * an answer that carried power registers: an answer to a frequency
+         * request used to renew "hold correction sent" although nothing of
+         * the correction was in it. Such an answer leaves the mark as it is;
+         * it expires by itself (MB_HOLD_SENT_MAX_MS). */
+        if (has_power) {
+            s_sent_p[0] = served_p[0]; s_sent_p[1] = served_p[1]; s_sent_p[2] = served_p[2];
+            s_sent_total = served_total;
+            s_sent_fresh = fresh;
+            s_sent_pw_ms = sent_ms;
+            s_hold_sent_ms = (info.held && info.hold_applied) ? sent_ms : 0;
+        }
         portEXIT_CRITICAL(&s_mux);
     }
 }
@@ -566,15 +695,69 @@ static int rtu_write(int port, uint8_t slave, uint16_t addr, uint16_t val)
     return 0;
 }
 
-/* Serve a pending on-demand /deye request on this master bus, if any. */
-static void serve_deye_req(int port, uint8_t slave)
+/* Is `gen` still the bus configuration in force? Call under s_mux. */
+static inline bool cfg_gen_current(uint32_t gen) { return gen == s_cfg_gen; }
+
+/* Is the queued request still meant for the device that is configured NOW?
+ * Its configuration number has to be the current one -- bus and slave id are
+ * then the current control target by construction. They are compared all the
+ * same: a request never goes to a device it does not name. Call under s_mux. */
+static bool deye_req_target_ok(void)
 {
-    if (!s_deye_req.pending) return;
-    /* Work on a copy: the caller may time out and the NEXT caller may already
-     * be filling s_deye_req while we are still on the bus. Results go back
-     * only if this request is still the one being waited for. */
-    bool     is_write = s_deye_req.is_write;
-    uint16_t addr = s_deye_req.addr, cnt = s_deye_req.count, wval = s_deye_req.wval;
+    if (!cfg_gen_current(s_deye_req.gen)) return false;
+    int b = mb_rtu_deye_bus_of(&s_cfg);
+    return b >= 0 && s_deye_req.bus == b && s_deye_req.slave == s_cfg.bus[b].slave_id;
+}
+
+/* Answer the queued request with an error; nothing was sent for it. Call
+ * under s_mux. */
+static void deye_req_fail(int rc)
+{
+    s_deye_req.rc      = rc;
+    s_deye_req.pending = false;
+    s_deye_req.done    = true;
+}
+
+/* Serve a pending on-demand /deye request on this master bus, if any.
+ *
+ * `gen` is the configuration this pass of the bus task works by (bus_task):
+ * the UART is set up for it. Before anything is sent, under the lock the
+ * configuration changes under:
+ *   - the request was queued under another configuration than the one in
+ *     force: refused (MB_DEYE_REQ_ERR_TARGET). It does not go to "whatever
+ *     is configured now" either -- its caller asked the device of then;
+ *   - request and configuration agree, but this pass still works by an older
+ *     copy (the change came during its poll): left queued. bus_task takes
+ *     the current configuration next and comes back, one pass later;
+ *   - all three agree: sent, to the slave id the REQUEST carries.
+ * And at the hand-over: the answer goes to the request number that was sent
+ * and to no other, and only while the configuration is still the one it was
+ * sent under. */
+static void serve_deye_req(int idx, int port, uint32_t gen)
+{
+    bool     is_write = false, send = false, refused = false;
+    uint16_t addr = 0, cnt = 0, wval = 0;
+    uint8_t  slave = 0;
+    uint32_t seq = 0, rgen = 0;
+
+    portENTER_CRITICAL(&s_mux);
+    if (s_deye_req.pending) {
+        if (!deye_req_target_ok()) {
+            deye_req_fail(MB_DEYE_REQ_ERR_TARGET);
+            refused = true;
+        } else if (s_deye_req.bus == idx && cfg_gen_current(gen)) {
+            is_write = s_deye_req.is_write;
+            addr  = s_deye_req.addr;  cnt = s_deye_req.count; wval = s_deye_req.wval;
+            slave = s_deye_req.slave; seq = s_deye_req.seq;   rgen = s_deye_req.gen;
+            send  = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (refused)
+        ESP_LOGW(TAG, "bus%d: Deye register request refused -- the bus configuration "
+                      "changed since it was queued, nothing sent", idx);
+    if (!send) return;
+
     uint16_t result[DEYE_REQ_MAX];
     int rc;
     if (is_write) {
@@ -584,11 +767,30 @@ static void serve_deye_req(int port, uint8_t slave)
     } else {
         rc = rtu_read(port, slave, addr, cnt, result);
     }
-    if (!s_deye_req.pending) return;             /* caller gave up meanwhile */
-    if (!is_write && rc == 0) memcpy(s_deye_req.result, result, cnt * sizeof(uint16_t));
-    s_deye_req.rc      = rc;
-    s_deye_req.pending = false;
-    s_deye_req.done    = true;
+
+    bool late = false;
+    portENTER_CRITICAL(&s_mux);
+    /* The caller may have given up, and the NEXT one may already have queued
+     * its request: this answer belongs to number `seq` and to nobody else.
+     * ("Is anything waiting?" used to be the whole test.) */
+    if (s_deye_req.pending && s_deye_req.seq == seq) {
+        if (!cfg_gen_current(rgen)) {
+            /* Reconfigured while the answer was on its way: it is the old
+             * device's, like a poll round of the old configuration
+             * (poll_deye). No data and no "written" for the caller. */
+            rc   = MB_DEYE_REQ_ERR_TARGET;
+            late = true;
+        } else if (!is_write && rc == 0) {
+            memcpy(s_deye_req.result, result, cnt * sizeof(uint16_t));
+        }
+        s_deye_req.rc      = rc;
+        s_deye_req.pending = false;
+        s_deye_req.done    = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (late)
+        ESP_LOGW(TAG, "bus%d: answer to a Deye register request belongs to the "
+                      "previous bus configuration -- dropped", idx);
 }
 
 /* Somebody outside this task is waiting for the bus (a browser on /deye, a
@@ -606,6 +808,8 @@ static inline bool bus_has_waiter(int idx)
  * five misses in a row, ask that block only every 30 s.
  * One set of counters for all buses, like s_live itself: the design assumes one
  * Deye. */
+/* (Since the control bus became explicit -- modbus_rtu_deye_bus() -- only that
+ * one bus polls the Deye at all, so "one set" is now exactly right.) */
 #define LIVE_BLK_FAILS    5
 #define LIVE_BLK_RETRY_MS 30000
 static uint8_t s_blk_fail[3];
@@ -779,7 +983,45 @@ void modbus_rtu_reset_eff_curve(void)
     eff_curve_save(true);
 }
 
-static void poll_deye(int idx, int port, uint8_t slave)
+/* Does a hold/lock show at the battery? Called once per poll round of the
+ * control bus with the battery power just read (bat_ok = false: no reading).
+ * Starts a clock while the battery discharges although a hold is requested;
+ * past MB_HOLD_TOL_S that is reported (mb_hold_state_t.violated) and logged
+ * once. Never changes what is served -- it only says what is observed. */
+static void hold_watch(bool bat_ok, float bat_p)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    bool held = modbus_rtu_hold_active() || modbus_rtu_lock_active();
+    bool warn = false;
+    uint32_t for_s = 0;
+    portENTER_CRITICAL(&s_mux);
+    if (!held || !bat_ok || bat_p <= MB_HOLD_TOL_W) {
+        s_hold_dis_ms = 0;
+        s_hold_warned = false;
+    } else {
+        if (!s_hold_dis_ms) s_hold_dis_ms = now ? now : 1;
+        for_s = (uint32_t)(now - s_hold_dis_ms) / 1000u;
+        if (for_s > MB_HOLD_TOL_S && !s_hold_warned) { s_hold_warned = true; warn = true; }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (warn)
+        ESP_LOGW(TAG, "battery hold/lock requested, but the Deye still discharges "
+                      "%.0f W after %u s", bat_p, (unsigned)for_s);
+}
+
+static void cfg_lock(void);
+static void cfg_unlock(void);
+
+/* One poll round, asked by the configuration of generation `gen` (taken by
+ * bus_task together with the slave id). The answers arrive up to 400 ms per
+ * block later; the slave id may have been changed meanwhile (address A -> B).
+ * What comes back then is a reading of A: it must not reappear as the fresh
+ * state of the device that is configured NOW -- 80 % of A let a discharge
+ * "down to 20 %" start on a B that stood at 15 %. So every place that hands
+ * a result on compares the generation first, under the lock that
+ * modbus_rtu_set_cfg() changes it under, and drops the round otherwise --
+ * the same rule modbus_tcp follows (s_gc.gen). */
+static void poll_deye(int idx, int port, uint8_t slave, uint32_t gen)
 {
     mb_deye_live_t l;
     portENTER_CRITICAL(&s_mux);
@@ -792,29 +1034,75 @@ static void poll_deye(int idx, int port, uint8_t slave)
     /* ---- battery, 586..592 (the model's input; also shown on the page) ---- */
     int rc = rtu_read(port, slave, 586, 7, r);
     l.online = (rc == 0);
+
+    /* Hand-over to modbus_tcp (energy flow, SoC source). That module has its
+     * own lock, so the comparison and the call are tied together by the
+     * configuration mutex: set_cfg holds it while it bumps the generation
+     * and clears modbus_tcp's copy. */
+    cfg_lock();
+    portENTER_CRITICAL(&s_mux);
+    bool current = cfg_gen_current(gen);
+    portEXIT_CRITICAL(&s_mux);
+    if (current) {
+        /* The state of charge goes on as a percentage or as NAN, never as
+         * the raw register (mb_deye_soc_pct); the power is valid either way. */
+        if (rc == 0) modbus_tcp_set_rtu_deye((float)(int16_t)r[DEYE_PWR_REG - 586],
+                                             mb_deye_soc_pct(r[DEYE_SOC_REG - 586]), true);
+        /* FAILED, not "no such source": the Deye's share of the house
+         * balance is unknown now, not 0 W (modbus_tcp_rtu_deye_failed). */
+        else         modbus_tcp_rtu_deye_failed();
+    }
+    cfg_unlock();
+    if (!current) {
+        ESP_LOGW(TAG, "bus%d: answer belongs to the previous bus configuration -- dropped", idx);
+        return;
+    }
+
     if (rc == 0) {
 #define RG(a) r[(a) - 586]
-        float soc = (float)RG(DEYE_SOC_REG);
+        /* Value and validity of the state of charge are separated HERE, at
+         * the input: the read succeeded, but 0xFFFF or 101 in register 588 is
+         * no percentage. The raw number used to go into the live record as
+         * "65535 %" -- above every lower limit, so it released a discharge
+         * step. NAN and bat_soc_ok = false instead; power, voltage, current
+         * and temperature of the same answer are measurements all the same. */
+        float soc    = mb_deye_soc_pct(RG(DEYE_SOC_REG));
+        bool  soc_ok = mb_val_ok(soc);
         float w   = (float)(int16_t)RG(DEYE_PWR_REG);         /* +discharge */
-        modbus_tcp_set_rtu_deye(w, soc, true);
+        int64_t soc_us = esp_timer_get_time();
         portENTER_CRITICAL(&s_mux);
+        if (!cfg_gen_current(gen)) {       /* changed since the check above */
+            portEXIT_CRITICAL(&s_mux);
+            return;
+        }
         s_st.bus[idx].online = true; s_st.bus[idx].polls++;
-        s_st.bus[idx].a = w; s_st.bus[idx].b = soc;
+        s_st.bus[idx].a = w; s_st.bus[idx].b = soc;           /* NAN: unknown */
+        /* The measurement and its moment. A register that does not hold a
+         * percentage is no measurement of the state of charge. */
+        if (soc_ok) {
+            s_soc_val = soc;
+            s_soc_us  = soc_us ? soc_us : 1;       /* 0 means "never" */
+        }
         portEXIT_CRITICAL(&s_mux);
+        hold_watch(true, w);
 
         l.bat_temp = ru16(RG(586), 0.1f) - 100.0f;     /* raw*0.1-100 */
         l.bat_v    = ru16(RG(587), 0.01f);
-        l.bat_soc  = soc;
+        l.bat_soc    = soc;
+        l.bat_soc_ok = soc_ok;
         l.bat_p    = w;
         l.bat_i    = rs16(RG(591), 0.02f);
         l.blocks  |= MB_DEYE_BLK_BAT;
 #undef RG
     } else {
-        modbus_tcp_set_rtu_deye(0, 0, false);
         portENTER_CRITICAL(&s_mux);
         s_st.bus[idx].online = false; s_st.bus[idx].errs++;
-        s_live.online = false; s_live.blocks = 0;
+        if (cfg_gen_current(gen)) {
+            s_live.online = false; s_live.blocks = 0;
+            s_live.bat_soc_ok = false;     /* the number that is left is an old one */
+        }
         portEXIT_CRITICAL(&s_mux);
+        hold_watch(false, 0.0f);
         ESP_LOGW(TAG, "bus%d Deye RTU read failed (%d)", idx, rc);
         return;
     }
@@ -896,6 +1184,10 @@ static void poll_deye(int idx, int port, uint8_t slave)
             uint32_t chg = ((uint32_t)r[1] << 16) | r[0];
             uint32_t dis = ((uint32_t)r[3] << 16) | r[2];
             portENTER_CRITICAL(&s_mux);
+            if (!cfg_gen_current(gen)) {   /* another inverter's counters */
+                portEXIT_CRITICAL(&s_mux);
+                return;
+            }
             uint32_t pc = s_ectr_chg.val, pd = s_ectr_dis.val;
             bool okc = energy_ctr_feed(&s_ectr_chg, chg, ms, 10.0);
             bool okd = energy_ctr_feed(&s_ectr_dis, dis, ms, 10.0);
@@ -937,7 +1229,10 @@ static void poll_deye(int idx, int port, uint8_t slave)
      * defined start. A dip below 100 % re-arms it. */
     bool full_reset = false;
     portENTER_CRITICAL(&s_mux);
-    if (l.bat_soc >= 100.0f) {
+    if (!l.bat_soc_ok) {
+        /* No state of charge this round: neither "full" nor a dip below it,
+         * the count stands as it is. (The raw 65535 counted as full here.) */
+    } else if (l.bat_soc >= 100.0f) {
         if (!s_full_since_us) s_full_since_us = now_us;
         if (!s_full_done && now_us - s_full_since_us >= EFF_FULL_HOLD_US) {
             l.e_dis_dc = l.e_dis_ac = 0.0;
@@ -968,8 +1263,9 @@ static void poll_deye(int idx, int port, uint8_t slave)
                 l.lt.dis_ac += (ac > 0.0f ? ac : 0.0f) * h;
                 l.eff_ok = true;
                 portENTER_CRITICAL(&s_mux);
-                eff_bin_add(ac < MB_EFF_IDLE_W ? &s_curve.idle : &s_curve.dis[mb_eff_bin_of(ac)],
-                            dc, ac, gap);
+                if (cfg_gen_current(gen))
+                    eff_bin_add(ac < MB_EFF_IDLE_W ? &s_curve.idle : &s_curve.dis[mb_eff_bin_of(ac)],
+                                dc, ac, gap);
                 portEXIT_CRITICAL(&s_mux);
             } else if (l.bat_p < 0.0f && ac < 0.0f && dc < 0.0f
                        && -dc <= -ac * 1.02f + 20.0f) {
@@ -981,7 +1277,8 @@ static void poll_deye(int idx, int port, uint8_t slave)
                 /* A trickle from the AC side is no point of the curve. */
                 if (-ac >= MB_EFF_IDLE_W) {
                     portENTER_CRITICAL(&s_mux);
-                    eff_bin_add(&s_curve.chg[mb_eff_bin_of(-ac)], -ac, -dc, gap);
+                    if (cfg_gen_current(gen))
+                        eff_bin_add(&s_curve.chg[mb_eff_bin_of(-ac)], -ac, -dc, gap);
                     portEXIT_CRITICAL(&s_mux);
                 }
             }
@@ -1001,6 +1298,13 @@ static void poll_deye(int idx, int port, uint8_t slave)
     l.valid = true;
     l.rounds++;
     portENTER_CRITICAL(&s_mux);
+    /* The whole round was asked of a device that is no longer the configured
+     * one: none of it becomes the live state (set_cfg has just blanked it). */
+    if (!cfg_gen_current(gen)) {
+        portEXIT_CRITICAL(&s_mux);
+        s_eff_us = 0;              /* and no energy is integrated across the change */
+        return;
+    }
     /* `l` was copied from s_live at the top of this round; a reset that came
      * in since then must not be undone by writing the old sums back. */
     if (s_eff_reset) {
@@ -1088,34 +1392,118 @@ static int rtu_raw(int port, uint8_t req[static MB_RTU_ADU_MAX], int req_len,
     return got - 2;                                 /* strip CRC                */
 }
 
-/* Serve a parked bridge request on this bus, if one is waiting. */
-static void serve_txn(int idx, int port)
+static inline bool bus_can_gw_nolock(int bus);
+
+/* A parked bridge request that may no longer be sent is answered at once,
+ * with MB_RTU_TXN_ERR_CFG and without a byte on the wire: it was parked
+ * under another bus configuration than the one in force, or its bus is no
+ * bridge bus any more (switched off, made a slave -- there an injected frame
+ * would collide with the Deye's own polling). Called by every pass of the
+ * bus task, so also on a bus that do_master() no longer runs on. True when
+ * a request was refused. */
+static bool txn_refuse_stale(int idx)
 {
     rtu_txn_t *t = &s_txn[idx];
-    t->rc = rtu_raw(port, t->req, t->req_len, t->resp, t->timeout_ms);
-    t->pending = false;
-    xSemaphoreGive(t->done);
+    bool refused = false;
+    portENTER_CRITICAL(&s_mux);
+    if (t->pending && !(cfg_gen_current(t->gen) && bus_can_gw_nolock(idx))) {
+        t->rc      = MB_RTU_TXN_ERR_CFG;
+        t->pending = false;
+        refused    = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (refused) {
+        if (t->done) xSemaphoreGive(t->done);
+        ESP_LOGW(TAG, "bus%d: bridge request refused -- the bus configuration changed "
+                      "since it was parked, nothing sent", idx);
+    }
+    return refused;
 }
 
-static void do_master(int idx, int port, const mb_rtu_bus_cfg_t *c)
+/* Serve a parked bridge request on this bus, if one is waiting. `gen` is the
+ * configuration this pass works by; with an older copy than the one in force
+ * the request stays parked for the next pass, like a Deye request
+ * (serve_deye_req). The answer is handed to the request number that was
+ * sent: a caller that gave up and a next one that parked meanwhile do not
+ * get it. */
+static void serve_txn(int idx, int port, uint32_t gen)
 {
+    rtu_txn_t *t = &s_txn[idx];
+    if (txn_refuse_stale(idx)) return;
+
+    uint32_t seq = 0;
+    bool send = false;
+    portENTER_CRITICAL(&s_mux);
+    if (t->pending && cfg_gen_current(gen)) {
+        seq  = t->seq;
+        send = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (!send) return;
+
+    int rc = rtu_raw(port, t->req, t->req_len, t->resp, t->timeout_ms);
+
+    bool mine;
+    portENTER_CRITICAL(&s_mux);
+    mine = t->pending && t->seq == seq;
+    if (mine) {
+        t->rc      = rc;
+        t->pending = false;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (mine && t->done) xSemaphoreGive(t->done);
+}
+
+static void do_master(int idx, int port, const mb_rtu_bus_cfg_t *c, uint32_t gen)
+{
+    /* Only the control bus IS the Deye (modbus_rtu_deye_bus). A second
+     * master serves the bridge below and nothing else: it must neither pick
+     * up the global Deye request -- write on one bus, read-back on the other
+     * -- nor feed its own readings into the one set of live values. */
+    const bool ctrl = (modbus_rtu_deye_bus() == idx);
+
+    /* Requests jump the poll (below) -- but not for ever. A browser on /deye
+     * or a bridge client that keeps the queue filled used to keep the poll
+     * from ever coming round: the state of charge froze, and with it
+     * everything that watches a limit by it. Once the poll is overdue by
+     * DEYE_POLL_STARVE_MS it goes first, once. It costs the waiter one short
+     * read: poll_deye() itself skips the optional blocks while someone
+     * waits for the bus. */
+    if (ctrl && esp_timer_get_time() >= s_next_poll_us[idx] + (int64_t)DEYE_POLL_STARVE_MS * 1000 &&
+        (s_deye_req.pending || s_txn[idx].pending)) {
+        s_next_poll_us[idx] = esp_timer_get_time() + DEYE_POLL_MS * 1000;
+        poll_deye(idx, port, c->slave_id, gen);
+    }
+
     /* Serve an on-demand /deye read/write first if one is queued (skip the
-     * regular battery read this cycle; it resumes next loop). */
-    if (s_deye_req.pending) { serve_deye_req(port, c->slave_id); return; }
+     * regular battery read this cycle; it resumes next loop). NOT with
+     * c->slave_id: `c` is the copy this pass started with, and the poll
+     * above may have taken long enough for the id to be switched and a new
+     * request -- for the new device -- to be queued meanwhile. The request
+     * names its own target, and serve_deye_req() holds it against the
+     * configuration in force. */
+    if (ctrl && s_deye_req.pending) { serve_deye_req(idx, port, gen); return; }
 
     /* Then a parked TCP-bridge request. Both jump the poll cadence so a
      * Modbus-TCP client sees gateway-typical latency, not multi-second waits. */
-    if (s_txn[idx].pending) { serve_txn(idx, port); return; }
+    if (s_txn[idx].pending) { serve_txn(idx, port, gen); return; }
 
     /* The poll cadence is a DEADLINE, not "once per loop": serving a request
      * returns from here, so a loop-counted poll would fire again immediately
      * afterwards and a 5 Hz bridge client would multiply the Deye's own RS485
      * traffic tenfold -- on the bus that carries the control path. */
-    if (esp_timer_get_time() >= s_next_poll_us[idx]) {
+    if (ctrl && esp_timer_get_time() >= s_next_poll_us[idx]) {
         s_next_poll_us[idx] = esp_timer_get_time() + DEYE_POLL_MS * 1000;
-        poll_deye(idx, port, c->slave_id);
+        poll_deye(idx, port, c->slave_id, gen);
         eff_lt_save(false);
         eff_curve_save(false);
+    }
+    if (!ctrl) {
+        /* Not polled by us: say so instead of showing an old reading. */
+        portENTER_CRITICAL(&s_mux);
+        s_st.bus[idx].online = false;
+        s_st.bus[idx].a = s_st.bus[idx].b = 0;
+        portEXIT_CRITICAL(&s_mux);
     }
 
     /* Break the poll interval early for a self-test or a queued /deye or
@@ -1126,7 +1514,7 @@ static void do_master(int idx, int port, const mb_rtu_bus_cfg_t *c)
      * LVGL) at 10 wakeups/s instead of 50. */
     const int step = modbus_rtu_bus_can_gateway(idx) ? 20 : 100;
     for (int i = 0; i < DEYE_POLL_MS / step && !s_selftest_req &&
-                    !s_deye_req.pending && !s_txn[idx].pending; i++)
+                    !(ctrl && s_deye_req.pending) && !s_txn[idx].pending; i++)
         vTaskDelay(pdMS_TO_TICKS(step));
 }
 
@@ -1140,8 +1528,10 @@ static void do_master(int idx, int port, const mb_rtu_bus_cfg_t *c)
  * transmitted onto the bus the Deye is actively polling -- a collision on the
  * live control bus -- and asked for the Deye's own id, so it could only ever
  * report FAIL. modbus_rtu_selftest_start() refuses the request unless a real
- * master/slave pair exists, so by the time we get here the roles are sound. */
-static void do_selftest(int port, uint8_t slave_id)
+ * master/slave pair exists, so by the time we get here the roles are sound
+ * -- and selftest_take() has made sure they still are. `seq` is the number of
+ * the test this run belongs to: its result is stored for that test only. */
+static void do_selftest(int port, uint8_t slave_id, uint32_t seq)
 {
     mb_rtu_selftest_result_t res = { .state = MB_RTU_SELFTEST_FAIL, .latency_ms = -1 };
 
@@ -1184,8 +1574,41 @@ static void do_selftest(int port, uint8_t slave_id)
              res.state != MB_RTU_SELFTEST_PASS ? res.error : "");
 
     portENTER_CRITICAL(&s_mux);
-    s_selftest_result = res;
+    /* A test started again meanwhile waits for ITS run, not for this one. */
+    if (s_selftest_seq == seq) s_selftest_result = res;
     portEXIT_CRITICAL(&s_mux);
+}
+
+/* Is the queued self-test this bus's to run, now? Like every queued request
+ * it is bound to what it was checked for (modbus_rtu_selftest_start): the
+ * asking bus, the id asked for and the bus configuration. A configuration
+ * changed since then ends the test as FAILED with nothing sent -- the pair
+ * may be gone, and a frame on what has become the slave bus would land in
+ * the middle of the Deye's polling. With an older copy of the configuration
+ * than the one in force (`gen`) the test waits for the next pass. */
+static bool selftest_take(int idx, uint32_t gen, uint8_t *slave, uint32_t *seq)
+{
+    bool run = false, stale = false;
+    portENTER_CRITICAL(&s_mux);
+    if (s_selftest_req) {
+        if (!cfg_gen_current(s_selftest_gen)) {
+            s_selftest_req = false;
+            s_selftest_result.state      = MB_RTU_SELFTEST_FAIL;
+            s_selftest_result.latency_ms = -1;
+            snprintf(s_selftest_result.error, sizeof(s_selftest_result.error),
+                     "Konfiguration ge\xc3\xa4ndert -- Test nicht gesendet");
+            stale = true;
+        } else if (s_selftest_bus == idx && cfg_gen_current(gen) &&
+                   s_cfg.bus[idx].enabled && s_cfg.bus[idx].role == MB_RTU_MASTER) {
+            s_selftest_req = false;
+            *slave = s_selftest_slave;
+            *seq   = s_selftest_seq;
+            run    = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (stale) ESP_LOGW(TAG, "selftest dropped: the bus configuration changed since it was started");
+    return run;
 }
 
 /* ------------------------- per-bus task ------------------------------ */
@@ -1198,7 +1621,14 @@ static void bus_task(void *arg)
     bool     installed    = false;
 
     for (;;) {
-        mb_rtu_cfg_t all; modbus_rtu_get_cfg(&all);
+        /* The configuration and its generation, as one: what this round asks
+         * by, and the number its results are checked against (poll_deye). */
+        mb_rtu_cfg_t all;
+        uint32_t gen;
+        portENTER_CRITICAL(&s_mux);
+        all = s_cfg;
+        gen = s_cfg_gen;
+        portEXIT_CRITICAL(&s_mux);
         mb_rtu_bus_cfg_t c = all.bus[idx];
 
         if (!installed || c.baud != applied_baud) {
@@ -1213,22 +1643,31 @@ static void bus_task(void *arg)
         s_st.bus[idx].role    = c.role;
         portEXIT_CRITICAL(&s_mux);
 
-        if (!c.enabled) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
+        /* Requests that were queued for a configuration that is gone get
+         * their answer here, on every pass and on every bus -- also one that
+         * is switched off or a slave now and never reaches do_master(). */
+        txn_refuse_stale(idx);
 
         /* Self-test: whichever bus is the enabled MASTER sends, the enabled
          * SLAVE answers out of its normal loop. Checked here and not by index,
          * and only for an enabled bus -- the old `idx == 1` sat in front of the
          * enabled check and would transmit on a bus that is switched off.
-         * The pair was already validated in modbus_rtu_selftest_start(). */
-        if (s_selftest_req && c.role == MB_RTU_MASTER) {
-            s_selftest_req = false;
-            mb_rtu_cfg_t tmp; modbus_rtu_get_cfg(&tmp);
-            do_selftest(port, tmp.bus[idx ^ 1].slave_id);
+         * The pair was validated in modbus_rtu_selftest_start(); the test is
+         * bound to that validation (selftest_take): it runs on the bus and
+         * for the id found THEN, and not at all once the configuration has
+         * changed. It used to go by this pass's copy of the role and by
+         * whatever id the other bus had at the moment it ran. */
+        uint8_t st_slave = 0;
+        uint32_t st_seq = 0;
+        if (s_selftest_req && selftest_take(idx, gen, &st_slave, &st_seq)) {
+            do_selftest(port, st_slave, st_seq);
             continue;
         }
 
+        if (!c.enabled) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
+
         if (c.role == MB_RTU_SLAVE) do_slave(idx, port, &c);
-        else                        do_master(idx, port, &c);
+        else                        do_master(idx, port, &c, gen);
     }
 }
 
@@ -1275,6 +1714,61 @@ bool modbus_rtu_lock_active(void)
 {
     uint32_t until = s_lock_until_ms;
     return until && (int32_t)(until - (uint32_t)(esp_timer_get_time() / 1000)) > 0;
+}
+
+const char *modbus_rtu_hold_why_text(uint8_t why)
+{
+    switch (why) {
+    case MB_HOLD_WHY_NO_SLAVE:   return "kein Bus im Z\xc3\xa4hler-Modus";
+    case MB_HOLD_WHY_NOT_POLLED: return "der Deye fragt den Z\xc3\xa4hler nicht ab";
+    case MB_HOLD_WHY_GRID_STALE: return "kein frischer Netzmesswert";
+    case MB_HOLD_WHY_NO_OUTPUT:  return "kein aktueller Ausgangswert des Deye";
+    default:                     return "";
+    }
+}
+
+void modbus_rtu_get_hold_state(mb_hold_state_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->bat_w = NAN;
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    out->requested = modbus_rtu_hold_active() || modbus_rtu_lock_active();
+    bool grid_fresh = modbus_tcp_grid_w_fresh(NULL, MB_CTRL_MAX_AGE_MS);
+
+    bool slave = false, out_ok, bat_ok;
+    uint32_t sent_ms, dis_ms;
+    float bat_p;
+    portENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < MB_RTU_BUSES; i++)
+        if (s_cfg.bus[i].enabled && s_cfg.bus[i].role == MB_RTU_SLAVE) slave = true;
+    bool live_fresh = s_live.valid && s_live.online && (uint32_t)(now - s_live_ms) < 6000;
+    out_ok  = live_fresh && (s_live.blocks & MB_DEYE_BLK_OUT);
+    bat_ok  = live_fresh && (s_live.blocks & MB_DEYE_BLK_BAT);
+    bat_p   = s_live.bat_p;
+    sent_ms = s_hold_sent_ms;
+    dis_ms  = s_hold_dis_ms;
+    portEXIT_CRITICAL(&s_mux);
+
+    if (bat_ok) out->bat_w = bat_p;
+    if (!out->requested) return;
+
+    out->sent = sent_ms && (uint32_t)(now - sent_ms) <= MB_HOLD_SENT_MAX_MS;
+    if (!out->sent)
+        out->why = !slave      ? MB_HOLD_WHY_NO_SLAVE
+                 : !grid_fresh ? MB_HOLD_WHY_GRID_STALE
+                 : !out_ok     ? MB_HOLD_WHY_NO_OUTPUT
+                 :               MB_HOLD_WHY_NOT_POLLED;
+
+    if (!bat_ok) {
+        out->effect = MB_HOLD_EFFECT_UNKNOWN;
+    } else if (bat_p <= MB_HOLD_TOL_W) {
+        out->effect = MB_HOLD_EFFECT_OK;
+    } else {
+        out->discharge_s = dis_ms ? (uint32_t)(now - dis_ms) / 1000u : 0;
+        out->violated    = out->discharge_s > MB_HOLD_TOL_S;
+        out->effect      = out->violated ? MB_HOLD_EFFECT_NONE : MB_HOLD_EFFECT_PENDING;
+    }
 }
 
 /* The setpoint shifts what the inverter is told the grid does, so a runaway
@@ -1356,6 +1850,15 @@ void modbus_rtu_get_deye_live(mb_deye_live_t *out)
     portENTER_CRITICAL(&s_mux);
     *out = s_live;
     out->age_ms = s_live_ms ? (uint32_t)(now - s_live_ms) : 0;
+    /* "Online" is a statement about NOW. It was only ever cleared by a read
+     * that failed -- a round that never came left it standing. */
+    if (out->online && out->age_ms > MB_DEYE_ONLINE_MAX_AGE_MS) {
+        out->online = false;
+        out->blocks = 0;
+    }
+    /* bat_soc_ok says "measured in a round that still counts", so that a
+     * consumer needs this one flag and not three. */
+    if (!out->online || !(out->blocks & MB_DEYE_BLK_BAT)) out->bat_soc_ok = false;
     int64_t us  = esp_timer_get_time();
     out->eff_s        = (uint32_t)((us - s_eff_t0_us) / 1000000);
     out->eff_dis_s    = (uint32_t)((us - s_eff_dis_t0_us) / 1000000);
@@ -1393,12 +1896,14 @@ void modbus_rtu_get_served(mb_served_t *out)
     bool  fresh  = modbus_tcp_grid_w_fresh(&grid_w, MB_CTRL_MAX_AGE_MS);
     bool  per_phase = false;
     float real[3], p[3], total = 0.0f;
-    compute_served(fresh, grid_w, &per_phase, real, p, &total);
+    served_info_t info;
+    compute_served(fresh, grid_w, &per_phase, real, p, &total, &info);
 
     out->fresh        = fresh;
     out->per_phase    = per_phase;
+    out->phase_est    = info.est;
     out->setpoint     = s_grid_sp;
-    out->real_total   = fresh ? (per_phase ? real[0] + real[1] + real[2] : grid_w) : 0.0f;
+    out->real_total   = fresh ? ((per_phase || info.est) ? real[0] + real[1] + real[2] : grid_w) : 0.0f;
     out->served_total = total;
     for (int k = 0; k < 3; k++) {
         out->real_p[k]   = real[k];
@@ -1409,8 +1914,15 @@ void modbus_rtu_get_served(mb_served_t *out)
 
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     portENTER_CRITICAL(&s_mux);
-    out->requests = s_requests;
-    out->age_ms   = s_request_ms ? (uint32_t)(now - s_request_ms) : 0;
+    out->requests      = s_req_seen;
+    out->age_ms        = s_req_seen_ms ? (uint32_t)(now - s_req_seen_ms) : 0;
+    out->answered      = s_answers;
+    out->answer_age_ms = s_answer_ms ? (uint32_t)(now - s_answer_ms) : 0;
+    out->skipped       = s_skipped;
+    out->sent_valid    = s_sent_pw_ms != 0;
+    out->sent_fresh    = s_sent_fresh;
+    out->sent_total    = s_sent_total;
+    for (int k = 0; k < 3; k++) out->sent_p[k] = s_sent_p[k];
     bool slave = false;
     for (int i = 0; i < MB_RTU_BUSES; i++)
         if (s_cfg.bus[i].enabled && s_cfg.bus[i].role == MB_RTU_SLAVE) slave = true;
@@ -1423,45 +1935,108 @@ void modbus_rtu_get_served(mb_served_t *out)
     portEXIT_CRITICAL(&s_mux);
 }
 
+/* Queue a request and fix its target: the control bus and its slave id as
+ * configured at this moment, together with the configuration number and a
+ * fresh request number -- one critical section, so the three cannot belong
+ * to different configurations.
+ *   want_bus < 0   "the Deye as configured now" (modbus_rtu_deye_read/_write)
+ *   want_bus >= 0  the caller names the device it means (the _at variants);
+ *                  if that is not the control target, nothing is queued.
+ * Returns the request number, or 0 with *rc set when nothing was queued:
+ * -103 without a control bus (there is nobody to send to -- this used to be
+ * found out by waiting 3 s for a bus task that never came), or
+ * MB_DEYE_REQ_ERR_TARGET. The caller holds s_deye_req_mtx. */
+static uint32_t deye_req_post(bool is_write, uint16_t addr, uint16_t count, uint16_t wval,
+                              int want_bus, uint8_t want_slave, int *rc)
+{
+    uint32_t seq = 0;
+    portENTER_CRITICAL(&s_mux);
+    int     b  = mb_rtu_deye_bus_of(&s_cfg);
+    uint8_t id = b >= 0 ? s_cfg.bus[b].slave_id : 0;
+    if (b < 0) {
+        *rc = -103;
+    } else if (want_bus >= 0 && (want_bus != b || want_slave != id)) {
+        *rc = MB_DEYE_REQ_ERR_TARGET;
+    } else {
+        if (++s_deye_req_seq == 0) s_deye_req_seq = 1;     /* 0 = "none" */
+        seq = s_deye_req_seq;
+        s_deye_req.is_write = is_write;
+        s_deye_req.addr     = addr;
+        s_deye_req.count    = count;
+        s_deye_req.wval     = wval;
+        s_deye_req.bus      = (int8_t)b;
+        s_deye_req.slave    = id;
+        s_deye_req.gen      = s_cfg_gen;
+        s_deye_req.seq      = seq;
+        s_deye_req.rc       = -1;
+        s_deye_req.done     = false;
+        s_deye_req.pending  = true;            /* the bus task picks it up */
+        *rc = 0;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return seq;
+}
+
+/* Has request `seq` been answered? Then *rc (and for a read `out`) hold the
+ * outcome. A request that is still queued although its target has gone is
+ * answered here as well: with no master bus left there is no bus task that
+ * would do it, and the caller would sit out the whole timeout. */
+static bool deye_req_collect(uint32_t seq, bool is_write, uint16_t count,
+                             uint16_t *out, int *rc)
+{
+    bool fin = false;
+    portENTER_CRITICAL(&s_mux);
+    if (s_deye_req.seq == seq) {
+        if (s_deye_req.pending && !deye_req_target_ok())
+            deye_req_fail(MB_DEYE_REQ_ERR_TARGET);
+        if (s_deye_req.done) {
+            *rc = s_deye_req.rc;
+            if (*rc == 0 && !is_write && out)
+                memcpy(out, s_deye_req.result, count * sizeof(uint16_t));
+            fin = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return fin;
+}
+
 /* On-demand Deye access for the /deye web page. Queues a request that the
  * Deye-master bus task serves, then waits for the result. Returns 0 on success,
  * a negative Modbus/transport error, or a negative timeout/availability code. */
 static int deye_req_run(bool is_write, uint16_t addr, uint16_t count,
-                        uint16_t wval, uint16_t *out)
+                        uint16_t wval, uint16_t *out, int want_bus, uint8_t want_slave)
 {
     if (!s_deye_req_mtx) return -101;          /* not started */
     if (xSemaphoreTake(s_deye_req_mtx, pdMS_TO_TICKS(3000)) != pdTRUE) return -102;
 
-    s_deye_req.is_write = is_write;
-    s_deye_req.addr     = addr;
-    s_deye_req.count    = count;
-    s_deye_req.wval     = wval;
-    s_deye_req.rc       = -1;
-    s_deye_req.done     = false;
-    s_deye_req.pending  = true;                /* set LAST -> bus task picks it up */
+    int rc = -1;
+    uint32_t seq = deye_req_post(is_write, addr, count, wval, want_bus, want_slave, &rc);
+    if (!seq) {
+        xSemaphoreGive(s_deye_req_mtx);
+        return rc;
+    }
 
-    int rc = -103;                             /* timeout (no master bus running?) */
+    /* Served by the control bus only (do_master), so a write and its
+     * read-back always meet the same inverter. */
+    rc = -103;                                 /* timeout (bus task not coming round) */
     bool finished = false;
-    for (int i = 0; i < 60; i++) {             /* up to ~3 s */
-        if (s_deye_req.done) {
-            rc = s_deye_req.rc;
-            if (rc == 0 && !is_write && out)
-                for (int k = 0; k < count; k++) out[k] = s_deye_req.result[k];
-            finished = true;
-            break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(50));
+    for (int i = 0; i < 60 && !finished; i++) { /* up to ~3 s */
+        finished = deye_req_collect(seq, is_write, count, out, &rc);
+        if (!finished) vTaskDelay(pdMS_TO_TICKS(50));
     }
     if (!finished) {
-        /* The bus task may be mid-exchange on THIS request. Releasing the mutex
-         * now let its completion land on the next caller, who then saw `done`
-         * immediately and took the previous request's rc/result as its own
-         * (a NORMAL-mode write sequence "succeeded" with one register never
-         * written). Give it the same grace modbus_rtu_txn() gives. */
-        for (int i = 0; i < 60 && !s_deye_req.done; i++)
+        /* The bus task may be mid-exchange on THIS request. Its late answer
+         * can no longer land on the next caller (the request number sees to
+         * that, serve_deye_req), but the bus is busy with it all the same:
+         * give it the same grace modbus_rtu_txn() gives before the next
+         * request is queued behind it. */
+        int late;
+        for (int i = 0; i < 60 && !deye_req_collect(seq, true, 0, NULL, &late); i++)
             vTaskDelay(pdMS_TO_TICKS(50));
     }
-    s_deye_req.pending = false;
+    portENTER_CRITICAL(&s_mux);
+    if (s_deye_req.seq == seq) s_deye_req.pending = false;
+    portEXIT_CRITICAL(&s_mux);
     xSemaphoreGive(s_deye_req_mtx);
     return rc;
 }
@@ -1469,12 +2044,25 @@ static int deye_req_run(bool is_write, uint16_t addr, uint16_t count,
 int modbus_rtu_deye_read(uint16_t addr, uint16_t count, uint16_t *out)
 {
     if (count == 0 || count > DEYE_REQ_MAX || !out) return -100;
-    return deye_req_run(false, addr, count, 0, out);
+    return deye_req_run(false, addr, count, 0, out, -1, 0);
 }
 
 int modbus_rtu_deye_write(uint16_t addr, uint16_t val)
 {
-    return deye_req_run(true, addr, 1, val, NULL);
+    return deye_req_run(true, addr, 1, val, NULL, -1, 0);
+}
+
+int modbus_rtu_deye_read_at(int bus, uint8_t slave, uint16_t addr, uint16_t count, uint16_t *out)
+{
+    if (count == 0 || count > DEYE_REQ_MAX || !out) return -100;
+    if (bus < 0 || bus >= MB_RTU_BUSES) return MB_DEYE_REQ_ERR_TARGET;
+    return deye_req_run(false, addr, count, 0, out, bus, slave);
+}
+
+int modbus_rtu_deye_write_at(int bus, uint8_t slave, uint16_t addr, uint16_t val)
+{
+    if (bus < 0 || bus >= MB_RTU_BUSES) return MB_DEYE_REQ_ERR_TARGET;
+    return deye_req_run(true, addr, 1, val, NULL, bus, slave);
 }
 
 /* ---------------- TCP <-> RTU bridge back-end -------------------------- */
@@ -1534,9 +2122,24 @@ int modbus_rtu_txn(int bus, const uint8_t *req, int req_len,
 
     memcpy(t->req, req, req_len);
     t->req_len    = req_len;
-    t->rc         = -106;
     t->timeout_ms = timeout_ms;
-    t->pending    = true;            /* set LAST -- the bus task picks it up    */
+    /* Parked together with the configuration it is valid for and a fresh
+     * request number, in one step with the check that the bus (still) is a
+     * bridge bus: the check above may be as old as the wait for `lock`. */
+    bool parked = false;
+    portENTER_CRITICAL(&s_mux);
+    if (bus_can_gw_nolock(bus)) {
+        t->rc      = -106;
+        t->gen     = s_cfg_gen;
+        t->seq++;
+        t->pending = true;           /* set LAST -- the bus task picks it up    */
+        parked     = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (!parked) {
+        xSemaphoreGive(t->lock);
+        return -103;
+    }
 
     int rc;
     /* Budget: up to 20 ms for the bus task to notice + the RTU exchange itself,
@@ -1550,9 +2153,13 @@ int modbus_rtu_txn(int bus, const uint8_t *req, int req_len,
     } else {
         /* The bus task may be mid-exchange and about to write t->resp. Give it
          * a grace period before releasing the lock, otherwise its late result
-         * would land in the NEXT caller's buffers. */
-        if (xSemaphoreTake(t->done, pdMS_TO_TICKS(3000)) != pdTRUE)
+         * would land in the NEXT caller's buffers. (Its completion signal no
+         * longer can: that is given to the request number alone, serve_txn.) */
+        if (xSemaphoreTake(t->done, pdMS_TO_TICKS(3000)) != pdTRUE) {
+            portENTER_CRITICAL(&s_mux);
             t->pending = false;
+            portEXIT_CRITICAL(&s_mux);
+        }
         rc = -108;                   /* bus task stalled or bus switched off    */
     }
     xSemaphoreGive(t->lock);
@@ -1569,7 +2176,13 @@ esp_err_t modbus_rtu_start(void)
     eff_curve_load();
     s_lt_saved_us = s_curve_saved_us = esp_timer_get_time();
     esp_register_shutdown_handler(eff_lt_shutdown);
+    s_started = false;
     if (!s_deye_req_mtx) s_deye_req_mtx = xSemaphoreCreateMutex();
+    /* Checked like the bridge slots below: without it every Deye register
+     * request ends at once with -101 (deye_req_run). */
+    if (!s_deye_req_mtx) return ESP_ERR_NO_MEM;
+    if (!s_cfg_mtx) s_cfg_mtx = xSemaphoreCreateMutex();
+    if (!s_cfg_mtx) return ESP_ERR_NO_MEM;
     for (int i = 0; i < MB_RTU_BUSES; i++) {
         if (!s_txn[i].lock) s_txn[i].lock = xSemaphoreCreateMutex();
         if (!s_txn[i].done) s_txn[i].done = xSemaphoreCreateBinary();
@@ -1582,17 +2195,175 @@ esp_err_t modbus_rtu_start(void)
         if (xTaskCreate(bus_task, name, 4096, (void *)(intptr_t)i, 5, NULL) != pdPASS)
             return ESP_FAIL;
     }
+    s_started = true;
     ESP_LOGI(TAG, "Modbus-RTU started (bus0=UART%d, bus1=UART%d)",
              BUS_HW[0].uart, BUS_HW[1].uart);
     return ESP_OK;
 }
 
+bool modbus_rtu_started(void)
+{
+    if (!s_started || !s_deye_req_mtx || !s_cfg_mtx) return false;
+    for (int i = 0; i < MB_RTU_BUSES; i++)
+        if (!s_txn[i].lock || !s_txn[i].done) return false;
+    return true;
+}
+
 void modbus_rtu_get_status(mb_rtu_status_t *out)
 {
     if (!out) return;
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     portENTER_CRITICAL(&s_mux);
     *out = s_st;
+    out->deye_bus = (int8_t)mb_rtu_deye_bus_of(&s_cfg);
+    /* Same rule as modbus_rtu_get_deye_live(): no round for too long is not
+     * "online", whatever the last one said. */
+    int db = out->deye_bus;
+    if (db >= 0 && out->bus[db].online &&
+        (!s_live_ms || (uint32_t)(now - s_live_ms) > MB_DEYE_ONLINE_MAX_AGE_MS))
+        out->bus[db].online = false;
     portEXIT_CRITICAL(&s_mux);
+}
+
+/* ---------------- the Deye's state of charge and its age ---------------- */
+
+uint32_t modbus_rtu_deye_soc_age_ms(void)
+{
+    uint32_t age;
+    return modbus_rtu_deye_soc(NULL, &age) ? age : UINT32_MAX;
+}
+
+bool modbus_rtu_deye_soc(float *soc, uint32_t *age_ms)
+{
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_mux);
+    int64_t at = s_soc_us;
+    float   v  = s_soc_val;
+    portEXIT_CRITICAL(&s_mux);
+    if (!at) {
+        if (age_ms) *age_ms = UINT32_MAX;
+        return false;
+    }
+    int64_t age = (now - at) / 1000;
+    if (age < 0) age = 0;
+    if (soc)    *soc    = v;
+    /* UINT32_MAX is "never": an age that large (49 days) stops one short. */
+    if (age_ms) *age_ms = age >= (int64_t)UINT32_MAX ? UINT32_MAX - 1u : (uint32_t)age;
+    return true;
+}
+
+/* ---------------- the control target ----------------------------------- */
+
+void modbus_rtu_deye_target(int *bus, uint8_t *slave)
+{
+    portENTER_CRITICAL(&s_mux);
+    int b = mb_rtu_deye_bus_of(&s_cfg);
+    uint8_t id = b >= 0 ? s_cfg.bus[b].slave_id : 0;
+    portEXIT_CRITICAL(&s_mux);
+    if (bus)   *bus   = b;
+    if (slave) *slave = id;
+}
+
+static void cfg_lock(void)   { if (s_cfg_mtx) xSemaphoreTake(s_cfg_mtx, portMAX_DELAY); }
+static void cfg_unlock(void) { if (s_cfg_mtx) xSemaphoreGive(s_cfg_mtx); }
+
+void modbus_rtu_deye_target_lock(bool on)
+{
+    /* Under the configuration lock like the rest: a lock set while
+     * modbus_rtu_set_cfg() is between its check and the takeover would
+     * otherwise bind an order to a target that is just being moved. */
+    cfg_lock();
+    if (s_target_lock != on)
+        ESP_LOGI(TAG, "Deye control target %s", on ? "LOCKED against configuration changes" : "released");
+    s_target_lock = on;
+    cfg_unlock();
+}
+
+esp_err_t modbus_rtu_deye_target_acquire(int *bus, uint8_t *slave)
+{
+    cfg_lock();
+    portENTER_CRITICAL(&s_mux);
+    int b = mb_rtu_deye_bus_of(&s_cfg);
+    uint8_t id = b >= 0 ? s_cfg.bus[b].slave_id : 0;
+    portEXIT_CRITICAL(&s_mux);
+    bool newly = b >= 0 && !s_target_lock;
+    if (b >= 0) s_target_lock = true;
+    cfg_unlock();
+    if (newly)
+        ESP_LOGI(TAG, "Deye control target bus%d id %u LOCKED against configuration changes",
+                 b, (unsigned)id);
+    if (bus)   *bus   = b;
+    if (slave) *slave = id;
+    return b >= 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+bool modbus_rtu_deye_target_locked(void) { return s_target_lock; }
+
+esp_err_t modbus_rtu_cfg_check(const mb_rtu_cfg_t *next)
+{
+    if (!next) return ESP_ERR_INVALID_ARG;
+    if (!s_target_lock) return ESP_OK;
+    mb_rtu_cfg_t c = *next, cur;
+    clamp_cfg(&c);
+    portENTER_CRITICAL(&s_mux);
+    cur = s_cfg;
+    portEXIT_CRITICAL(&s_mux);
+    return mb_rtu_target_moves(&cur, &c) ? ESP_ERR_INVALID_STATE : ESP_OK;
+}
+
+/* ---------------- is the Deye fed a real grid reading? ------------------ */
+
+/* The rule of modbus_rtu_grid_feed_state(), pure. has_reading = a reading of
+ * the active meter exists and is age_ms old; without one, age_ms is the time
+ * since the meter was configured or chosen (there has been no value for at
+ * least that long). */
+static mb_grid_feed_t grid_feed_judge(bool has_meter, bool has_reading, uint32_t age_ms,
+                                      bool slave, uint8_t hold_cfg)
+{
+    if (!has_meter) return MB_GRID_FEED_NONE;
+    uint32_t stale_ms = age_ms;
+    if (has_reading) {
+        if (age_ms <= MB_CTRL_MAX_AGE_MS) return MB_GRID_FEED_FRESH;
+        stale_ms = age_ms - MB_CTRL_MAX_AGE_MS;
+    }
+    if (!slave) return MB_GRID_FEED_STALE;
+    if (hold_cfg == MB_SLAVE_HOLD_FOREVER) return MB_GRID_FEED_BRIDGED;
+    uint32_t hold_s = hold_cfg ? hold_cfg : MB_SLAVE_HOLD_DEFAULT_S;
+    return stale_ms > hold_s * 1000u ? MB_GRID_FEED_SILENT : MB_GRID_FEED_BRIDGED;
+}
+
+mb_grid_feed_t modbus_rtu_grid_feed_state(uint32_t *age_ms)
+{
+    uint32_t age = 0;
+    bool has_meter   = modbus_tcp_grid_slot() >= 0;
+    bool has_reading = modbus_tcp_grid_age_ms(&age);
+    bool slave = false;
+    uint8_t hold_cfg;
+    portENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < MB_RTU_BUSES; i++)
+        if (s_cfg.bus[i].enabled && s_cfg.bus[i].role == MB_RTU_SLAVE) slave = true;
+    hold_cfg = s_cfg.slave_hold_s;
+    portEXIT_CRITICAL(&s_mux);
+    if (age_ms) *age_ms = (has_meter && has_reading) ? age : UINT32_MAX;
+    return grid_feed_judge(has_meter, has_reading, age, slave, hold_cfg);
+}
+
+const char *modbus_rtu_grid_feed_text(mb_grid_feed_t st)
+{
+    switch (st) {
+    case MB_GRID_FEED_BRIDGED: return "Netzmesswert veraltet \xe2\x80\x93 der Deye bekommt 0 W (\xc3\x9c" "berbr\xc3\xbc" "ckung)";
+    case MB_GRID_FEED_SILENT:  return "Netzmesswert veraltet \xe2\x80\x93 Z\xc3\xa4hler-Emulation schweigt, der Deye regelt nach eigenem Wandler";
+    case MB_GRID_FEED_STALE:   return "Netzmesswert veraltet";
+    default:                   return "";
+    }
+}
+
+int modbus_rtu_deye_bus(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    int b = mb_rtu_deye_bus_of(&s_cfg);
+    portEXIT_CRITICAL(&s_mux);
+    return b;
 }
 
 void modbus_rtu_get_cfg(mb_rtu_cfg_t *out)
@@ -1603,12 +2374,9 @@ void modbus_rtu_get_cfg(mb_rtu_cfg_t *out)
     portEXIT_CRITICAL(&s_mux);
 }
 
-esp_err_t modbus_rtu_set_cfg(const mb_rtu_cfg_t *cfg)
+/* Runs under s_cfg_mtx. */
+static esp_err_t set_cfg_locked(const mb_rtu_cfg_t *c)
 {
-    if (!cfg) return ESP_ERR_INVALID_ARG;
-    mb_rtu_cfg_t c = *cfg;
-    clamp_cfg(&c);
-
     mb_rtu_cfg_t cur;
     portENTER_CRITICAL(&s_mux);
     cur = s_cfg;
@@ -1618,21 +2386,52 @@ esp_err_t modbus_rtu_set_cfg(const mb_rtu_cfg_t *cfg)
      * so re-opening a dropdown and picking the same entry used to cost an NVS
      * write and a blanked Deye tile. Nothing changed -> do nothing. (Differing
      * struct padding can only make this MISS a no-op, never invent one.) */
-    if (memcmp(&cur, &c, sizeof(c)) == 0) return ESP_OK;
+    if (memcmp(&cur, c, sizeof(*c)) == 0) return ESP_OK;
+
+    /* An intervention is bound to the device it was written to. While it is
+     * in force (or Normal is still owed) the control target stays where it
+     * is: enabling a master below the control bus, or another slave id,
+     * would send "Normal" to a different inverter and book it as done.
+     * Changes that leave the target alone go through.
+     * The lock cannot be set between this check and the takeover below:
+     * whoever sets it (modbus_rtu_deye_target_acquire) waits for s_cfg_mtx. */
+    if (s_target_lock && mb_rtu_target_moves(&cur, c)) {
+        ESP_LOGW(TAG, "RTU configuration refused: it would move the Deye control "
+                      "target while a forced mode is in force or Normal is owed");
+        return ESP_ERR_INVALID_STATE;
+    }
 
     /* Only a changed bus invalidates what the master has read; the bridge
      * fields (port, client mask) must not blank the Deye reading. */
-    bool bus_changed = memcmp(cur.bus, c.bus, sizeof(cur.bus)) != 0;
+    bool bus_changed = memcmp(cur.bus, c->bus, sizeof(cur.bus)) != 0;
 
-    esp_err_t e = nvs_store_set_mb_rtu(&c, sizeof(c));
+    esp_err_t e = nvs_store_set_mb_rtu(c, sizeof(*c));
     if (e == ESP_OK) {
         portENTER_CRITICAL(&s_mux);
-        s_cfg = c;
-        if (bus_changed) { s_live.online = false; s_live.blocks = 0; }
+        s_cfg = *c;
+        if (bus_changed) {
+            /* A round that is on the bus right now asked the OLD device: its
+             * number is out of date from here on (poll_deye drops it). */
+            s_cfg_gen++;
+            s_live.online = false; s_live.blocks = 0;
+            s_live.bat_soc_ok = false;
+            s_soc_us = 0;      /* maybe another inverter now: not its SoC */
+        }
         portEXIT_CRITICAL(&s_mux);
         /* clear stale Deye value; an enabled master re-populates within 2 s */
         if (bus_changed) modbus_tcp_set_rtu_deye(0, 0, false);
     }
+    return e;
+}
+
+esp_err_t modbus_rtu_set_cfg(const mb_rtu_cfg_t *cfg)
+{
+    if (!cfg) return ESP_ERR_INVALID_ARG;
+    mb_rtu_cfg_t c = *cfg;
+    clamp_cfg(&c);
+    cfg_lock();
+    esp_err_t e = set_cfg_locked(&c);
+    cfg_unlock();
     return e;
 }
 
@@ -1657,21 +2456,30 @@ static const char *selftest_why_not(const mb_rtu_cfg_t *c)
 
 void modbus_rtu_selftest_start(void)
 {
-    mb_rtu_cfg_t cfg; modbus_rtu_get_cfg(&cfg);
-    const char *why = selftest_why_not(&cfg);
-
+    /* Checked and queued in ONE step, with what the check was made for: the
+     * asking bus, the id of the answering one, the configuration number and
+     * a fresh test number (selftest_take, do_selftest). */
     portENTER_CRITICAL(&s_mux);
+    const char *why = selftest_why_not(&s_cfg);
+    s_selftest_seq++;                          /* a result still on its way is the old test's */
     s_selftest_result.state      = why ? MB_RTU_SELFTEST_FAIL : MB_RTU_SELFTEST_PENDING;
     s_selftest_result.latency_ms = -1;
     s_selftest_result.error[0]   = '\0';
-    if (why) snprintf(s_selftest_result.error, sizeof(s_selftest_result.error), "%s", why);
+    if (why) {
+        snprintf(s_selftest_result.error, sizeof(s_selftest_result.error), "%s", why);
+        s_selftest_req = false;                /* deliberately NOT queued: nothing may go out */
+    } else {
+        for (int i = 0; i < MB_RTU_BUSES; i++) {    /* the pair selftest_why_not() found */
+            if (!s_cfg.bus[i].enabled) continue;
+            if (s_cfg.bus[i].role == MB_RTU_MASTER) s_selftest_bus   = (int8_t)i;
+            else                                    s_selftest_slave = s_cfg.bus[i].slave_id;
+        }
+        s_selftest_gen = s_cfg_gen;
+        s_selftest_req = true;                 /* picked up by the master bus's task */
+    }
     portEXIT_CRITICAL(&s_mux);
 
-    if (why) {
-        ESP_LOGW(TAG, "selftest refused: %s", why);
-        return;                 /* deliberately NOT queued: nothing may go out */
-    }
-    s_selftest_req = true;      /* picked up by the master bus's task */
+    if (why) ESP_LOGW(TAG, "selftest refused: %s", why);
 }
 
 mb_rtu_selftest_result_t modbus_rtu_selftest_result(void)

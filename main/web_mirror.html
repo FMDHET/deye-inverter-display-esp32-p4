@@ -48,8 +48,21 @@
     var y = Math.round((clientY - r.top)  / r.height * H);
     return { x: Math.max(0, Math.min(W - 1, x)), y: Math.max(0, Math.min(H - 1, y)) };
   }
+  // Jede Beruehrung bekommt eine Nummer (c), jedes Ereignis darin eine
+  // laufende (n). Das Geraet verwirft damit eine Bewegung, die erst nach dem
+  // Loslassen ankommt, und ein Loslassen, das sein eigenes Druecken ueberholt
+  // hat, bleibt ein einzelner Tipp. Startwert zufaellig, damit zwei Fenster
+  // und ein neu geladenes nicht dieselben Nummern vergeben.
+  var contact = (Math.random() * 0x7ffffff0) | 0, seq = 0;
   function send(p, down) {
-    return fetch('/touch?x=' + p.x + '&y=' + p.y + '&down=' + (down ? 1 : 0)).catch(function () {});
+    // Nach 3 s aufgeben: eine haengende Anfrage wuerde sonst jede weitere
+    // Bewegung aufhalten (es ist immer nur eine unterwegs), und das Geraet
+    // hat den Finger bis dahin ohnehin selbst gehoben.
+    var opt = { keepalive: !down };
+    try { opt.signal = AbortSignal.timeout(3000); } catch (_) {}
+    return fetch('/touch?x=' + p.x + '&y=' + p.y + '&down=' + (down ? 1 : 0) +
+                 '&c=' + contact + '&n=' + (seq++), opt)
+      .catch(function () {});
   }
 
   // Ziehen: iOS liefert 60+ pointermove pro Sekunde, und jeder war ein eigener
@@ -57,34 +70,61 @@
   // liefert. Jetzt geht immer nur EINE Bewegung raus; solange sie unterwegs
   // ist, wird nur die letzte Position gemerkt und danach nachgereicht.
   var pressing = false, moveInFlight = false, pendingMove = null;
+  var lastPos = null, lastSent = 0, holdTimer = null;
   function flushMove() {
-    if (moveInFlight || !pendingMove) return;
+    if (moveInFlight || !pendingMove || !pressing) return;
     var p = pendingMove; pendingMove = null; moveInFlight = true;
+    lastSent = Date.now();
     send(p, 1).then(function () {
       moveInFlight = false;
-      if (pendingMove) requestAnimationFrame(flushMove);
+      if (pendingMove && pressing) requestAnimationFrame(flushMove);
     });
   }
+  // Ein Finger, der absichtlich liegen bleibt, schickt nichts -- fuer das
+  // Geraet sieht das aus wie eine abgerissene Verbindung, und die laesst es
+  // nach 2,5 s von selbst los. Deshalb alle 400 ms die Position wiederholen,
+  // solange gedrueckt ist. Bleibt das aus (Verbindung weg, Fenster zu), hebt
+  // das Geraet den Finger selbst.
+  function holdTick() {
+    if (!pressing || !lastPos) return;
+    if (Date.now() - lastSent >= 350 && !pendingMove) { pendingMove = lastPos; flushMove(); }
+  }
+  function endContact(p) {
+    if (!pressing) return;
+    pressing = false;
+    pendingMove = null;                       // das Loslassen ist wichtiger als die letzte Bewegung
+    if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+    send(p || lastPos || { x: 0, y: 0 }, 0);
+  }
   img.addEventListener('pointerdown', function (e) {
+    if (pressing) endContact(lastPos);        // das Loslassen davor kam nie an
     pressing = true;
+    contact = contact >= 0x7ffffff0 ? 1 : contact + 1;
+    seq = 0;
     try { img.setPointerCapture(e.pointerId); } catch (_) {}
     pendingMove = null;
-    send(toDevice(e.clientX, e.clientY), 1); e.preventDefault();
+    lastPos = toDevice(e.clientX, e.clientY);
+    lastSent = Date.now();
+    send(lastPos, 1); e.preventDefault();
+    holdTimer = setInterval(holdTick, 400);
   });
   img.addEventListener('pointermove', function (e) {
     if (!pressing) return;
-    pendingMove = toDevice(e.clientX, e.clientY);
+    pendingMove = lastPos = toDevice(e.clientX, e.clientY);
     requestAnimationFrame(flushMove);
     e.preventDefault();
   });
   function up(e) {
     if (!pressing) return;
-    pressing = false;
-    pendingMove = null;                       // das Loslassen ist wichtiger als die letzte Bewegung
-    send(toDevice(e.clientX, e.clientY), 0); e.preventDefault();
+    endContact(toDevice(e.clientX, e.clientY)); e.preventDefault();
   }
   img.addEventListener('pointerup', up);
   img.addEventListener('pointercancel', up);
+  // Fenster verdeckt, Reiter gewechselt, Seite verlassen: der Finger ist fuer
+  // das Geraet weg, auch wenn der Browser kein pointerup mehr liefert.
+  window.addEventListener('pagehide', function () { endContact(lastPos); });
+  window.addEventListener('blur', function () { endContact(lastPos); });
+  document.addEventListener('visibilitychange', function () { if (document.hidden) endContact(lastPos); });
 
   // Forward the physical keyboard to the device's focused text field.
   document.addEventListener('keydown', function (e) {

@@ -126,6 +126,7 @@ static int           s_n;               /* entries in s_big->ts/va/vb */
 static float         s_offset = PF_OFFSET_DEF;
 static bool          s_offset_learned;
 static volatile bool s_force_px, s_force_mix, s_force_epex;
+static uint32_t      s_px_rev;          /* price_feed_rev(), under s_mux       */
 static int           s_epex_seen = -1;  /* epex_off as last composed, -1 = never */
 
 /* ------------------------------------------------------------ local time
@@ -580,6 +581,17 @@ static int set_end(const price_set_t *p, int64_t t0)
     return e < 0 ? 0 : (e > EM_MAX_SLOTS ? EM_MAX_SLOTS : (int)e);
 }
 
+/* Do two published sets differ in what a consumer plans or draws with?
+ * Both were built by series_clear() + assignments on the same grid, so the
+ * series compare bytewise (a NAN is always the same NAN). */
+static bool px_differs(const price_set_t *a, const price_set_t *b)
+{
+    return a->total.t0 != b->total.t0 || a->total.n != b->total.n || a->energy.n != b->energy.n ||
+           a->known != b->known || a->tomorrow != b->tomorrow || strcmp(a->src, b->src) != 0 ||
+           memcmp(a->total.v, b->total.v, sizeof(a->total.v)) != 0 ||
+           memcmp(a->energy.v, b->energy.v, sizeof(a->energy.v)) != 0;
+}
+
 static void compose(int64_t now, bool tok)
 {
     price_set_t *c = &s_big->cpx;
@@ -621,8 +633,13 @@ static void compose(int64_t now, bool tok)
     c->fc_fetched = use_ep ? s_epexj.last_ok : 0;
     snprintf(c->err, sizeof(c->err), "%s", px_err(tok));
     s_epex_seen = s_cfg.epex_off;
+    /* Only this task writes px, so it can be compared outside the lock. The
+     * CONTENT counts, not the stamps: Energy-Charts filling in tomorrow
+     * under an unchanged Tibber `fetched` is a new series (price_feed_rev). */
+    bool changed = px_differs(c, &s_big->px);
     portENTER_CRITICAL(&s_mux);
     s_big->px = *c;
+    if (changed) s_px_rev++;
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -1069,6 +1086,7 @@ static void day_roll(int64_t now)
     roll_set(&s_big->ecp, day);
     roll_series(&s_big->epex, day);
     portENTER_CRITICAL(&s_mux);
+    if (s_big->px.total.n && s_big->px.total.t0 < day) s_px_rev++;   /* the series moves */
     roll_set(&s_big->px, day);
     portEXIT_CRITICAL(&s_mux);
 }
@@ -1145,6 +1163,14 @@ void price_feed_get(price_set_t *out)
     if (s_big) *out = s_big->px;
     else       memset(out, 0, sizeof(*out));
     portEXIT_CRITICAL(&s_mux);
+}
+
+uint32_t price_feed_rev(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    uint32_t r = s_px_rev;
+    portEXIT_CRITICAL(&s_mux);
+    return r;
 }
 
 void price_feed_get_mix(grid_mix_t *out)

@@ -41,8 +41,12 @@ static wifi_mgr_state_t s_state;
 static esp_netif_t     *s_sta_if;
 static esp_netif_t     *s_ap_if;
 static char             s_sta_ssid[33];
-static wifi_cred_t      s_creds[WIFI_MGR_MAX_CREDS];
-static int              s_cred_count;
+/* The saved networks and their storage rules are wifi_creds.h (host tested);
+ * the two names below are what the rest of this file has always used. */
+static wifi_creds_t     s_list;
+#define s_creds         (s_list.c)
+#define s_cred_count    (s_list.n)
+static wifi_mgr_start_t s_start;        /* how wifi_mgr_init() went */
 static int              s_try_idx;      /* saved-cred index being attempted */
 static bool             s_fast;         /* true = fast boot burst, false = slow retry */
 static char             s_ap_ssid[33];
@@ -131,8 +135,10 @@ static void fmt_ip(esp_netif_ip_info_t *info, char *out, size_t outsz)
 
 static esp_err_t start_ap(void)
 {
-    char psk[64];
-    nvs_store_get_ap_psk(psk, sizeof(psk));
+    char psk[NVS_AP_PSK_MAX];
+    /* A read failure still yields the default, so the AP always has a key. */
+    if (nvs_store_get_ap_psk(psk, sizeof(psk)) != ESP_OK)
+        ESP_LOGW(TAG, "AP password unreadable -- emergency WiFi uses the default");
     bool open = (strlen(psk) < 8);
 
     build_ap_ssid(s_ap_ssid, sizeof(s_ap_ssid));
@@ -312,39 +318,13 @@ static void wifi_worker_task(void *arg)
 /* ---- saved-credential helpers (defined here: need s_worker + notify bits) -- */
 static int find_cred(const char *ssid)
 {
-    for (int i = 0; i < s_cred_count; i++)
-        if (strncmp(s_creds[i].ssid, ssid, sizeof(s_creds[i].ssid)) == 0) return i;
-    return -1;
-}
-
-static void save_creds(void)
-{
-    if (s_cred_count > 0)
-        nvs_store_set_wifi_list(s_creds, (size_t)s_cred_count * sizeof(wifi_cred_t));
-    else
-        nvs_store_clear_wifi_list();
+    return wifi_creds_find(&s_list, ssid);
 }
 
 static void load_creds(void)
 {
-    size_t len = sizeof(s_creds);
-    memset(s_creds, 0, sizeof(s_creds));
-    if (nvs_store_get_wifi_list(s_creds, &len) == ESP_OK && len >= sizeof(wifi_cred_t)) {
-        s_cred_count = (int)(len / sizeof(wifi_cred_t));
-        if (s_cred_count > WIFI_MGR_MAX_CREDS) s_cred_count = WIFI_MGR_MAX_CREDS;
-    } else {
-        s_cred_count = 0;
-    }
-    /* One-time migration from the legacy single-credential keys. */
-    if (s_cred_count == 0) {
-        char ssid[33] = {0}, psk[65] = {0};
-        if (nvs_store_get_sta(ssid, sizeof(ssid), psk, sizeof(psk)) == ESP_OK && ssid[0]) {
-            strncpy(s_creds[0].ssid, ssid, sizeof(s_creds[0].ssid) - 1);
-            strncpy(s_creds[0].psk,  psk,  sizeof(s_creds[0].psk)  - 1);
-            s_cred_count = 1;
-            save_creds();
-        }
-    }
+    if (wifi_creds_load(&s_list))
+        ESP_LOGW(TAG, "legacy single WiFi entry taken over into the list");
     ESP_LOGI(TAG, "%d saved WiFi network(s)", s_cred_count);
 }
 
@@ -679,7 +659,30 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
 
 /* ----------------------------- public API ------------------------------ */
 
+wifi_mgr_start_t wifi_mgr_start_result(void) { return s_start; }
+
+const char *wifi_mgr_start_name(wifi_mgr_start_t r)
+{
+    switch (r) {
+    case WIFI_MGR_START_OK:          return "ok";
+    case WIFI_MGR_START_NO_WORKER:   return "no_worker";
+    case WIFI_MGR_START_INIT_FAILED: return "init_failed";
+    default:                         return "not_run";
+    }
+}
+
+static esp_err_t wifi_init_steps(void);
+
 esp_err_t wifi_mgr_init(void)
+{
+    esp_err_t e = wifi_init_steps();
+    /* Any error return of the steps is a failed start, whatever had already
+     * come up by then (wifi_init_steps sets OK / NO_WORKER on its way). */
+    if (e != ESP_OK) s_start = WIFI_MGR_START_INIT_FAILED;
+    return e;
+}
+
+static esp_err_t wifi_init_steps(void)
 {
     ESP_RETURN_ON_ERROR(esp_hosted_init(), TAG, "hosted");
     ESP_RETURN_ON_ERROR(esp_netif_init(),  TAG, "netif");
@@ -717,8 +720,18 @@ esp_err_t wifi_mgr_init(void)
                                     pdMS_TO_TICKS(AP_TEARDOWN_GRACE_MS),
                                     pdFALSE, NULL, ap_down_timer_cb);
 
-    /* Worker that runs the stack-heavy WiFi actions off the timer task. */
-    xTaskCreate(wifi_worker_task, "wifi_mgr_wk", 5120, NULL, 5, &s_worker);
+    /* Worker that runs the stack-heavy WiFi actions off the timer task.
+     * Everything after the first connect is driven through it: reconnect,
+     * the next saved network, the fallback AP, the DHCP steps. Without it
+     * the device still tries its first network below (that runs right here),
+     * so it may well be reachable for a repair -- which is why this is not
+     * an error return -- but it is a failed start and reported as one. */
+    s_start = WIFI_MGR_START_OK;
+    if (xTaskCreate(wifi_worker_task, "wifi_mgr_wk", 5120, NULL, 5, &s_worker) != pdPASS) {
+        s_worker = NULL;
+        s_start  = WIFI_MGR_START_NO_WORKER;
+        ESP_LOGE(TAG, "worker task not created -- no reconnect, no fallback AP");
+    }
 
     load_creds();
     if (nvs_store_get_wifi_good(&s_good, sizeof(s_good)) == ESP_OK) {
@@ -836,20 +849,28 @@ static void begin_attempt(void)
 esp_err_t wifi_mgr_set_sta(const char *ssid, const char *psk)
 {
     if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
-    wifi_mgr_add_cred(ssid, psk);            /* persist (best effort if full)   */
+    /* Persist; the connect happens either way (someone standing at the
+     * portal wants the device online), but the caller learns whether the
+     * network will still be known after a restart. */
+    esp_err_t saved = wifi_mgr_add_cred(ssid, psk);
+    if (saved != ESP_OK)
+        ESP_LOGW(TAG, "WiFi network not saved (%s) -- connecting for this session only",
+                 esp_err_to_name(saved));
     begin_attempt();
 
-    int idx = find_cred(ssid);
+    int idx = saved == ESP_OK ? find_cred(ssid) : -1;
     if (idx >= 0) {
         do_connect(idx);
     } else {
-        /* List full and SSID is new: connect transiently without persisting. */
+        /* Not in the list (full, or the store refused -- an entry of the
+         * same name then still holds the OLD password): connect transiently
+         * with what was typed. */
         strncpy(s_sta_ssid, ssid, sizeof(s_sta_ssid) - 1);
         s_sta_ssid[sizeof(s_sta_ssid) - 1] = '\0';
-        apply_sta_cfg(ssid, psk);
+        apply_sta_cfg(ssid, psk ? psk : "");
         esp_wifi_connect();
     }
-    return ESP_OK;
+    return saved;
 }
 
 int wifi_mgr_get_creds(wifi_cred_t *out, int max)
@@ -861,31 +882,23 @@ int wifi_mgr_get_creds(wifi_cred_t *out, int max)
 
 esp_err_t wifi_mgr_add_cred(const char *ssid, const char *psk)
 {
-    if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
-    int idx = find_cred(ssid);
-    if (idx < 0) {
-        if (s_cred_count >= WIFI_MGR_MAX_CREDS) return ESP_ERR_NO_MEM;
-        idx = s_cred_count++;
-    }
-    strncpy(s_creds[idx].ssid, ssid, sizeof(s_creds[idx].ssid) - 1);
-    s_creds[idx].ssid[sizeof(s_creds[idx].ssid) - 1] = '\0';
-    strncpy(s_creds[idx].psk, psk ? psk : "", sizeof(s_creds[idx].psk) - 1);
-    s_creds[idx].psk[sizeof(s_creds[idx].psk) - 1] = '\0';
-    save_creds();
-    return ESP_OK;
+    esp_err_t e = wifi_creds_put(&s_list, ssid, psk);
+    if (e != ESP_OK && e != ESP_ERR_NO_MEM && e != ESP_ERR_INVALID_ARG)
+        ESP_LOGE(TAG, "saving the WiFi list failed: %s", esp_err_to_name(e));
+    return e;
 }
 
 esp_err_t wifi_mgr_remove_cred(const char *ssid)
 {
     if (!ssid) return ESP_ERR_INVALID_ARG;
-    int idx = find_cred(ssid);
-    if (idx < 0) return ESP_ERR_NOT_FOUND;
-
     bool was_active = (strncmp(ssid, s_sta_ssid, sizeof(s_sta_ssid)) == 0);
-    for (int i = idx; i < s_cred_count - 1; i++) s_creds[i] = s_creds[i + 1];
-    s_cred_count--;
-    memset(&s_creds[s_cred_count], 0, sizeof(s_creds[s_cred_count]));
-    save_creds();
+    esp_err_t e = wifi_creds_remove(&s_list, ssid);
+    if (e != ESP_OK) {
+        /* Not stored = not done: the network stays, and so does the link. */
+        if (e != ESP_ERR_NOT_FOUND)
+            ESP_LOGE(TAG, "forgetting a WiFi network failed: %s", esp_err_to_name(e));
+        return e;
+    }
 
     if (was_active) {
         esp_wifi_disconnect();
@@ -921,10 +934,11 @@ void wifi_mgr_get_active_ssid(char *out, size_t outsz)
 
 esp_err_t wifi_mgr_clear_sta(void)
 {
-    nvs_store_clear_wifi_list();
-    nvs_store_clear_sta();
-    s_cred_count  = 0;
-    memset(s_creds, 0, sizeof(s_creds));
+    esp_err_t e = wifi_creds_clear(&s_list);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "forgetting the WiFi networks failed: %s", esp_err_to_name(e));
+        return e;
+    }
     s_sta_ssid[0] = '\0';
     s_sta_ip[0]   = '\0';
     esp_wifi_disconnect();

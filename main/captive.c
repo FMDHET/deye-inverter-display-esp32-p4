@@ -276,7 +276,13 @@ static esp_err_t h_connect(httpd_req_t *req)
     ESP_LOGI(TAG, "portal connect request -> SSID '%s'", ssid);
     esp_err_t err = wifi_mgr_set_sta(ssid, psk);
 
-    char page[512];
+    /* The connect attempt runs whatever `err` says; it only tells whether the
+     * network is SAVED (wifi_mgr.h). Someone at the portal has to know when
+     * it is not: after the next restart the device would be back here. */
+    const char *head = err == ESP_OK ? "Verbinde &hellip;"
+                     : err == ESP_ERR_NO_MEM ? "Verbinde &hellip; (Liste voll: nicht gespeichert)"
+                     : "Verbinde &hellip; (Speichern fehlgeschlagen: nicht gespeichert)";
+    char page[640];
     snprintf(page, sizeof(page),
              "<!DOCTYPE html><html lang='de'><head><meta charset='utf-8'>"
              "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -286,8 +292,7 @@ static esp_err_t h_connect(httpd_req_t *req)
              "<h1>%s</h1><p>Das Display verbindet sich mit <b>%s</b> und "
              "verl&auml;sst gleich diesen Hotspot. Du kannst dein Handy wieder "
              "mit dem Heimnetz verbinden.</p></body></html>",
-             err == ESP_OK ? "Verbinde &hellip;" : "Fehler beim Speichern",
-             ssid);
+             head, ssid);
 
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_sendstr(req, page);
@@ -368,7 +373,10 @@ esp_err_t captive_start(void)
      * top. Internal RAM, so not more: HTTPS needs 45 kB internal free. */
     cfg.stack_size       = 7168;
     cfg.lru_purge_enable = true;
-    cfg.max_uri_handlers = 48;   /* mirror + ota + deye + meter + log/coredump/config + captive */
+    /* mirror + ota + deye + meter + log/coredump/config + captive: 49 with the
+     * POST twins of the state-changing GET endpoints. A full table fails the
+     * LAST registrations silently -- that is the captive redirect below. */
+    cfg.max_uri_handlers = 64;
     cfg.recv_wait_timeout = 12;  /* grace for a large OTA upload under load */
     cfg.send_wait_timeout = 12;
     /* 4, not 7. These are not free slots, they are 4 of the 16 lwIP sockets the

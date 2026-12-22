@@ -1,0 +1,46 @@
+# Zwei Preise: 00:00-06:00 10 ct, danach 40 ct; keine PV, 1 kW Haus, Akku leer
+# (10 % = Reserve), Netzladung 5 kW bis 90 %. A ohne Plan, B mit Plan.
+#  * A: der Akku ist leer, alles kommt aus dem Netz, dazu 0,05 kW Leerlauf:
+#    96 * 1,05 * 0,25 = 25,20 kWh; 6 h * 1,05 kW * 10 ct + 18 h * 1,05 kW * 40 ct
+#    = 63 + 756 ct = 8,19 EUR.
+#  * B muss im billigen Block laden und nirgends sonst: laden_preis_max_ct = 10.
+#    Von 10 auf 90 % sind 8 kWh im Akku. Bei 5 kW gehen 0,26 kW verloren
+#    (0,11 + 0,006*25), also mindestens 8 / 0,948 = 8,44 kWh aus dem Netz; mit
+#    dem Leerlauf waehrend des Haltens bis 06:00 werden es 8,53 kWh. Zwei volle
+#    Stunden waeren 10 kWh: 8 Viertelstunden, die letzte nicht ganz.
+#  * Ab 06:00 traegt der Akku das Haus: 8 kWh / 0,2735 = 29 1/4 Viertelstunden,
+#    die je 1,05 kW Netzbezug sparen = 7,68 kWh * 40 ct = 3,07 EUR. Dafuer
+#    gekauft: 8,53 kWh * 10 ct = 0,85 EUR. Vorteil rund 2,22 EUR:
+#    diff.saldo_eur = -2,22, b.kosten_eur = 8,19 - 2,22 = 5,97.
+#  * Am Tagesende ist der Akku in beiden Faellen leer (endbestand 0).
+tag=2026-06-02
+viertelstunden=96
+luecken=0
+messzeit_kurz=0
+messzeit_unbekannt=0
+start_soc=10.0
+a.bezug_kwh=25.20
+a.einspeisung_kwh=0.00
+a.kosten_eur=8.19
+a.erloes_eur=0.00
+a.netzladung_kwh=0.00
+a.laden_slots=0
+a.halten_slots=0
+a.soc_ende=10.0
+a.soc_min=10.0
+a.ohne_plan_eur=8.19
+b.bezug_kwh=25.86
+b.einspeisung_kwh=0.00
+b.kosten_eur=5.97
+b.erloes_eur=0.00
+b.netzladung_kwh=8.53
+b.laden_slots=8
+b.halten_slots=12
+b.laden_preis_max_ct=10.00
+b.soc_ende=10.0
+b.soc_min=10.0
+b.ohne_plan_eur=8.19
+diff.bezug_kwh=0.66
+diff.saldo_eur=-2.22
+diff.endbestand_kwh=0.00
+exit=0

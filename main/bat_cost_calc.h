@@ -31,8 +31,33 @@
  * would otherwise trickle grid-priced energy into the pot all night. */
 #define BC_IDLE_W  50.0f
 
+/* The plausible band of a pot's price, ct per kWh in the cells.
+ *
+ * NEGATIVE prices are real: energy bought at a negative end price makes the
+ * content cost less than nothing -- an empty battery charged at -5 ct/kWh
+ * with 90 % efficiency holds -5.56 ct/kWh. The mixing always computed that;
+ * the loader of the stored record asked for ">= 0" and so threw away, at the
+ * next restart, the price it had just written (and the other battery's with
+ * it, F10).
+ *
+ *   BC_GRID_CT_MIN  -100 ct  the lowest grid price the accounting takes as
+ *                            real (bat_cost.c); below it the feed is broken.
+ *   BC_CT_MIN       -150 ct  that price at the worst efficiency in use
+ *                            (0.7: -143 ct), rounded.
+ *   BC_CT_MAX      +1000 ct  10 EUR per kWh: far above any end price this
+ *                            plant has seen, with room for the worst
+ *                            efficiency; beyond it a number is a defect.
+ *
+ * bc_charge() keeps every price it computes inside the band (two batteries
+ * feeding each other in turns could otherwise drift past it), so a record
+ * that was written is always one bc_pack_ok() accepts when it is read. */
+#define BC_GRID_CT_MIN  (-100.0)
+#define BC_CT_MIN       (-150.0)
+#define BC_CT_MAX       (1000.0)
+
 typedef struct {
-    double ct;     /* price of one kWh in the cells (DC side), ct             */
+    double ct;     /* price of one kWh in the cells (DC side), ct; negative
+                    * within BC_CT_MIN..BC_CT_MAX is a value                  */
     double grid;   /* share of the cell energy that came from the grid, 0..1  */
 } bc_pack_t;
 
@@ -98,6 +123,26 @@ static inline void bc_charge(bc_pack_t *p, double content_kwh, double chg_ac_kwh
     p->grid = (p->grid * e + grid_ac_kwh * eta_c) / (e + add);
     if (p->grid < 0) p->grid = 0;
     if (p->grid > 1) p->grid = 1;
+    /* inside the band, so that what is stored can be loaded again */
+    if (p->ct < BC_CT_MIN) p->ct = BC_CT_MIN;
+    if (p->ct > BC_CT_MAX) p->ct = BC_CT_MAX;
+}
+
+/* One battery's pot as a stored record may hold it: a price inside the band
+ * (negative included) and a grid share inside 0..1. Judged per battery -- a
+ * pot that fails is that battery's alone. */
+static inline bool bc_pack_ok(const bc_pack_t *p)
+{
+    return isfinite(p->ct) && p->ct >= BC_CT_MIN && p->ct <= BC_CT_MAX &&
+           isfinite(p->grid) && p->grid >= 0.0 && p->grid <= 1.0;
+}
+
+/* The running totals as a stored record may hold them: energies are sums of
+ * steps that are never negative; the cost can be (negative prices). */
+static inline bool bc_stats_ok(const bc_stats_t *s)
+{
+    return isfinite(s->pv_kwh) && s->pv_kwh >= 0.0 && isfinite(s->grid_kwh) && s->grid_kwh >= 0.0 &&
+           isfinite(s->other_kwh) && s->other_kwh >= 0.0 && isfinite(s->cost_ct);
 }
 
 static inline bool bc_bat_known(const bc_bat_t *b)

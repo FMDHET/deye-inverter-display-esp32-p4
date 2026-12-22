@@ -39,6 +39,9 @@ esp_err_t web_auth_get(char *out, size_t cap)
 esp_err_t web_auth_set(const char *pw)
 {
     if (!pw) return ESP_ERR_INVALID_ARG;
+    /* Longer than the cache would be stored in full but compared truncated,
+     * and after a reboot not be readable at all (gate silently off). */
+    if (strlen(pw) >= WEB_AUTH_PW_MAX) return ESP_ERR_INVALID_ARG;
     esp_err_t e = nvs_store_set_web_pw(pw);
     if (e == ESP_OK) {
         strncpy(s_pw, pw, sizeof(s_pw) - 1);

@@ -1,0 +1,42 @@
+# Mit Messwerten des Geraets. Je Viertelstunde: Netz 500 W, Deye entlaedt
+# 300 W, keine PV, Haus 1000 W -- 200 W kommen also von woanders (BYD).
+#  * ist: 96 * 0,5 kW * 0,25 h = 12,00 kWh Bezug, mal 30 ct = 360 ct = 3,60 EUR;
+#    rest = 96 * 0,2 * 0,25 = 4,80 kWh; Deye-SoC faellt je Zeile um 0,1 auf 40,4.
+#    Die Datei ist ein aelterer Export (ohne netz_bezug_wh und
+#    netz_einspeisung_wh): alle 96 Viertelstunden sind aus der mittleren
+#    Netzleistung genaehert (ist.naeherung = 96). abdeckung_s ist ueberall
+#    900: nichts unvollstaendig gemessen (messzeit_kurz = 0).
+#  * a (ohne Plan, Reserve 10 %): der Deye hat nur 1000 - 200 = 800 W zu decken.
+#    0,8 kW ziehen 0,8926 kW aus dem Akku = 0,2231 kWh je Viertelstunde; 4 kWh
+#    reichen 17 volle Viertelstunden, in der 18. noch 0,734 kW. Danach 78 mit
+#    0,85 kW: 0,066*0,25 + 78*0,85*0,25 = 16,59 kWh = 4,98 EUR.
+#    (Am Geraet entlud der Deye nur mit 300 W -- deshalb 12,00 gemessen.)
+tag=2026-06-02
+viertelstunden=96
+luecken=0
+messzeit_kurz=0
+messzeit_unbekannt=0
+start_soc=50.0
+a.bezug_kwh=16.59
+a.einspeisung_kwh=0.00
+a.kosten_eur=4.98
+a.erloes_eur=0.00
+a.netzladung_kwh=0.00
+a.laden_slots=0
+a.halten_slots=0
+a.soc_ende=10.0
+a.soc_min=10.0
+a.ohne_plan_eur=4.98
+ist.viertelstunden=96
+ist.bezug_kwh=12.00
+ist.einspeisung_kwh=0.00
+ist.kosten_eur=3.60
+ist.erloes_eur=0.00
+ist.kosten_ct=360.00
+ist.erloes_ct=0.00
+ist.saldo_ct=360.00
+ist.naeherung=96
+ist.messzeit_kurz=0
+ist.soc_ende=40.4
+ist.rest_kwh=4.80
+exit=0

@@ -292,8 +292,157 @@ static void test_import_is_not_an_export_excess(void)
     CHECK_I(d.target_w, 9000);
 }
 
+/* ------------- requested, confirmed, and the sample's time ------------- */
+/* (the same against a simulated register and a slow write: test_deye_ctrl) */
+
+static sls_decision_t tick_fb(float export_w, int requested, int user, bool confirmed,
+                              int confirmed_w, uint32_t conf_age, uint32_t sample_age)
+{
+    sls_feedback_t fb = { .confirmed = confirmed, .confirmed_w = confirmed_w,
+                          .conf_age_ms = conf_age, .sample_age_ms = sample_age };
+    sls_decision_t d = sls_guard_decide_fb(export_w, MAX35, requested, user, t, PMIN, &st, &fb);
+    t += 800;
+    return d;
+}
+
+static void test_confirmed_with_a_newer_sample_decides_as_before(void)
+{
+    reset_all();
+    sls_decision_t d = tick_fb(23000.0f, 10000, 10000, true, 10000, 60000, 300);
+    CHECK(d.write);
+    CHECK_I(d.target_w, 8500);
+    CHECK(!d.waiting && !d.old_sample && !d.gave_up);
+    reset_all();
+    d = tick_fb(10000.0f, 10000, 10000, true, 10000, 60000, 300);
+    CHECK(!d.write);
+}
+
+static void test_a_sample_from_before_the_confirmation_does_not_count(void)
+{
+    /* Throttled to 8000 and confirmed 400 ms ago; the meter value is 900 ms
+     * old and still shows the export at 10000 W. Not a reason to go to 5000. */
+    reset_all();
+    sls_decision_t d = tick_fb(MAX35 + 3000.0f, 8000, 10000, true, 8000, 400, 900);
+    CHECK(!d.write);
+    CHECK(d.old_sample);
+    d = tick_fb(MAX35 + 3000.0f, 8000, 10000, true, 8000, 400, 400);   /* same instant: old */
+    CHECK(!d.write);
+    /* the next sample, taken after it, does */
+    d = tick_fb(MAX35 + 3000.0f, 8000, 10000, true, 8000, 1200, 100);
+    CHECK(d.write);
+    CHECK_I(d.target_w, 5000);
+    /* and it holds for giving power back too */
+    reset_all();
+    st.below_ms = t - 61000;
+    d = tick_fb(MAX35 - 3000.0f, 8000, 10000, true, 8000, 400, 900);
+    CHECK(!d.write);
+}
+
+static void test_an_unconfirmed_step_is_not_stacked_on(void)
+{
+    /* The review's case: 8 -> 6 kW asked for and not in the inverter; the
+     * same 2 kW (and a bit) of excess again. Not 4 kW. */
+    reset_all();
+    for (int i = 0; i < 10; i++) {
+        sls_decision_t d = tick_fb(MAX35 + 2100.0f, 5500, 8000, false, 8000, 30000, 200);
+        CHECK(!d.write);
+        CHECK(d.waiting);
+        CHECK_I(d.target_w, 5500);
+    }
+    /* a smaller excess than the pending step covers must not RAISE the request */
+    sls_decision_t d = tick_fb(MAX35 + 600.0f, 5500, 8000, false, 8000, 30000, 200);
+    CHECK(!d.write);
+}
+
+static void test_a_grown_excess_is_answered_from_the_confirmed_power(void)
+{
+    reset_all();
+    sls_decision_t d = tick_fb(MAX35 + 4200.0f, 5500, 8000, false, 8000, 30000, 200);
+    CHECK(d.write);
+    CHECK(d.urgent);
+    CHECK_I(d.target_w, 3500);                 /* 8000 - 4200, down to the step */
+    d = tick_fb(MAX35 + 4200.0f, 3500, 8000, false, 8000, 30000, 200);
+    CHECK(!d.write);                           /* once */
+    /* a small growth obeys the EEPROM rate limit like any small step */
+    reset_all();
+    st.written = true; st.write_ms = t - 1000;
+    d = tick_fb(MAX35 + 1200.0f, 7500, 8000, false, 8000, 30000, 200);
+    CHECK(!d.write);
+    t += SLS_MIN_WRITE_MS;
+    d = tick_fb(MAX35 + 1200.0f, 7500, 8000, false, 8000, 30000, 200);
+    CHECK(d.write);
+    CHECK_I(d.target_w, 6500);
+}
+
+static void test_the_wait_for_a_confirmation_is_bounded(void)
+{
+    reset_all();
+    uint32_t t0 = t;
+    sls_decision_t d = { 0 };
+    while ((uint32_t)(t - t0) < SLS_CONFIRM_WAIT_MS) {
+        d = tick_fb(MAX35 + 2100.0f, 5500, 8000, false, 8000, 30000, 200);
+        CHECK(!d.write);
+    }
+    /* From here on as before D4: from the request, the lower value. */
+    d = tick_fb(MAX35 + 2100.0f, 5500, 8000, false, 8000, 30000, 200);
+    CHECK(d.write);
+    CHECK(d.gave_up);
+    CHECK_I(d.target_w, 3000);
+    /* a confirmation ends that state; the next unconfirmed step waits anew */
+    d = tick_fb(MAX35 - 100.0f, 3000, 8000, true, 3000, 5000, 200);
+    CHECK(!st.unconf);
+    d = tick_fb(MAX35 + 2100.0f, 1000, 8000, false, 3000, 5000, 200);
+    CHECK(!d.write);
+    CHECK(d.waiting);
+}
+
+static void test_nothing_is_given_back_on_an_unconfirmed_step(void)
+{
+    reset_all();
+    st.below_ms = t - 120000;                  /* headroom for two minutes */
+    sls_decision_t d = tick_fb(MAX35 - 3000.0f, 6000, 8000, false, 6500, 30000, 200);
+    CHECK(!d.write);
+    CHECK(d.waiting);
+}
+
+static void test_a_start_still_being_written_is_waited_for(void)
+{
+    /* Nothing of this discharge has been read back yet (confirmed_w < 0):
+     * no step during the wait, the old behaviour after it. */
+    reset_all();
+    uint32_t t0 = t;
+    sls_decision_t d = tick_fb(MAX35 + 5000.0f, 8000, 8000, false, -1, UINT32_MAX, 200);
+    CHECK(!d.write);
+    while ((uint32_t)(t - t0) < SLS_CONFIRM_WAIT_MS)
+        d = tick_fb(MAX35 + 5000.0f, 8000, 8000, false, -1, UINT32_MAX, 200);
+    CHECK(!d.write);
+    d = tick_fb(MAX35 + 5000.0f, 8000, 8000, false, -1, UINT32_MAX, 200);
+    CHECK(d.write);
+    CHECK_I(d.target_w, 3000);
+}
+
+/* F08: the state belongs to one order -- a new one (same mode and watts
+ * included: another number) starts clean, the same one keeps everything. */
+static void test_the_state_is_bound_to_one_order(void)
+{
+    sls_guard_state_t s = { 0 };
+    sls_guard_bind(&s, 10);
+    s.unconf = true; s.unconf_ms = 5; s.written = true; s.write_ms = 7; s.below_ms = 9;
+    sls_guard_bind(&s, 10);
+    CHECK(s.unconf);
+    CHECK(s.written);
+    CHECK_I(s.below_ms, 9);
+    sls_guard_bind(&s, 11);
+    CHECK_I(s.seq, 11);
+    CHECK(!s.unconf);
+    CHECK(!s.written);
+    CHECK_I(s.below_ms, 0);
+    CHECK_I(s.write_ms, 0);
+}
+
 int main(void)
 {
+    RUN(test_the_state_is_bound_to_one_order);
     RUN(test_within_limit_writes_nothing);
     RUN(test_over_the_limit_throttles);
     RUN(test_correction_is_measured_from_the_applied_power);
@@ -316,6 +465,14 @@ int main(void)
     RUN(test_the_clock_may_wrap);
     RUN(test_exactly_at_the_limit_does_nothing);
     RUN(test_import_is_not_an_export_excess);
+
+    RUN(test_confirmed_with_a_newer_sample_decides_as_before);
+    RUN(test_a_sample_from_before_the_confirmation_does_not_count);
+    RUN(test_an_unconfirmed_step_is_not_stacked_on);
+    RUN(test_a_grown_excess_is_answered_from_the_confirmed_power);
+    RUN(test_the_wait_for_a_confirmation_is_bounded);
+    RUN(test_nothing_is_given_back_on_an_unconfirmed_step);
+    RUN(test_a_start_still_being_written_is_waited_for);
 
     return t_report("sls_guard");
 }

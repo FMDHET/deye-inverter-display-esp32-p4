@@ -11,10 +11,12 @@
  * every orderly restart; a power cut loses at most that quarter hour of
  * mixing, never the price itself. */
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "bat_cost_calc.h"
 #include "em_cfg.h"
+#include "em_planner.h"      /* em_soc_known(): the one rule for a usable SoC */
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,11 +44,27 @@ typedef struct {
     bat_cost_bat_t deye, byd;
 } bat_cost_status_t;
 
+/* A state of charge as its consumers must read it: a fresh 0 % is a VALUE
+ * (an empty battery), NAN is "unknown". `have` = its source is connected.
+ * The history, the battery price and the BYD plan all asked for "> 0 %" and
+ * so lost the empty battery; one of them then fell back on an older positive
+ * reading.
+ * F04: and only 0..100 % is a state of charge at all (em_soc_known). A
+ * register that reads 65535 ("not implemented"), or 101, comes out as NAN
+ * here -- it was multiplied with the capacity (a 10 kWh battery "holding"
+ * 6553 kWh) and clamped to a full battery by the planner. */
+static inline float bat_soc_or_nan(bool have, float soc)
+{
+    return have && em_soc_known(soc) ? soc : NAN;
+}
+
 /* Load the state and register the save-on-restart handler. */
 void bat_cost_init(void);
 
 /* One step, from the energy manager task. price_now_ct = the end price of
- * this quarter hour, NAN when unknown (the last known one is kept). */
+ * this quarter hour, NAN when unknown: then nothing is valued in this step
+ * (F11 -- no stand-in price; the last known one is only kept for display,
+ * grid_live false). */
 void bat_cost_tick(int64_t now, const em_cfg_t *c, float price_now_ct);
 
 void bat_cost_get(bat_cost_status_t *out);

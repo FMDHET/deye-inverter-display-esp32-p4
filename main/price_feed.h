@@ -64,6 +64,13 @@ void price_feed_request(void);
 void price_feed_get(price_set_t *out);
 void price_feed_get_mix(grid_mix_t *out);
 
+/* Version of the published price series (price_feed_get): raised whenever its
+ * CONTENT changes -- a price, its length, where the forecast begins, the day
+ * roll -- and only then. `fetched` cannot say that: it stays Tibber's while
+ * Energy-Charts fills in tomorrow. Consumers that replan or republish watch
+ * this number. 0 = nothing published yet; never kept over a restart. */
+uint32_t price_feed_rev(void);
+
 /* State of each source, for the web page ("is it reachable?"). */
 enum { PF_SRC_TIBBER, PF_SRC_EC_PRICE, PF_SRC_MIX, PF_SRC_GEN, PF_SRC_EPEX, PF_SRC_N };
 typedef struct {

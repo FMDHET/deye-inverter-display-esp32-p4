@@ -110,6 +110,16 @@ typedef struct {
      * Deye, replaces cycle_cost_ct in the planner. [EM_THR_DEYE], [EM_THR_BYD]. */
     float      inv_eur[2];              /* purchase price, EUR; 0 = not set     */
     uint16_t   cycles[2];               /* full cycles it is rated for; 0 = not set */
+
+    /* ---- a one-time reserve with a deadline (em_planner.h, em_rsv_plan) ----
+     * "Tomorrow at 07:00 I need at least 60 % in the BYD." Appended; a record
+     * from before reads 0 = none. Not a standing setting: it lapses at its
+     * deadline (em_cfg_rsv_expired, em_cfg_rsv_clear). BYD only -- the Deye
+     * is planned by the cost simulation, which has no such constraint. */
+    uint32_t   rsv_until;               /* deadline, unix seconds; 0 = none     */
+    uint8_t    rsv_on;                  /* 1 = the reserve is wanted            */
+    uint8_t    rsv_soc;                 /* at least this SoC at the deadline, % */
+    uint8_t    _rsv4[2];
 } em_cfg_t;
 
 #define EM_THR_DEYE 0
@@ -144,6 +154,15 @@ static inline float em_cfg_deye_wear_ct(const em_cfg_t *c)
 #define EM_CFG_SIZE_V3  324
 /* ... and before the battery prices (builds 406-409). */
 #define EM_CFG_SIZE_V4  344
+/* ... and before the one-time reserve. */
+#define EM_CFG_SIZE_V5  356
+
+/* The one-time reserve: its target, and how far ahead its deadline may lie
+ * (the longest horizon the planner ever has: six days of quarter hours). */
+#define EM_RSV_SOC_MIN      10
+#define EM_RSV_MAX_AHEAD_S  (6 * 86400)
+/* A clock before this (2023) is not set: nothing is judged by it. */
+#define EM_RSV_CLOCK_OK     1700000000LL
 
 /* What the energy manager does with its plan. */
 #define EM_MODE_OFF     0   /* nothing: no plan, no action                      */
@@ -175,4 +194,64 @@ esp_err_t em_cfg_set(const em_cfg_t *in, char *err, size_t errlen);
 /* Store the Tibber token; "" deletes it. Only token characters are taken. */
 esp_err_t em_cfg_set_token(const char *tok, char *err, size_t errlen);
 
+/* The settings and the token as ONE save (the web form sends both): every
+ * field of `in` and the token are validated first, then stored with a single
+ * write and taken over together. tok NULL = keep the stored token, "" =
+ * delete it. On refusal NOTHING changes -- em_cfg_set() followed by
+ * em_cfg_set_token() left the settings saved when the token was refused. */
+esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t errlen);
+
 bool      em_cfg_has_token(void);
+
+/* A PV plane names its meter by POSITION in the Modbus-TCP device list. When
+ * device `removed` is deleted, the devices behind it move up by one -- so every
+ * reference has to move with them, in the same step: a plane on the deleted
+ * device becomes EM_METER_NONE, a plane on a later one follows its device.
+ * Without this "Netz, Ost, West" minus "Netz" left the plane Ost pointing at
+ * West, and the calibration learnt on the wrong inverter without noticing
+ * (same index, valid data). The changed index is also what makes pv_forecast
+ * start that plane's factor over (plane_sig covers the meter).
+ * Pure: returns how many planes changed. */
+static inline int em_planes_dev_removed(em_plane_t *pl, int nplanes, int removed)
+{
+    int n = 0;
+    if (removed < 0) return 0;
+    for (int i = 0; i < nplanes && i < EM_MAX_PLANES; i++) {
+        int m = pl[i].meter;
+        if (m < 0 || m == EM_METER_DEYE) continue;      /* none / the Deye itself */
+        if (m == removed)     { pl[i].meter = EM_METER_NONE; n++; }
+        else if (m > removed) { pl[i].meter = (int8_t)(m - 1); n++; }
+    }
+    return n;
+}
+
+/* The same on the stored settings. Call BEFORE the device list is saved.
+ * Returns the number of planes changed (0 = nothing to do, nothing written),
+ * -1 when the write failed (nothing changed). `old`, if not NULL, receives
+ * every plane's meter as it was, for em_cfg_restore_meters() should saving
+ * the device list fail afterwards. */
+int       em_cfg_dev_removed(int removed, int8_t old[EM_MAX_PLANES]);
+esp_err_t em_cfg_restore_meters(const int8_t old[EM_MAX_PLANES]);
+
+/* ---- the one-time reserve ---- */
+
+/* Has the reserve in `c` lapsed at `now`? From the deadline on it is ignored
+ * (em_rsv_plan says EM_RSV_EXPIRED) and may be deleted. Never with a clock
+ * that is not set: a restart without NTP must not eat tomorrow's reserve. */
+static inline bool em_cfg_rsv_expired(const em_cfg_t *c, int64_t now)
+{
+    return c->rsv_on && now >= EM_RSV_CLOCK_OK && now >= (int64_t)c->rsv_until;
+}
+
+/* What em_cfg_set cannot know without a clock: is the reserve in `c` one that
+ * can be taken NOW? To be called where it is entered (the web form), before
+ * em_cfg_set. ESP_OK when the reserve is off. Refused, with the reason in
+ * German: the clock is not set, the deadline is past or more than
+ * EM_RSV_MAX_AHEAD_S ahead, the BYD has no capacity or may not be controlled
+ * (byd_ctrl), or the target lies above the BYD's upper charge limit. Pure. */
+esp_err_t em_cfg_rsv_check(const em_cfg_t *c, int64_t now, char *err, size_t errlen);
+
+/* Delete the reserve (rsv_on = 0, rsv_until = 0; the target stays as the
+ * form's next suggestion) and store. ESP_OK also when there was none
+ * (nothing is written then). */
+esp_err_t em_cfg_rsv_clear(void);

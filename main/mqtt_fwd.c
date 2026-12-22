@@ -16,7 +16,10 @@
 #include "mb_trace.h"
 #include "sock_census.h"
 #include "wifi_mgr.h"
+#include "ctl_log.h"
+#include "mqtt_cmd.h"
 
+#include <stdarg.h>
 #include <stdlib.h>
 #include <math.h>
 #include <time.h>
@@ -46,6 +49,74 @@ static char s_t_avail[64], s_t_state[80];/* availability / state topics */
 static char s_t_mode_cmd[96], s_t_pwr_cmd[96]; /* Deye control command topics */
 static char s_t_em[80], s_t_em_prices[96], s_t_em_cmd[96];  /* energy manager */
 static bool s_loaded;                    /* config loaded from NVS yet? */
+
+/* ------------------------- "publish now" -------------------------------
+ * ONLY the mqtt task builds and publishes the messages: the status structs
+ * and JSON buffers below are static and shared, and the client's event
+ * handler used to call the same publish functions from its own task -- a
+ * command arriving during the periodic message could change the content
+ * half-way through. The handler now raises a request (MQTT_REQ_*) and wakes
+ * the task; the task takes the requests and builds each message from one
+ * snapshot. */
+static TaskHandle_t s_task;
+static uint32_t     s_req;               /* MQTT_REQ_*, under s_mux */
+
+static void req_raise(uint32_t bits)
+{
+    portENTER_CRITICAL(&s_mux); s_req |= bits; portEXIT_CRITICAL(&s_mux);
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+/* --------------------- result of the last command -----------------------
+ * A command refused at acceptance used to leave a line on the serial console
+ * and nothing else: Home Assistant showed the switch snapping back without a
+ * word. The result of the last command (accepted or refused, and why) is kept
+ * here and goes out in the state JSON (cmd_result, cmd_refused, cmd_at); a
+ * refusal also leaves a line in the control log, like its neighbours. */
+static struct { char text[120]; int64_t t; bool refused; } s_cmd;   /* under s_mux */
+
+static void cmd_note(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void cmd_note(bool ok, const char *fmt, ...)
+{
+    char t[sizeof(s_cmd.text)];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(t, sizeof(t), fmt, ap);
+    va_end(ap);
+    mqtt_cmd_json_text(t);
+    int64_t now = (int64_t)time(NULL);
+    portENTER_CRITICAL(&s_mux);
+    memcpy(s_cmd.text, t, sizeof(s_cmd.text));
+    s_cmd.t = now;
+    s_cmd.refused = !ok;
+    portEXIT_CRITICAL(&s_mux);
+    if (!ok) {
+        ESP_LOGW(TAG, "%s", t);
+        ctl_log("MQTT", "%s", t);
+    }
+    req_raise(MQTT_REQ_STATE);
+}
+
+/* A retained command that was ignored. Not a command result -- nobody pressed
+ * anything, and the broker replays it at every reconnect: the first one since
+ * boot goes into the control log (so the operator learns it sits on the
+ * broker), the rest only to the console. */
+static bool s_retained_logged;
+
+static void retained_note(const char *topic_key, const char *payload)
+{
+    ESP_LOGW(TAG, "MQTT %s '%s' is retained -- ignored (clear it on the broker)", topic_key, payload);
+    if (s_retained_logged) return;
+    s_retained_logged = true;
+    ctl_log("MQTT", "Gespeicherter (retained) Befehl %s '%s' ignoriert – am Broker löschen", topic_key, payload);
+}
+
+/* One code, one text per cause (F16): deye_ctrl and deye_force share one
+ * table (deye_ctrl_refusal_de), so MQTT, web and display say the same. */
+static const char *deye_refusal(esp_err_t e)
+{
+    return deye_ctrl_refusal_de(e);
+}
 
 /* HA select labels for the three Deye modes (cmd_t payloads + state value). */
 static const char *deye_ha_mode(deye_mode_t m)
@@ -182,6 +253,38 @@ static void publish_discovery(void)
         }
     }
 
+    /* Result of the last MQTT command (see cmd_note). Diagnostics, offered
+     * with or without control: "ignored -- control is off" is a result too. */
+    {
+        char topic[120], payload[480];
+        snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/cmd_result/config", s_devid);
+        snprintf(payload, sizeof(payload),
+            "{\"name\":\"MQTT letzter Befehl\",\"stat_t\":\"%s\",\"avty_t\":\"%s\","
+            "\"val_tpl\":\"{{ value_json.cmd_result }}\",\"ent_cat\":\"diagnostic\","
+            "\"uniq_id\":\"%s_cmd_result\",\"icon\":\"mdi:message-alert-outline\","
+            "\"dev\":{\"ids\":[\"%s\"],\"name\":\"Deye Display\",\"mdl\":\"ESP32-P4\",\"mf\":\"DIY\"}}",
+            s_t_state, s_t_avail, s_devid, s_devid);
+        esp_mqtt_client_publish(s_client, topic, payload, 0, 1, true);
+
+        snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/cmd_at/config", s_devid);
+        snprintf(payload, sizeof(payload),
+            "{\"name\":\"MQTT letzter Befehl um\",\"stat_t\":\"%s\",\"avty_t\":\"%s\","
+            "\"val_tpl\":\"{{ value_json.cmd_at }}\",\"dev_cla\":\"timestamp\",\"ent_cat\":\"diagnostic\","
+            "\"uniq_id\":\"%s_cmd_at\","
+            "\"dev\":{\"ids\":[\"%s\"],\"name\":\"Deye Display\",\"mdl\":\"ESP32-P4\",\"mf\":\"DIY\"}}",
+            s_t_state, s_t_avail, s_devid, s_devid);
+        esp_mqtt_client_publish(s_client, topic, payload, 0, 1, true);
+
+        snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/%s/cmd_refused/config", s_devid);
+        snprintf(payload, sizeof(payload),
+            "{\"name\":\"MQTT-Befehl abgelehnt\",\"stat_t\":\"%s\",\"avty_t\":\"%s\","
+            "\"val_tpl\":\"{{ value_json.cmd_refused }}\",\"pl_on\":\"1\",\"pl_off\":\"0\","
+            "\"dev_cla\":\"problem\",\"ent_cat\":\"diagnostic\",\"uniq_id\":\"%s_cmd_refused\","
+            "\"dev\":{\"ids\":[\"%s\"],\"name\":\"Deye Display\",\"mdl\":\"ESP32-P4\",\"mf\":\"DIY\"}}",
+            s_t_state, s_t_avail, s_devid, s_devid);
+        esp_mqtt_client_publish(s_client, topic, payload, 0, 1, true);
+    }
+
     ESP_LOGI(TAG, "published %u HA-discovery configs%s", (unsigned)N_SENS,
              s_cfg.deny_ctrl ? " (no controls: MQTT control is off)" : " + 2 controls");
 }
@@ -289,6 +392,23 @@ static void publish_em_discovery(void)
     snprintf(b, sizeof(b), "\"name\":\"Energiemanager Problem\",\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.problem }}\","
              "\"pl_on\":\"1\",\"pl_off\":\"0\",\"dev_cla\":\"problem\"", s_t_em);
     em_disc("binary_sensor", "problem", b);
+    /* Three states worth a message of their own -- on when they begin, off
+     * when they end, never per poll cycle. */
+    snprintf(b, sizeof(b), "\"name\":\"R\xc3\xbc" "cknahme offen\",\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.alert_undo }}\","
+             "\"pl_on\":\"1\",\"pl_off\":\"0\",\"dev_cla\":\"problem\"", s_t_em);
+    em_disc("binary_sensor", "alert_undo", b);
+    snprintf(b, sizeof(b), "\"name\":\"Regelz\xc3\xa4hler veraltet\",\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.alert_meter }}\","
+             "\"pl_on\":\"1\",\"pl_off\":\"0\",\"dev_cla\":\"problem\"", s_t_em);
+    em_disc("binary_sensor", "alert_meter", b);
+    snprintf(b, sizeof(b), "\"name\":\"Sperre ohne Wirkung\",\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.alert_lock }}\","
+             "\"pl_on\":\"1\",\"pl_off\":\"0\",\"dev_cla\":\"problem\"", s_t_em);
+    em_disc("binary_sensor", "alert_lock", b);
+    snprintf(b, sizeof(b), "\"name\":\"Deye-Akku gegen den Auftrag\",\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.alert_dir }}\","
+             "\"pl_on\":\"1\",\"pl_off\":\"0\",\"dev_cla\":\"problem\"", s_t_em);
+    em_disc("binary_sensor", "alert_dir", b);
+    snprintf(b, sizeof(b), "\"name\":\"BYD gegen den Auftrag\",\"stat_t\":\"%s\",\"val_tpl\":\"{{ value_json.alert_dir_byd }}\","
+             "\"pl_on\":\"1\",\"pl_off\":\"0\",\"dev_cla\":\"problem\"", s_t_em);
+    em_disc("binary_sensor", "alert_dir_byd", b);
     snprintf(b, sizeof(b), "\"name\":\"Energiemanager Problembeschreibung\",\"stat_t\":\"%s\","
              "\"val_tpl\":\"{{ value_json.problems }}\",\"icon\":\"mdi:alert-circle-outline\"", s_t_em);
     em_disc("sensor", "problems", b);
@@ -429,8 +549,14 @@ static void iso(char *b, size_t n, int64_t t)
 
 /* Parameters for the BYD's forced operation from Home Assistant. RAM only:
  * a forced mode is never resumed after a restart either. */
-static struct { uint16_t w, min; uint8_t soc; } s_ff = { 2000, 60, 80 };
-static struct { uint16_t w, min; uint8_t soc; } s_df = { 3000, 60, 80 };   /* the Deye's */
+typedef struct { uint16_t w, min; uint8_t soc; } force_par_t;
+static force_par_t s_ff = { 2000, 60, 80 };
+static force_par_t s_df = { 3000, 60, 80 };   /* the Deye's */
+
+/* Send mark of the price curve (mqtt_cmd.h). File scope, so a new connection
+ * or base topic can reset it -- as a function-local static it survived both
+ * and the curve never reached the new topic. Touched by the mqtt task only. */
+static mqtt_curve_mark_t s_curve;
 
 static void publish_em_state(void)
 {
@@ -441,6 +567,11 @@ static void publish_em_state(void)
     em_mgr_get_status(&st);
     em_cfg_get(&c);
     fronius_storage_get(&fs);
+    /* The parameters are written by the command handler on the client's task:
+     * take all of one set at once. */
+    portENTER_CRITICAL(&s_mux);
+    force_par_t ff = s_ff, df = s_df;
+    portEXIT_CRITICAL(&s_mux);
     static EXT_RAM_BSS_ATTR char j[3072];
     char nf[40], nt[40], why[160];
     iso(nf, sizeof(nf), st.next_charge_from);
@@ -505,9 +636,13 @@ static void publish_em_state(void)
         pr[q] = '\0';
         if (o > 0 && (size_t)o < sizeof(j))
             o += snprintf(j + o, sizeof(j) - o, ",\"cheap_now\":%d,\"surplus\":%d,\"win_from\":%s,\"win_to\":%s,"
-                          "\"byd_hold\":%d,\"problem\":%d,\"problems\":\"%s\"",
+                          "\"byd_hold\":%d,\"problem\":%d,\"problems\":\"%s\","
+                          "\"alert_undo\":%d,\"alert_meter\":%d,\"alert_lock\":%d,\"alert_dir\":%d,"
+                          "\"alert_dir_byd\":%d,\"feeds_off\":%d",
                           st.cheap_now ? 1 : 0, st.surplus_on ? 1 : 0, wf, wt,
-                          st.byd_hold_now ? 1 : 0, st.problem ? 1 : 0, pr[0] ? pr : "OK");
+                          st.byd_hold_now ? 1 : 0, st.problem ? 1 : 0, pr[0] ? pr : "OK",
+                          st.alert_undo ? 1 : 0, st.alert_meter ? 1 : 0, st.alert_lock ? 1 : 0, st.alert_dir ? 1 : 0,
+                          st.alert_dir_byd ? 1 : 0, st.feeds_off ? 1 : 0);
     }
     o = jf(j, sizeof(j), o, "charge_kw", c.charge_kw, 2);
     o = jf(j, sizeof(j), o, "spread", c.min_spread_ct, 1);
@@ -528,16 +663,19 @@ static void publish_em_state(void)
                       "\"deye_force\":\"%s\",\"deye_force_w\":%u,\"deye_force_min\":%u,\"deye_force_soc\":%u}",
                       c.soc_max_pct, c.byd_ctrl, fs.blocked ? 1 : 0, nf, nt,
                       fs.force == FRONIUS_FORCE_CHARGE ? "Laden" : fs.force == FRONIUS_FORCE_DISCHARGE ? "Entladen" : "Aus",
-                      fu, s_ff.w, s_ff.min, s_ff.soc, fs.force_end, dl.on ? 1 : 0, lu, bl.on ? 1 : 0, bu,
+                      fu, ff.w, ff.min, ff.soc, fs.force_end, dl.on ? 1 : 0, lu, bl.on ? 1 : 0, bu,
                       dfs.mode == DEYE_FORCE_CHARGE ? "Laden" : dfs.mode == DEYE_FORCE_DISCHARGE ? "Entladen" : "Aus",
-                      s_df.w, s_df.min, s_df.soc);
+                      df.w, df.min, df.soc);
     esp_mqtt_client_publish(s_client, s_t_em, j, 0, 0, s_cfg.retain);
 
-    /* The price curve, only when it changed. */
-    static int64_t sent_fetched = -1, sent_fc = -1;
+    /* The price curve, only when its content changed or it has not reached
+     * this connection yet (mqtt_cmd.h). The revision is read BEFORE the
+     * series: a change in between is then booked under the older number and
+     * simply sent once more. */
     static EXT_RAM_BSS_ATTR price_set_t ps;
+    uint32_t rev = price_feed_rev();
     price_feed_get(&ps);
-    if ((ps.fetched != sent_fetched || ps.fc_fetched != sent_fc) && ps.total.n) {
+    if (mqtt_curve_due(&s_curve, rev, ps.fetched, ps.fc_fetched, ps.total.n)) {
         static EXT_RAM_BSS_ATTR char pj[8192];      /* six days: 576 x "45.36," */
         int p = snprintf(pj, sizeof(pj), "{\"src\":\"%s\",\"t0\":%lld,\"step\":%d,\"known\":%u,\"total\":[",
                          ps.src, (long long)ps.total.t0, EM_SLOT_S, ps.known);
@@ -545,110 +683,150 @@ static void publish_em_state(void)
             p += isnan(ps.total.v[i]) ? snprintf(pj + p, sizeof(pj) - p, "%snull", i ? "," : "")
                                       : snprintf(pj + p, sizeof(pj) - p, "%s%.2f", i ? "," : "", ps.total.v[i]);
         snprintf(pj + p, sizeof(pj) - p, "]}");
-        esp_mqtt_client_publish(s_client, s_t_em_prices, pj, 0, 1, true);
-        sent_fetched = ps.fetched;
-        sent_fc      = ps.fc_fetched;
+        int id = esp_mqtt_client_publish(s_client, s_t_em_prices, pj, 0, 1, true);
+        /* Booked only when the client took it; refused, it stays due. */
+        mqtt_curve_book(&s_curve, id, rev, ps.fetched, ps.fc_fetched);
+        if (id < 0) ESP_LOGW(TAG, "price curve not accepted by the client -- sent again later");
     }
 }
 
-/* <base>/em/byd_force[_w|_min|_soc]/set. A retained start is refused: the
- * broker would replay it on every reconnect and restart the forced mode. */
-static void handle_byd_force(const char *sub, const char *d, bool retained)
+/* <base>/em/byd_force[_w|_min|_soc]/set. Never called for a retained message
+ * (handle_em_cmd): neither a replayed start nor a replayed "Aus" may act --
+ * the stop used to run BEFORE the retain check and ended whatever the web
+ * page or the plan had started since. Every refusal is reported (cmd_note). */
+static void handle_byd_force(const char *sub, const char *d)
 {
     if (!*sub) {
         fronius_force_t m = !strcmp(d, "Laden") ? FRONIUS_FORCE_CHARGE
                           : !strcmp(d, "Entladen") ? FRONIUS_FORCE_DISCHARGE
                           : !strcmp(d, "Aus") ? FRONIUS_FORCE_OFF : (fronius_force_t)255;
-        if ((int)m == 255) { ESP_LOGW(TAG, "MQTT byd_force '%s' unknown", d); return; }
-        if (m == FRONIUS_FORCE_OFF) { fronius_storage_force_stop("über MQTT beendet"); return; }
+        if ((int)m == 255) { cmd_note(false, "BYD-Zwangsbetrieb '%s' unbekannt", d); return; }
+        if (m == FRONIUS_FORCE_OFF) {
+            fronius_storage_force_stop("über MQTT beendet");
+            cmd_note(true, "BYD-Zwangsbetrieb Aus angenommen");
+            return;
+        }
         em_cfg_t c;
         em_cfg_get(&c);
         int64_t now = (int64_t)time(NULL);
-        if (retained)           { ESP_LOGW(TAG, "MQTT byd_force '%s' retained -- ignored", d); return; }
-        if (!c.byd_ctrl)        { ESP_LOGW(TAG, "MQTT byd_force refused: BYD control not allowed"); return; }
-        if (now < 1700000000LL) { ESP_LOGW(TAG, "MQTT byd_force refused: clock not set"); return; }
-        if (fronius_storage_force(m, s_ff.w, s_ff.min, s_ff.soc, now) != ESP_OK)
-            ESP_LOGW(TAG, "MQTT byd_force refused (%u W, %u min, %u %%)", s_ff.w, s_ff.min, s_ff.soc);
-        else
+        force_par_t ff = s_ff;                 /* written on this task only */
+        if (!c.byd_ctrl)        { cmd_note(false, "BYD %s abgelehnt – BYD-Steuerung nicht erlaubt", d); return; }
+        if (now < 1700000000LL) { cmd_note(false, "BYD %s abgelehnt – Uhr nicht gestellt", d); return; }
+        esp_err_t e = fronius_storage_force_start(m, ff.w, ff.min, ff.soc, now, FRONIUS_SRC_MQTT, NULL);
+        if (e == ESP_OK) {
             em_mgr_want_fronius();
+            cmd_note(true, "BYD %s %u W, %u min, bis %u %% angenommen", d, ff.w, ff.min, ff.soc);
+        } else if (e == ESP_ERR_INVALID_STATE) {
+            cmd_note(false, "BYD %s abgelehnt – Fronius ersetzt, erst Rücknahme am alten Gerät", d);
+        } else {
+            cmd_note(false, "BYD %s abgelehnt (%u W, %u min, %u %%, Fehler 0x%x)", d, ff.w, ff.min, ff.soc,
+                     (unsigned)e);
+        }
         return;
     }
     char *end = NULL;
     float v = strtof(d, &end);
-    if (end == d || !isfinite(v)) { ESP_LOGW(TAG, "MQTT byd_force%s '%s' not a number", sub, d); return; }
-    if (!strcmp(sub, "_w") && v >= FRONIUS_FORCE_MIN_W && v <= FRONIUS_FORCE_MAX_W) s_ff.w = (uint16_t)(v + 0.5f);
-    else if (!strcmp(sub, "_min") && v >= 1 && v <= FRONIUS_FORCE_MAX_MIN)      s_ff.min = (uint16_t)(v + 0.5f);
-    else if (!strcmp(sub, "_soc") && v >= 0 && v <= 100)                         s_ff.soc = (uint8_t)(v + 0.5f);
-    else ESP_LOGW(TAG, "MQTT byd_force%s '%s' out of range", sub, d);
+    if (end == d || !isfinite(v)) { cmd_note(false, "byd_force%s '%s' ist keine Zahl", sub, d); return; }
+    force_par_t ff = s_ff;
+    if (!strcmp(sub, "_w") && v >= FRONIUS_FORCE_MIN_W && v <= FRONIUS_FORCE_MAX_W) ff.w = (uint16_t)(v + 0.5f);
+    else if (!strcmp(sub, "_min") && v >= 1 && v <= FRONIUS_FORCE_MAX_MIN)      ff.min = (uint16_t)(v + 0.5f);
+    else if (!strcmp(sub, "_soc") && v >= 0 && v <= 100)                         ff.soc = (uint8_t)(v + 0.5f);
+    else { cmd_note(false, "byd_force%s '%s' außerhalb des Bereichs", sub, d); return; }
+    portENTER_CRITICAL(&s_mux); s_ff = ff; portEXIT_CRITICAL(&s_mux);
 }
 
-/* <base>/em/deye_force[_w|_min|_soc]/set -- as the BYD's above. */
-static void handle_deye_force(const char *sub, const char *d, bool retained)
+/* <base>/em/deye_force[_w|_min|_soc]/set -- as the BYD's above. "Aus" used to
+ * be exempt from the retain check here; it no longer gets this far. */
+static void handle_deye_force(const char *sub, const char *d)
 {
     if (!*sub) {
         deye_force_mode_t m = !strcmp(d, "Laden") ? DEYE_FORCE_CHARGE
                             : !strcmp(d, "Entladen") ? DEYE_FORCE_DISCHARGE
                             : !strcmp(d, "Aus") ? DEYE_FORCE_OFF : (deye_force_mode_t)255;
-        if ((int)m == 255) { ESP_LOGW(TAG, "MQTT deye_force '%s' unknown", d); return; }
-        if (m != DEYE_FORCE_OFF && retained) { ESP_LOGW(TAG, "MQTT deye_force '%s' retained -- ignored", d); return; }
-        if (deye_force_set(m, s_df.w, s_df.min, s_df.soc, (int64_t)time(NULL)) != ESP_OK)
-            ESP_LOGW(TAG, "MQTT deye_force refused (%u W, %u min, %u %%)", s_df.w, s_df.min, s_df.soc);
+        if ((int)m == 255) { cmd_note(false, "Deye-Zwangsbetrieb '%s' unbekannt", d); return; }
+        force_par_t df = s_df;                 /* written on this task only */
+        esp_err_t e = deye_force_set_from(DEYE_SRC_MQTT, m, df.w, df.min, df.soc, (int64_t)time(NULL));
+        if (m == DEYE_FORCE_OFF) {
+            if (e == ESP_OK) cmd_note(true, "Deye-Zwangsbetrieb Aus angenommen");
+            else cmd_note(false, "Deye-Zwangsbetrieb Aus abgelehnt – %s (0x%x)", deye_refusal(e), (unsigned)e);
+        } else if (e == ESP_OK) {
+            cmd_note(true, "Deye %s %u W, %u min, bis %u %% angenommen", d, df.w, df.min, df.soc);
+        } else {
+            cmd_note(false, "Deye %s %u W abgelehnt – %s (0x%x)", d, df.w, deye_refusal(e), (unsigned)e);
+        }
         return;
     }
     char *end = NULL;
     float v = strtof(d, &end);
-    if (end == d || !isfinite(v)) { ESP_LOGW(TAG, "MQTT deye_force%s '%s' not a number", sub, d); return; }
-    if (!strcmp(sub, "_w") && v >= DEYE_FORCE_MIN_W && v <= DEYE_POWER_MAX)   s_df.w = (uint16_t)(v + 0.5f);
-    else if (!strcmp(sub, "_min") && v >= 1 && v <= DEYE_FORCE_MAX_MIN)      s_df.min = (uint16_t)(v + 0.5f);
-    else if (!strcmp(sub, "_soc") && v >= 10 && v <= 100)                    s_df.soc = (uint8_t)(v + 0.5f);
-    else ESP_LOGW(TAG, "MQTT deye_force%s '%s' out of range", sub, d);
+    if (end == d || !isfinite(v)) { cmd_note(false, "deye_force%s '%s' ist keine Zahl", sub, d); return; }
+    force_par_t df = s_df;
+    if (!strcmp(sub, "_w") && v >= DEYE_FORCE_MIN_W && v <= DEYE_POWER_MAX)   df.w = (uint16_t)(v + 0.5f);
+    else if (!strcmp(sub, "_min") && v >= 1 && v <= DEYE_FORCE_MAX_MIN)      df.min = (uint16_t)(v + 0.5f);
+    else if (!strcmp(sub, "_soc") && v >= 10 && v <= 100)                    df.soc = (uint8_t)(v + 0.5f);
+    else { cmd_note(false, "deye_force%s '%s' außerhalb des Bereichs", sub, d); return; }
+    portENTER_CRITICAL(&s_mux); s_df = df; portEXIT_CRITICAL(&s_mux);
 }
 
-/* <base>/em/<key>/set -> settings. Same strictness as the Deye commands:
- * anything unparsable is refused and the real state re-published. */
+/* <base>/em/<key>/set -> timed orders, locks, mode, settings. Same strictness
+ * as the Deye commands: anything unparsable is refused and the real state
+ * re-published (by the caller's request to the mqtt task).
+ *
+ * Retained is ignored for ALL of them (mqtt_cmd.h): the broker replays a
+ * retained message at every (re)subscribe, and by then the web page, the
+ * display or the plan may have decided otherwise. That covers the timed
+ * orders including their "Aus", the locks, the "refresh" buttons -- and mode
+ * and settings: a local change is the newer one, the broker's old value must
+ * not come back over it after a reconnect. The settings live in NVS; nothing
+ * needs the broker to remember them. */
 static void handle_em_cmd(const char *key, const char *d, bool retained)
 {
-    if (s_cfg.deny_ctrl) { ESP_LOGW(TAG, "MQTT em '%s' ignored -- control is off", key); return; }
+    if (!mqtt_cmd_may_act(MQTT_CMD_EM, retained, false)) { retained_note(key, d); return; }
+    if (s_cfg.deny_ctrl) {
+        cmd_note(false, "Befehl %s '%s' abgelehnt – MQTT-Steuerung ist ausgeschaltet", key, d);
+        return;
+    }
     char err[100] = "";
     if (!strcmp(key, "refresh")) { em_mgr_request(d); return; }
-    if (!strncmp(key, "byd_force", 9)) { handle_byd_force(key + 9, d, retained); return; }
-    if (!strncmp(key, "deye_force", 10)) { handle_deye_force(key + 10, d, retained); return; }
+    if (!strncmp(key, "byd_force", 9)) { handle_byd_force(key + 9, d); return; }
+    if (!strncmp(key, "deye_force", 10)) { handle_deye_force(key + 10, d); return; }
     if (!strcmp(key, "deye_lock") || !strcmp(key, "byd_lock")) {
-        /* A retained command would be replayed on every reconnect and undo
-         * whatever was switched on the page since. */
-        if (retained) { ESP_LOGW(TAG, "MQTT %s '%s' retained -- ignored", key, d); return; }
         bool on = !strcmp(d, "1") || !strcasecmp(d, "ON");
         bool off = !strcmp(d, "0") || !strcasecmp(d, "OFF");
-        if (!on && !off) { ESP_LOGW(TAG, "MQTT %s '%s' unknown", key, d); return; }
+        if (!on && !off) { cmd_note(false, "%s '%s' unbekannt", key, d); return; }
         bool byd = key[0] == 'b';
         if (byd && on) {
             em_cfg_t c;
             em_cfg_get(&c);
-            if (!c.byd_ctrl) { ESP_LOGW(TAG, "MQTT byd_lock refused: BYD control not allowed"); return; }
+            if (!c.byd_ctrl) { cmd_note(false, "BYD-Sperre abgelehnt – BYD-Steuerung nicht erlaubt"); return; }
         }
         bat_lock_set(byd ? BAT_BYD : BAT_DEYE, on, 0, (int64_t)time(NULL));
         if (byd) em_mgr_want_fronius();
+        cmd_note(true, "%s-Sperre %s angenommen", byd ? "BYD" : "Deye", on ? "ein" : "aus");
         return;
     }
     if (!strcmp(key, "mode")) {
         uint8_t m = !strcmp(d, "Automatik") ? EM_MODE_AUTO : !strcmp(d, "Nur planen") ? EM_MODE_SHADOW
                   : !strcmp(d, "Aus") ? EM_MODE_OFF : 255;
-        if (m == 255) { ESP_LOGW(TAG, "MQTT em mode '%s' unknown", d); return; }
-        em_mgr_set_mode(m, err, sizeof(err));
+        if (m == 255) { cmd_note(false, "Energiemanager-Betriebsart '%s' unbekannt", d); return; }
+        esp_err_t e = em_mgr_set_mode(m, err, sizeof(err));
+        if (e != ESP_OK && !err[0]) snprintf(err, sizeof(err), "Fehler 0x%x", (unsigned)e);
     } else {
         em_cfg_t c;
         em_cfg_get(&c);
         char *end = NULL;
         float v = strtof(d, &end);
-        if (end == d || !isfinite(v)) { ESP_LOGW(TAG, "MQTT em %s '%s' not a number", key, d); return; }
+        if (end == d || !isfinite(v)) { cmd_note(false, "%s '%s' ist keine Zahl", key, d); return; }
         if      (!strcmp(key, "charge_kw")) c.charge_kw = v;
         else if (!strcmp(key, "soc_max"))   c.soc_max_pct = (v >= 0 && v <= 100) ? (uint8_t)(v + 0.5f) : 255;
         else if (!strcmp(key, "spread"))    c.min_spread_ct = v;
         else if (!strcmp(key, "byd_ctrl"))  c.byd_ctrl = v != 0.0f;
-        else { ESP_LOGW(TAG, "MQTT em key '%s' unknown", key); return; }
-        if (em_cfg_set(&c, err, sizeof(err)) == ESP_OK) em_mgr_request("plan");
+        else { cmd_note(false, "Einstellung '%s' unbekannt", key); return; }
+        esp_err_t e = em_cfg_set(&c, err, sizeof(err));
+        if (e == ESP_OK) em_mgr_request("plan");
+        else if (!err[0]) snprintf(err, sizeof(err), "Fehler 0x%x", (unsigned)e);
     }
-    if (err[0]) ESP_LOGW(TAG, "MQTT em %s '%s' refused: %s", key, d, err);
+    if (err[0]) cmd_note(false, "%s '%s' abgelehnt – %s", key, d, err);
+    else        cmd_note(true, "%s '%s' angenommen", key, d);
 }
 
 static void publish_state(void)
@@ -656,15 +834,37 @@ static void publish_state(void)
     if (!s_client || !s_st.connected) return;
     modbus_tcp_status_t st;
     modbus_tcp_get_status(&st);
-    char j[320];
-    snprintf(j, sizeof(j),
-        "{\"pv_w\":%.0f,\"house_w\":%.0f,\"grid_w\":%.0f,"
-        "\"byd_w\":%.0f,\"byd_soc\":%.0f,\"deye_w\":%.0f,\"deye_soc\":%.0f,"
-        "\"deye_mode\":\"%s\",\"deye_power\":%d}",
-        st.pv_w, st.house_w, st.grid_w, st.byd_w, st.byd_soc, st.deye_w, st.deye_soc,
+    /* Room for the result text of the last command (120 bytes) on top of the
+     * measurements. On the mqtt task's stack -- nobody else builds this. */
+    char j[576];
+    int o = snprintf(j, sizeof(j), "{\"deye_mode\":\"%s\",\"deye_power\":%d",
         /* The HA number entity is the USER setpoint. Reporting the throttled
          * value made the slider jump every time the SLS guard stepped in. */
         deye_ha_mode(deye_ctrl_get_mode()), deye_ctrl_get_user_power());
+    /* A quantity whose source is not answering is NAN in the status and goes
+     * out as null ("unknown" in HA) -- not as the last number it had. */
+    o = jf(j, sizeof(j), o, "pv_w",     st.pv_w,     0);
+    o = jf(j, sizeof(j), o, "house_w",  st.house_w,  0);
+    o = jf(j, sizeof(j), o, "grid_w",   st.grid_w,   0);
+    o = jf(j, sizeof(j), o, "byd_w",    st.byd_w,    0);
+    o = jf(j, sizeof(j), o, "byd_soc",  st.byd_soc,  0);
+    o = jf(j, sizeof(j), o, "deye_w",   st.deye_w,   0);
+    o = jf(j, sizeof(j), o, "deye_soc", st.deye_soc, 0);
+    {   /* Result of the last MQTT command: text, refused yes/no, when. */
+        char txt[sizeof(s_cmd.text)], at[40];
+        int64_t t; bool refused;
+        portENTER_CRITICAL(&s_mux);
+        memcpy(txt, s_cmd.text, sizeof(txt));
+        t = s_cmd.t; refused = s_cmd.refused;
+        portEXIT_CRITICAL(&s_mux);
+        txt[sizeof(txt) - 1] = '\0';
+        iso(at, sizeof(at), t >= 1700000000LL ? t : 0);     /* null without a clock */
+        if (o > 0 && (size_t)o < sizeof(j))
+            o += snprintf(j + o, sizeof(j) - o, ",\"cmd_result\":\"%s\",\"cmd_refused\":%d,\"cmd_at\":%s",
+                          txt[0] ? txt : "noch kein Befehl", refused ? 1 : 0, at);
+    }
+    if (o < 0 || (size_t)o + 2 > sizeof(j)) return;
+    j[o++] = '}'; j[o] = '\0';
     esp_mqtt_client_publish(s_client, s_t_state, j, 0, 0, s_cfg.retain);
     portENTER_CRITICAL(&s_mux); s_st.published++; portEXIT_CRITICAL(&s_mux);
 }
@@ -775,8 +975,7 @@ static void publish_battery_discovery(unsigned b)
 }
 
 /* Own frame, so the live snapshot is off the stack again before the
- * discovery payloads go on it. Not static: both the mqtt task and the
- * client's event handler publish. */
+ * discovery payloads go on it. */
 static bool deye_bat_energy(double *chg, double *dis)
 {
     mb_deye_live_t l;
@@ -826,6 +1025,7 @@ static void json_safe(char *dst, size_t cap, const char *src)
 
 static void publish_trace_cfg(void)
 {
+    if (!s_client || !s_st.connected) return;
     uint8_t lvl, mask;
     mbt_get_cfg(&lvl, &mask);
     char t[96], j[64];
@@ -845,13 +1045,13 @@ static void handle_trace_cmd(const char *d)
     int m = dv[0] ? mbt_mask_parse(dv) : mask;
     if (level < 0 || m < 0) {
         ESP_LOGW(TAG, "trace cmd '%s' not understood (e.g. \"all 0\", \"errors *\", \"off\")", d);
-        publish_trace_cfg();
+        req_raise(MQTT_REQ_TRACE_CFG);
         return;
     }
     mbt_set_cfg((uint8_t)level, (uint8_t)m);
     nvs_store_set_mbt((uint8_t)level, (uint8_t)m);
     ESP_LOGI(TAG, "Modbus trace -> %s, devices 0x%02x", mbt_level_name(level), m);
-    publish_trace_cfg();
+    req_raise(MQTT_REQ_TRACE_CFG);
 }
 
 static void drain_trace(void)
@@ -938,6 +1138,29 @@ static void publish_trace_stats(void)
     }
 }
 
+/* Nothing counts as sent or announced any more: after a new connection, a
+ * new broker or a new base topic everything goes out once in full. mqtt task
+ * only. */
+static void marks_reset(void)
+{
+    mqtt_curve_reset(&s_curve);
+    s_en_disc = -1;                        /* announce the counters afresh */
+    s_bat_disc = 0;
+}
+
+/* deye_ctrl's number of the forced mode the classic select (<base>/deye/mode/set)
+ * itself started, 0 = none. It is what the one retained exception hangs on
+ * (mqtt_cmd_stops_own): a replayed "Normal" may end THIS order and no other.
+ * The source alone (DEYE_SRC_MQTT) is not enough -- a timed order under
+ * em/deye_force/set carries it too, and so does a takeover by the power
+ * number; neither is the select's order, neither is recorded here.
+ * RAM only, like the order it names. Touched by the event handler only. */
+static uint32_t s_classic_seq;
+
+/* Runs on the MQTT client's task. It takes commands and hands them to the
+ * modules; it never builds or publishes a state message itself -- it asks the
+ * mqtt task to (req_raise), see "publish now" at the top. What it does send
+ * is the constant "online" and the subscriptions. */
 static void mqtt_event_handler(void *args, esp_event_base_t base,
                                int32_t event_id, void *event_data)
 {
@@ -949,7 +1172,6 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
         esp_mqtt_client_publish(s_client, s_t_avail, "online", 0, 1, true);
         /* Diagnostics, not control: offered even when MQTT may not steer. */
         esp_mqtt_client_subscribe(s_client, s_t_trace_cmd, 1);
-        publish_trace_cfg();
         if (!s_cfg.deny_ctrl) {
             esp_mqtt_client_subscribe(s_client, s_t_mode_cmd, 1);
             esp_mqtt_client_subscribe(s_client, s_t_pwr_cmd, 1);
@@ -959,27 +1181,28 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
         } else {
             ESP_LOGW(TAG, "MQTT control is off -- not subscribing to the command topics");
         }
-        publish_discovery();
-        publish_em_discovery();
-        s_en_disc = -1;                        /* announce the counters afresh */
-        s_bat_disc = 0;
-        publish_state();
-        publish_em_state();
-        publish_meter_energy();
-        publish_battery_energy();
+        /* Discovery and every state once in full, whatever the send marks
+         * say -- built by the mqtt task (serve_requests). */
+        req_raise(MQTT_REQ_CONNECT);
         break;
     case MQTT_EVENT_DISCONNECTED:
         portENTER_CRITICAL(&s_mux); s_st.connected = false; portEXIT_CRITICAL(&s_mux);
         break;
     case MQTT_EVENT_DATA: {
         esp_mqtt_event_handle_t ev = event_data;
-        char d[24];
-        int n = ev->data_len < (int)sizeof(d) - 1 ? ev->data_len : (int)sizeof(d) - 1;
-        memcpy(d, ev->data, n); d[n] = '\0';
+        char raw[24], d[24];
+        int n = ev->data_len < (int)sizeof(raw) - 1 ? ev->data_len : (int)sizeof(raw) - 1;
+        memcpy(raw, ev->data, n); raw[n] = '\0';
+        /* Every valid payload is plain ASCII. Anything else (also a quote or
+         * a backslash) cannot be a command and must not reach a result text
+         * in the state JSON: it becomes "?", which nothing accepts. */
+        mqtt_cmd_ascii(d, sizeof(d), raw);
+        if (strlen(d) != strlen(raw) || (int)strlen(raw) != n) snprintf(d, sizeof(d), "?");
 
         if (ev->topic_len == (int)strlen(s_t_trace_cmd) &&
             !strncmp(ev->topic, s_t_trace_cmd, ev->topic_len)) {
-            if (!ev->retain) handle_trace_cmd(d);     /* no replay of an old order */
+            /* no replay of an old order */
+            if (mqtt_cmd_may_act(MQTT_CMD_TRACE, ev->retain, false)) handle_trace_cmd(d);
             break;
         }
 
@@ -992,35 +1215,99 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
         size_t pl = strlen(s_t_em_cmd);
         if (ev->topic_len > (int)pl + 5 && !strncmp(ev->topic, s_t_em_cmd, pl) && ev->topic[pl] == '/' &&
             !strncmp(ev->topic + ev->topic_len - 4, "/set", 4)) {
-            char key[24];
+            char kraw[24], key[24];
             int kl = ev->topic_len - (int)pl - 5;
-            if (kl > 0 && kl < (int)sizeof(key)) {
-                memcpy(key, ev->topic + pl + 1, kl); key[kl] = '\0';
+            if (kl > 0 && kl < (int)sizeof(kraw)) {
+                memcpy(kraw, ev->topic + pl + 1, kl); kraw[kl] = '\0';
+                mqtt_cmd_ascii(key, sizeof(key), kraw);         /* as the payload above */
+                if (strlen(key) != (size_t)kl) snprintf(key, sizeof(key), "?");
                 handle_em_cmd(key, d, ev->retain);
-                publish_em_state();
+                req_raise(MQTT_REQ_EM);        /* show HA the real state, accepted or not */
             }
             break;
         }
 
-        /* A belt to go with the braces above: a retained command from an
-         * earlier session, or a subscription the broker still holds, must not
-         * slip through after the switch was turned off. */
+        /* A RETAINED command is not someone pressing a button now: the broker
+         * replays it at every (re)subscribe -- after each WiFi drop, each
+         * broker restart. A replayed start would begin a new forced session
+         * each time, a replayed power command would rewrite registers and
+         * restart the clock. State messages may be retained, commands not.
+         * The one exception is spelled out: a retained "Normal" may end the
+         * forced mode that the classic select ITSELF started -- that order,
+         * by its number (s_classic_seq), and only while it is still the one
+         * in force. Never one from the display, the web page or the energy
+         * manager, and never MQTT's timed order (em/deye_force/set): it has
+         * the same source, DEYE_SRC_MQTT, which is why the source used to
+         * let a replayed "Normal" end a timed session. Here it is only
+         * decided whether to try; deye_ctrl_release() below tests the number
+         * again in the step that ends the order. */
+        if (is_mode || is_pwr) {
+            bool stop_own = is_mode &&
+                            mqtt_cmd_stops_own(deye_mode_from_ha(d) == DEYE_MODE_NORMAL, s_classic_seq,
+                                               deye_ctrl_get_seq(), deye_ctrl_get_mode() != DEYE_MODE_NORMAL);
+            if (!mqtt_cmd_may_act(is_mode ? MQTT_CMD_DEYE_MODE : MQTT_CMD_DEYE_POWER, ev->retain, stop_own)) {
+                retained_note(is_mode ? "deye/mode" : "deye/power", d);
+                req_raise(MQTT_REQ_STATE);
+                break;
+            }
+        }
+
+        /* A belt to go with the braces above: a subscription the broker still
+         * holds must not slip through after the switch was turned off -- nor
+         * may the retained exception just above. */
         if ((is_mode || is_pwr) && s_cfg.deny_ctrl) {
-            ESP_LOGW(TAG, "MQTT command '%s' ignored -- control is switched off", d);
-            publish_state();                   /* snap HA back to reality */
-            break;
+            cmd_note(false, "Deye-Befehl '%s' abgelehnt – MQTT-Steuerung ist ausgeschaltet", d);
+            break;                             /* cmd_note asks for the state: HA snaps back */
         }
 
         if (is_mode) {
             deye_mode_t m = deye_mode_from_ha(d);
             if (m == DEYE_MODE_COUNT) {
-                ESP_LOGW(TAG, "MQTT mode cmd '%s' unknown -- ignored", d);
-                publish_state();               /* re-assert the real state to HA */
+                /* cmd_note re-asserts the real state to HA */
+                cmd_note(false, "Deye-Modus '%s' unbekannt", d);
+                break;
+            }
+            if (ev->retain) {
+                /* Only the exception gets here: a replayed "Normal" while the
+                 * select's own order was seen in force. End THAT order, by
+                 * its number -- a plain apply of Normal ends whatever runs.
+                 * deye_ctrl compares the number in the same step that places
+                 * Normal, so an order given a moment ago (after the look
+                 * above) is not ended in its place: ESP_ERR_INVALID_STATE,
+                 * and the replay is one more ignored retained command. */
+                uint32_t own = s_classic_seq;
+                esp_err_t e = deye_ctrl_release(own, DEYE_SRC_MQTT);
+                /* Ended, or no longer the order in force: either way there is
+                 * nothing of the select's left that a replay could end. */
+                if (e == ESP_OK || e == ESP_ERR_INVALID_STATE) s_classic_seq = 0;
+                if (e == ESP_OK) {
+                    ESP_LOGW(TAG, "retained 'Normal' ended the classic select's own order #%u", (unsigned)own);
+                    ctl_log("MQTT", "Gespeichertes (retained) Normal beendet den Zwangsmodus der klassischen Auswahl");
+                    cmd_note(true, "Deye Normal (retained) angenommen – eigener Zwangsmodus beendet");
+                } else if (e == ESP_ERR_INVALID_STATE) {
+                    retained_note("deye/mode", d);
+                    req_raise(MQTT_REQ_STATE);
+                } else {
+                    cmd_note(false, "Deye Normal (retained) abgelehnt – %s (0x%x)", deye_refusal(e), (unsigned)e);
+                }
                 break;
             }
             ESP_LOGI(TAG, "MQTT mode cmd '%s' -> %s", d, deye_ctrl_mode_name(m));
-            deye_ctrl_apply(m, deye_ctrl_get_user_power());
-            publish_state();
+            int w = deye_ctrl_get_user_power();
+            uint32_t seq = 0;
+            esp_err_t e = deye_ctrl_apply_from(DEYE_SRC_MQTT, m, w, &seq);
+            /* Refused at acceptance (restore owed to another device, marker
+             * not storable, ...): say so where the operator looks. */
+            if (e == ESP_OK) {
+                /* A forced mode: this order is the select's own from now on.
+                 * "Normal": whatever ran is ended, nothing of the select's is
+                 * left. (Refused: the order before still runs, and so does
+                 * its record.) */
+                s_classic_seq = m == DEYE_MODE_NORMAL ? 0 : seq;
+                cmd_note(true, "Deye %s %d W angenommen", d, w);
+            } else {
+                cmd_note(false, "Deye %s %d W abgelehnt – %s (0x%x)", d, w, deye_refusal(e), (unsigned)e);
+            }
         } else if (is_pwr) {
             /* atoi("abc") is 0, which the clamp turned into 1000 W and applied.
              * Parse strictly: digits only, within the advertised range. */
@@ -1028,14 +1315,30 @@ static void mqtt_event_handler(void *args, esp_event_base_t base,
             long w = strtol(d, &end, 10);
             if (end == d || (*end != '\0' && *end != '.') ||
                 w < DEYE_POWER_MIN || w > DEYE_POWER_MAX) {
-                ESP_LOGW(TAG, "MQTT power cmd '%s' invalid (need %d..%d) -- ignored",
-                         d, DEYE_POWER_MIN, DEYE_POWER_MAX);
-                publish_state();
+                cmd_note(false, "Deye-Leistung '%s' ungültig (%d bis %d W)", d, DEYE_POWER_MIN, DEYE_POWER_MAX);
                 break;
             }
             ESP_LOGI(TAG, "MQTT power cmd %ld W", w);
-            deye_ctrl_apply(deye_ctrl_get_mode(), (int)w);
-            publish_state();
+            /* The power alone -- this used to be a full apply: 17 register
+             * writes in Normal, and in a forced mode the session's clock
+             * started over with every value.
+             *   Normal:          only the preset for the next forced mode.
+             *   a person's mode: the power changes, the session does not.
+             *   the automation's: a person takes over -- a new order. Its
+             *                    mode was the automation's choice, not the
+             *                    mode select's: s_classic_seq does not learn
+             *                    this number, so a replayed "Normal" does
+             *                    not end it. */
+            deye_mode_t cur = deye_ctrl_get_mode();
+            esp_err_t e;
+            if (cur == DEYE_MODE_NORMAL)
+                e = deye_ctrl_set_preset((int)w);
+            else if (deye_src_is_manual(deye_ctrl_get_source()))
+                e = deye_ctrl_retune((int)w);
+            else
+                e = deye_ctrl_apply_from(DEYE_SRC_MQTT, cur, (int)w, NULL);
+            if (e == ESP_OK) cmd_note(true, "Deye-Leistung %ld W angenommen", w);
+            else cmd_note(false, "Deye-Leistung %ld W abgelehnt – %s (0x%x)", w, deye_refusal(e), (unsigned)e);
         }
         break;
     }
@@ -1065,7 +1368,14 @@ static void mqtt_apply(void)
         esp_mqtt_client_destroy(s_client);
         s_client = NULL;
     }
-    portENTER_CRITICAL(&s_mux); s_st.connected = false; s_st.enabled = s_cfg.enabled; portEXIT_CRITICAL(&s_mux);
+    /* Requests of the old client are void, and nothing counts as sent to the
+     * new broker or base topic: the next connection publishes everything
+     * (serve_requests does the same again on MQTT_REQ_CONNECT). */
+    portENTER_CRITICAL(&s_mux);
+    s_st.connected = false; s_st.enabled = s_cfg.enabled;
+    s_req = 0;
+    portEXIT_CRITICAL(&s_mux);
+    marks_reset();
 
     if (!s_cfg.enabled || s_cfg.host[0] == '\0') {
         ESP_LOGI(TAG, "disabled / no broker");
@@ -1103,9 +1413,34 @@ static void mqtt_apply(void)
     ESP_LOGI(TAG, "client started -> %s:%u (base '%s')", s_cfg.host, s_cfg.port, s_cfg.base);
 }
 
+/* What the event handler asked for since the last look. A new connection:
+ * discovery and every message once in full. */
+static void serve_requests(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    uint32_t r = s_req;
+    s_req = 0;
+    portEXIT_CRITICAL(&s_mux);
+    r = mqtt_req_expand(r);
+    if (!r || !s_client || !s_st.connected) return;   /* gone again: the next connect asks anew */
+    if (r & MQTT_REQ_CONNECT) {
+        marks_reset();
+        publish_discovery();
+        publish_em_discovery();
+    }
+    if (r & MQTT_REQ_TRACE_CFG) publish_trace_cfg();
+    if (r & MQTT_REQ_STATE)     publish_state();
+    if (r & MQTT_REQ_EM)        publish_em_state();
+    if (r & MQTT_REQ_ENERGY) {
+        publish_meter_energy();
+        publish_battery_energy();
+    }
+}
+
 static void mqtt_task(void *arg)
 {
     (void)arg;
+    s_task = xTaskGetCurrentTaskHandle();
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_devid, sizeof(s_devid), "deyedisp_%02x%02x%02x", mac[3], mac[4], mac[5]);
@@ -1115,8 +1450,18 @@ static void mqtt_task(void *arg)
 
     int tick = 0, sub = 0, tr_tick = 0;
     for (;;) {
-        /* 200 ms for the Modbus trace, everything else on the 1-s tick. */
-        vTaskDelay(pdMS_TO_TICKS(200));
+        /* 200 ms for the Modbus trace, everything else on the 1-s tick. The
+         * wait ends early when the event handler asks for a message; the
+         * request is served and the rest of the 200 ms waited out, so the
+         * cadence below does not speed up with every command. */
+        const TickType_t period = pdMS_TO_TICKS(200);
+        TickType_t t0 = xTaskGetTickCount();
+        for (;;) {
+            TickType_t gone = xTaskGetTickCount() - t0;      /* wrap-safe */
+            if (gone >= period) break;
+            ulTaskNotifyTake(pdTRUE, period - gone);
+            serve_requests();
+        }
         drain_trace();
         sock_census_poll();                 /* a line the pool-dry sites asked for */
         if (++sub < 5) continue;
@@ -1127,7 +1472,12 @@ static void mqtt_task(void *arg)
             mqtt_apply();
             tick = 0;
         }
-        if (++tick % 5 == 0) publish_state();
+        if (++tick % 5 == 0) {
+            publish_state();
+            /* New prices do not wait for the 30-s slot below. (Not accepted
+             * by the client: tried again here every 5 s.) */
+            if (s_curve.sent && price_feed_rev() != s_curve.rev) publish_em_state();
+        }
         if (tick % 10 == 0) {                         /* = MB_ENERGY_POLL_MS */
             publish_meter_energy();
             publish_battery_energy();

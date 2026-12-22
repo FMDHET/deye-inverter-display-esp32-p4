@@ -20,6 +20,8 @@ idf_component_register(
         "modbus_gw.c"
         "fronius_meter.c"
         "deye_ctrl.c"
+        "ctl_log.c"
+        "ctl_who.c"
         "eff_sweep.c"
         "em_cfg.c"
         "https_get.c"
@@ -28,6 +30,7 @@ idf_component_register(
         "load_profile.c"
         "load_hist.c"
         "em_hist.c"
+        "em_side.c"
         "bat_lock.c"
         "sunspec_mppt.c"
         "deye_force.c"
@@ -49,8 +52,9 @@ idf_component_register(
         "applog.c"
         "webauth.c"
         "config_web.c"
+        "config_doc.c"
     INCLUDE_DIRS "."
-    EMBED_TXTFILES "web_mirror.html" "recovery.html" "deye.html"
+    EMBED_TXTFILES "web_mirror.html" "recovery.html"
     EMBED_FILES "montserrat_medium.ttf"
     PRIV_REQUIRES nvs_flash esp_partition spi_flash espcoredump mbedtls json esp_http_client esp-tls esp_wifi esp_event esp_netif spiffs esp_http_server lwip esp_driver_jpeg app_update esp_driver_ledc esp_driver_uart mqtt esp_wireguard
 )
@@ -59,6 +63,24 @@ idf_component_register(
 # Gleitkomma-Schleifen: fuer Geschwindigkeit uebersetzen, nicht fuer Groesse
 # wie der Rest (CONFIG_COMPILER_OPTIMIZATION_SIZE). Ein paar kB Flash mehr.
 set_source_files_properties(em_planner.c PROPERTIES COMPILE_OPTIONS "-O2")
+
+# ---------------------------------------------------------------------------
+# Weboberflaeche /deye: die Quellen liegen in main/web/deye/ (Geruest index.html
+# plus je eine Datei pro <style>-/<script>-Block). scripts/web_build.py setzt
+# sie Byte fuer Byte zu build/.../deye.html zusammen; DIESE Datei wird
+# eingebettet (Symbole deye_html_start/_end wie bisher). Eine main/deye.html
+# gibt es nicht mehr -- wer die ganze Seite an einem Stueck sehen will, findet
+# sie nach dem Bau unter build/esp-idf/main/deye.html.
+# ---------------------------------------------------------------------------
+idf_build_get_property(python PYTHON)
+file(GLOB deye_web_parts CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/web/deye/*")
+set(deye_html "${CMAKE_CURRENT_BINARY_DIR}/deye.html")
+add_custom_command(OUTPUT ${deye_html}
+    COMMAND ${python} ${PROJECT_DIR}/scripts/web_build.py build ${CMAKE_CURRENT_LIST_DIR}/web/deye ${deye_html}
+    DEPENDS ${deye_web_parts} ${PROJECT_DIR}/scripts/web_build.py
+    COMMENT "Weboberflaeche zusammensetzen (main/web/deye -> deye.html)"
+    VERBATIM)
+target_add_binary_data(${COMPONENT_LIB} ${deye_html} TEXT)
 
 # ---------------------------------------------------------------------------
 # Gemeinsame Build-Nummer: Firmware, Dateisystem und UI tragen dieselbe Zahl.
@@ -73,7 +95,6 @@ set_source_files_properties(em_planner.c PROPERTIES COMPILE_OPTIONS "-O2")
 # idf.py monitor, menuconfig, fullclean und die Code-Ansicht in VS Code bauen
 # nichts und zaehlen deshalb auch nicht.
 # ---------------------------------------------------------------------------
-idf_build_get_property(python PYTHON)
 add_custom_target(deye_build_number
     COMMAND ${python} ${PROJECT_DIR}/scripts/build_number.py ${PROJECT_DIR}
     BYPRODUCTS ${CMAKE_CURRENT_LIST_DIR}/build_info.h ${PROJECT_DIR}/data/build.txt

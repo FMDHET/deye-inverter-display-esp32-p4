@@ -10,15 +10,18 @@
 #include "byd_energy.h"
 #include "mb_trace.h"
 #include "sock_census.h"
+#include "pv_forecast.h"     /* the sun: is a silent inverter asleep or missing? */
 
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <sys/time.h>
+#include <time.h>
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -35,6 +38,7 @@ static const char *TAG = "modbus";
 #define DEYE_HOT_COUNT   53
 #define DEYE_C2_START    644
 #define DEYE_C2_COUNT    40
+#define DEYE_BATT_VOLT   587    /* U16, 0.01 V (as modbus_rtu.c reads it) */
 #define DEYE_BATT_SOC    588
 #define DEYE_BATT_POWER  590    /* S16, +discharge/-charge */
 #define DEYE_GRID_CT_TOT 619    /* S16 */
@@ -76,8 +80,6 @@ static int           s_live_count;
  * that control loop once drove a 15 kW export runaway, so consumers that steer
  * the Deye must use modbus_tcp_grid_w_fresh() and refuse to act when it is
  * stale. Updated only on a fresh successful read of the grid source. */
-static uint32_t s_grid_ms;        /* esp_timer ms of last fresh grid update */
-static bool     s_grid_valid;     /* grid_w ever read since (re)config       */
 static bool     s_have_grid_role; /* any enabled device has role GRID        */
 /* The value the CONTROL path gets (modbus_tcp_grid_w_fresh -> RTU emulation,
  * SLS guard). Deliberately NOT s_st.grid_w: that one is the display value and
@@ -85,7 +87,25 @@ static bool     s_have_grid_role; /* any enabled device has role GRID        */
  * agg_task). Feeding a substitute back into the control loop means the Deye
  * chases the number our own emulation just sent it. Written ONLY by a worker
  * that really read a device with role GRID. */
-static float    s_grid_ctrl_w;
+/* It lives in s_gc (mb_gridctl_t, modbus_tcp.h) together with the moment it
+ * was received and the configuration generation it belongs to. s_gc.gen is
+ * THE generation counter of this module: reconfigure_apply() bumps it, every
+ * worker round carries the value it started with, and whatever comes back
+ * under an older one is dropped (grid_publish, phases_store, worker_task). */
+static mb_gridctl_t s_gc;
+/* When s_gc last lost its value without getting a new one (reconfiguration,
+ * another meter chosen; 0 = boot): modbus_tcp_grid_age_ms() counts from here
+ * while there is no reading at all. */
+static uint32_t     s_gc_inval_ms;
+
+/* Grid meters side by side (mb_cmp_t, modbus_tcp.h). The ring lives in PSRAM
+ * and is allocated the first time two grid meters are configured; s_cmp_of
+ * maps a device slot onto its place in the ring (-1 = not compared). All
+ * under s_mux. */
+static mb_cmp_t *s_cmp;
+static int8_t    s_cmp_of[MB_MAX_DEVICES];
+static uint8_t   s_cmp_slot[MB_CMP_METERS];
+static int       s_cmp_n;
 
 /* Cached SunSpec layout per device. Walking the model list costs one Modbus
  * read per model and was redone for EVERY value on EVERY poll (50-100 reads per
@@ -103,6 +123,9 @@ typedef struct {
     uint16_t mppt_pv;     /* modules that are PV (sunspec_mppt.h), bit i  */
     uint16_t meter_off;   /* meter model data offset (0 = none)           */
     uint8_t  meter_float; /* 0 = int model 201-204, 1 = float 211-214     */
+    bool     bat_proven;  /* model 124 has delivered a SoC: this unit IS a
+                           * hybrid with a battery (mb_fronius_split). Kept
+                           * across a re-discovery of the same device.     */
 } ss_cache_t;
 static ss_cache_t s_ss[MB_MAX_DEVICES];
 static bool       s_el_split[MB_MAX_DEVICES];   /* Eltako: block read refused */
@@ -131,16 +154,37 @@ static en_slot_t s_en[MB_MAX_DEVICES];
  * a control value) so normal RTU read jitter never flickers the node to "--";
  * still clears within a sensible window once the Deye-read bus truly stops. */
 #define MB_RTU_DEYE_MAX_AGE_MS 20000
-static volatile bool     s_rtu_deye_valid;
-static volatile float    s_rtu_deye_w, s_rtu_deye_soc;
-static volatile uint32_t s_rtu_deye_ms;
+/* Under s_mux. Three states, not a flag (mb_rtu_deye_state_t): "no such
+ * source" and "the poll failed" used to be the same `valid = false`, and the
+ * second one then went into the house balance as 0 W. */
+static mb_rtu_deye_t s_rtu_deye;
 
 void modbus_tcp_set_rtu_deye(float w, float soc, bool valid)
 {
-    s_rtu_deye_w   = w;
-    s_rtu_deye_soc = soc;
-    s_rtu_deye_valid = valid;
-    if (valid) s_rtu_deye_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    portENTER_CRITICAL(&s_mux);
+    s_rtu_deye.w   = w;
+    s_rtu_deye.soc = soc;
+    s_rtu_deye.st  = valid ? MB_RTU_DEYE_OK : MB_RTU_DEYE_NONE;
+    if (valid) s_rtu_deye.ms = now;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+/* The Deye is read over RS485 and did not answer: unknown, not 0 W. */
+void modbus_tcp_rtu_deye_failed(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_rtu_deye.st = MB_RTU_DEYE_FAILED;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+mb_rtu_deye_state_t modbus_tcp_rtu_deye_state(void)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    portENTER_CRITICAL(&s_mux);
+    mb_rtu_deye_state_t st = mb_rtu_deye_judge(&s_rtu_deye, now, MB_RTU_DEYE_MAX_AGE_MS);
+    portEXIT_CRITICAL(&s_mux);
+    return st;
 }
 
 /* Previous record sizes. Each layout is a byte-exact prefix of the next one:
@@ -528,7 +572,13 @@ static uint16_t sunspec_base(int s, uint8_t u)
  * expensive part (walks the model list); steady-state polls reuse the cache. */
 static void sunspec_discover(int s, uint8_t u, ss_cache_t *c)
 {
+    /* What the unit has shown itself to be survives a re-discovery (the
+     * cache is dropped whenever a round read nothing at all): a hybrid must
+     * not turn back into "maybe a plain inverter" because of one bad round.
+     * A new device in the slot starts from a zeroed cache (reconfigure_apply). */
+    const bool bat_proven = c->bat_proven;
     memset(c, 0, sizeof(*c));
+    c->bat_proven = bat_proven;
     c->base = sunspec_base(s, u);
     if (c->base == 0xFFFF) return;            /* no SunSpec -> retry next poll */
 
@@ -583,6 +633,7 @@ static void sunspec_discover(int s, uint8_t u, ss_cache_t *c)
             }
         }
     }
+    if (!c->soc_off) c->bat_proven = false;   /* the walk was complete: no model 124 */
     c->done = true;
 }
 
@@ -753,6 +804,12 @@ typedef struct {
     float bydW,  bydSoc;  bool byd_v;
     bool  bydW_v;                            /* bydW measured this round, not
                                               * just the SoC (byd_energy)    */
+    bool  byd_miss;                          /* a battery is there, its power
+                                              * could not be determined      */
+    bool  pv_miss;                           /* the unit produces PV, but how
+                                              * much is unknown this round   */
+    bool  soc_miss;                          /* it carries a storage model,
+                                              * but delivered no SoC         */
     float deye_mppt, deye_ct, deye_load; bool deye_present;
 } agg_t;
 
@@ -760,12 +817,12 @@ typedef struct {
  * read on the grid meter's socket, so like the phase block it never fails the
  * poll: on error the counters simply keep their last value and age. A reading
  * that runs backwards or jumps is dropped (energy_ctr.h). */
-static void eltako_energy(int s, const mb_dev_cfg_t *d, int idx)
+static void eltako_energy(int s, const mb_dev_cfg_t *d, int idx, uint32_t gen)
 {
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     portENTER_CRITICAL(&s_mux);
     uint32_t last = s_en[idx].try_ms;
-    bool due = !last || (uint32_t)(now - last) >= MB_ENERGY_POLL_MS;
+    bool due = gen == s_gc.gen && (!last || (uint32_t)(now - last) >= MB_ENERGY_POLL_MS);
     if (due) s_en[idx].try_ms = now ? now : 1;
     portEXIT_CRITICAL(&s_mux);
     if (!due) return;
@@ -783,7 +840,12 @@ static void eltako_energy(int s, const mb_dev_cfg_t *d, int idx)
     uint32_t ui = (uint32_t)(d->invert ? exp : imp);
     uint32_t ue = (uint32_t)(d->invert ? imp : exp);
 
+    now = (uint32_t)(esp_timer_get_time() / 1000);      /* when it was received */
     portENTER_CRITICAL(&s_mux);
+    if (gen != s_gc.gen) {             /* the slot now belongs to another meter */
+        portEXIT_CRITICAL(&s_mux);
+        return;
+    }
     uint32_t pi = s_en[idx].imp.val, pe = s_en[idx].exp.val;
     bool oki = energy_ctr_feed(&s_en[idx].imp, ui, now, 100.0);
     bool oke = energy_ctr_feed(&s_en[idx].exp, ue, now, 100.0);
@@ -794,53 +856,94 @@ static void eltako_energy(int s, const mb_dev_cfg_t *d, int idx)
                  (unsigned long)ui, (unsigned long)ue);
 }
 
-static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
-                       float *o_pv, float *o_w, float *o_soc)
+/* The active grid meter's total, the moment it is in hand -- BEFORE the phase
+ * block of a split read and before the energy counters, which may each take
+ * seconds and must neither delay the control value nor make it look younger
+ * than it is (rx_ms = when the answer arrived). Dropped when the reading
+ * belongs to an older configuration or to a meter that does not steer. */
+static void grid_publish(int idx, uint32_t gen, float w, uint32_t rx_ms)
+{
+    portENTER_CRITICAL(&s_mux);
+    if (idx == s_grid_idx && mb_gridctl_publish(&s_gc, gen, w, rx_ms))
+        s_st.grid_w = w;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+/* A reading of a grid meter for the side-by-side comparison (mb_cmp_t). Every
+ * grid meter files here, the active one and the others alike; nothing reads
+ * it back into the control path. */
+static void cmp_feed(int idx, uint32_t gen, float w, const float *p)
+{
+    int64_t now = esp_timer_get_time() / 1000;
+    portENTER_CRITICAL(&s_mux);
+    if (gen == s_gc.gen && s_cmp && idx >= 0 && idx < MB_MAX_DEVICES && s_cmp_of[idx] >= 0)
+        mb_cmp_feed(s_cmp, s_cmp_of[idx], now, w, p);
+    portEXIT_CRITICAL(&s_mux);
+}
+
+/* A phase snapshot received at rx_ms, same generation rule. */
+static void phases_store(int idx, uint32_t gen, const mb_phases_t *sn, uint32_t rx_ms)
+{
+    portENTER_CRITICAL(&s_mux);
+    if (gen == s_gc.gen) { s_ph[idx] = *sn; s_ph_ms[idx] = rx_ms; }
+    portEXIT_CRITICAL(&s_mux);
+}
+
+/* `c` and `el_split` are the worker's own copies of the device's cached
+ * layout (s_ss, s_el_split): poll_device_run() hands them in and stores them
+ * back only under the generation they were taken from. */
+static int poll_device_io(int s, const mb_dev_cfg_t *d, int idx, uint32_t gen,
+                          ss_cache_t *c, bool *el_split, agg_t *a,
+                          float *o_pv, float *o_w, float *o_soc)
 {
     switch (d->mfr) {
     case MB_MFR_FRONIUS: {
-        ss_cache_t *c = &s_ss[idx];
         if (!c->done) {                       /* discover layout once, then cache */
             sunspec_discover(s, d->slave, c);
             if (!c->done) return -1;           /* no SunSpec base yet -> retry     */
         }
         if (d->role == MB_ROLE_INVERTER || d->role == MB_ROLE_BATTERY) {
-            /* A unit that carries storage model 124 is a HYBRID (has the BYD
-             * battery). On it: AC(103) = solarDC(160) + battery_discharge, so
-             *   PV   = solar DC  (the PV modules of 160 only -- the battery
-             *          port reports there as well, see sunspec_mppt.h)
-             *   BYD  = AC - solar DC   (+discharge / -charge)
-             * A plain string inverter has no 124: PV = AC, no battery. */
+            /* Hybrid or not is a property of the DEVICE (storage model 124
+             * that has delivered a SoC once), not of whether this round's
+             * SoC read succeeded -- see mb_fronius_split (modbus_tcp.h) for
+             * the rule and for what is booked when only a part answers. */
             float soc = 0, dc = 0, ac = 0;
-            bool hybrid  = (ss_soc(s, d->slave, c, &soc) == 0);
-            bool have_dc = (ss_pv_dc(s, d->slave, c, &dc) == 0);
-            bool have_ac = (ss_ac_w(s, d->slave, c, &ac) == 0);
-
-            if (hybrid) { a->bydSoc = soc; a->byd_v = true; *o_soc = soc; }
-
-            if (hybrid && have_ac && have_dc) {
-                float bw = ac - dc;                 /* battery: +discharge */
-                if (!plausible_w(bw)) {
-                    ESP_LOGW(TAG, "dev%d: implausible hybrid batt %.0f W -- discarded", idx, bw);
-                    return -1;
-                }
-                a->bydW = bw; a->byd_v = true; a->bydW_v = true; *o_w = bw;
-                if (d->role == MB_ROLE_INVERTER && plausible_w(dc)) {
-                    if (dc < 0) dc = 0;
-                    a->pv += dc; a->pv_v = true; *o_pv = dc;   /* PV = solar DC */
-                }
-            } else if (d->role == MB_ROLE_INVERTER && have_ac) {
-                if (!plausible_w(ac)) {
-                    ESP_LOGW(TAG, "dev%d: implausible inverter %.0f W -- discarded", idx, ac);
-                    return -1;
-                }
-                if (ac < 0) ac = 0;
-                a->pv += ac; a->pv_v = true; *o_pv = ac;       /* pure inverter */
+            bool have_soc = (ss_soc(s, d->slave, c, &soc) == 0);
+            bool have_dc  = (ss_pv_dc(s, d->slave, c, &dc) == 0);
+            bool have_ac  = (ss_ac_w(s, d->slave, c, &ac) == 0);
+            if (have_soc) c->bat_proven = true;
+            if (have_ac && !plausible_w(ac)) {
+                ESP_LOGW(TAG, "dev%d: implausible inverter %.0f W -- discarded", idx, ac);
+                return -1;
             }
+
+            if (have_soc) { a->bydSoc = soc; a->byd_v = true; *o_soc = soc; }
+
+            mb_fro_split_t sp;
+            mb_fronius_split(c->soc_off != 0, c->bat_proven, c->mppt_off != 0,
+                             d->role == MB_ROLE_INVERTER,
+                             have_ac, ac, have_dc, dc, &sp);
+            if (sp.bat_v) {
+                if (!plausible_w(sp.bat_w)) {
+                    ESP_LOGW(TAG, "dev%d: implausible hybrid batt %.0f W -- discarded", idx, sp.bat_w);
+                    return -1;
+                }
+                a->bydW = sp.bat_w; a->bydW_v = true; *o_w = sp.bat_w;
+            }
+            if (sp.pv_v) {
+                if (!plausible_w(sp.pv)) {
+                    ESP_LOGW(TAG, "dev%d: implausible inverter %.0f W -- discarded", idx, sp.pv);
+                    return -1;
+                }
+                a->pv += sp.pv; a->pv_v = true; *o_pv = sp.pv;
+            }
+            a->byd_miss = sp.bat_missing;
+            a->pv_miss  = sp.pv_missing;
+            a->soc_miss = c->soc_off != 0 && !have_soc;
             /* Nothing usable read -> the cached layout may be stale (device
              * swapped/rebooted): drop it so the next poll re-discovers, and
              * report failure so the device shows as disconnected, not @0. */
-            if (!hybrid && !have_ac && !have_dc) { c->done = false; return -1; }
+            if (!have_soc && !have_ac && !have_dc) { c->done = false; return -1; }
 
             /* Per-phase split for the device table (phase-imbalance view). A
              * second read, and like the Eltako one it must never be able to
@@ -848,12 +951,8 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
              * and is already in hand. On error the snapshot simply ages out. */
             if (have_ac) {
                 mb_phases_t sn = { .valid = true, .p_total = ac };
-                if (ss_ac_phases(s, d->slave, c, &sn) == 0) {
-                    portENTER_CRITICAL(&s_mux);
-                    s_ph[idx]    = sn;
-                    s_ph_ms[idx] = (uint32_t)(esp_timer_get_time() / 1000);
-                    portEXIT_CRITICAL(&s_mux);
-                }
+                if (ss_ac_phases(s, d->slave, c, &sn) == 0)
+                    phases_store(idx, gen, &sn, (uint32_t)(esp_timer_get_time() / 1000));
             }
             return 0;
         }
@@ -861,6 +960,7 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
         float w = 0;
         mb_phases_t sn = {0};
         if (ss_meter_read(s, d->slave, c, &w, &sn)) { c->done = false; return -1; }
+        uint32_t rx_ms = (uint32_t)(esp_timer_get_time() / 1000);
         if (!plausible_w(w)) {
             ESP_LOGW(TAG, "dev%d: implausible Fronius meter %.0f W -- discarded", idx, w);
             return -1;
@@ -872,14 +972,12 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
         }
         /* Same read as the total, so the phases are exactly as fresh; a phase
          * block that did not decode leaves the old snapshot to age out. */
-        if (sn.valid) {
-            portENTER_CRITICAL(&s_mux);
-            s_ph[idx]    = sn;
-            s_ph_ms[idx] = (uint32_t)(esp_timer_get_time() / 1000);
-            portEXIT_CRITICAL(&s_mux);
-        }
-        if (d->role == MB_ROLE_GRID) { a->netz = w; a->netz_v = true; *o_w = w; }
-        else                         { a->pv += w; a->pv_v = true; *o_pv = w; }
+        if (sn.valid) phases_store(idx, gen, &sn, rx_ms);
+        if (d->role == MB_ROLE_GRID) {
+            a->netz = w; a->netz_v = true; *o_w = w;
+            grid_publish(idx, gen, w, rx_ms);
+            cmp_feed(idx, gen, w, sn.valid ? sn.p : NULL);
+        } else                       { a->pv += w; a->pv_v = true; *o_pv = w; }
         return 0;
     }
     case MB_MFR_ELTAKO: {
@@ -888,12 +986,12 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
          * (SDM630 convention) yields nan on export. ph[] = the phase block. */
         uint16_t all[ELTAKO_ALL_COUNT];
         const uint16_t *r = NULL, *ph = NULL;
-        if (!s_el_split[idx]) {
+        if (!*el_split) {
             int rc = mb_read(s, d->slave, MB_FC04, ELTAKO_PH_ADDR, ELTAKO_ALL_COUNT, all);
             if (rc == 0) {
                 ph = all; r = all + SDM630_PTOT_ADDR;
             } else if (rc == -2 || rc == -3) {       /* exception / odd length */
-                s_el_split[idx] = true;
+                *el_split = true;
                 ESP_LOGW(TAG, "dev%d: Eltako refuses registers 0..%d in one read -- "
                               "reading total and phases separately", idx, ELTAKO_ALL_COUNT - 1);
             } else {
@@ -905,6 +1003,8 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
             if (mb_read(s, d->slave, MB_FC04, SDM630_PTOT_ADDR, 2, r2)) return -1;
             r = r2;
         }
+        /* The age of the total counts from HERE, whatever is read after it. */
+        uint32_t rx_ms = (uint32_t)(esp_timer_get_time() / 1000);
         float w = (float)words_to_i32(r[0], r[1]);
         if (!plausible_w(w)) {
             ESP_LOGW(TAG, "dev%d: implausible Eltako %.0f W -- discarded", idx, w);
@@ -916,14 +1016,21 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
          * currents are unsigned on the DSZ and stay as they are. */
         const float sgn = d->invert ? -1.0f : 1.0f;
         w *= sgn;
+        if (d->role == MB_ROLE_GRID) grid_publish(idx, gen, w, rx_ms);
 
         /* Per-phase block (U/I/P L1..L3) for the /meter page and for forwarding
          * the REAL phase split to the Deye. Where it is a second read it must
          * never be able to fail the poll: the total above is what steers the
          * inverter and is already in hand. On a read error or an implausible
-         * phase we simply leave the snapshot untouched -- it ages out. */
-        if (!ph && mb_read(s, d->slave, MB_FC04, ELTAKO_PH_ADDR, ELTAKO_PH_COUNT, ph2) == 0)
+         * phase we simply leave the snapshot untouched -- it ages out, and
+         * until then the emulation shifts it to the new total and says so
+         * (mb_phase_split: MB_SPLIT_EST). */
+        uint32_t ph_rx_ms = rx_ms;           /* block read: the same answer */
+        if (!ph && mb_read(s, d->slave, MB_FC04, ELTAKO_PH_ADDR, ELTAKO_PH_COUNT, ph2) == 0) {
             ph = ph2;
+            ph_rx_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        }
+        bool cmp_fed = false;
         if (ph) {
             mb_phases_t sn = { .valid = true, .p_total = w };
             bool ok = true;
@@ -935,15 +1042,14 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
                     ok = false;
             }
             if (ok) {
-                portENTER_CRITICAL(&s_mux);
-                s_ph[idx]    = sn;
-                s_ph_ms[idx] = (uint32_t)(esp_timer_get_time() / 1000);
-                portEXIT_CRITICAL(&s_mux);
+                phases_store(idx, gen, &sn, ph_rx_ms);
+                if (d->role == MB_ROLE_GRID) { cmp_feed(idx, gen, w, sn.p); cmp_fed = true; }
             } else {
                 ESP_LOGW(TAG, "dev%d: implausible Eltako phase block -- discarded", idx);
             }
         }
-        eltako_energy(s, d, idx);
+        if (d->role == MB_ROLE_GRID && !cmp_fed) cmp_feed(idx, gen, w, NULL);
+        eltako_energy(s, d, idx, gen);
         if (d->role == MB_ROLE_GRID) {
             a->netz = w; a->netz_v = true; *o_w = w;
         } else if (d->role == MB_ROLE_DEYE_METER) {
@@ -961,19 +1067,50 @@ static int poll_device(int s, const mb_dev_cfg_t *d, int idx, agg_t *a,
         uint16_t hot[DEYE_HOT_COUNT], c2[DEYE_C2_COUNT];
         if (mb_read(s, d->slave, MB_FC03, DEYE_HOT_START, DEYE_HOT_COUNT, hot)) return -1;
         if (mb_read(s, d->slave, MB_FC03, DEYE_C2_START, DEYE_C2_COUNT, c2))  return -1;
-        float soc  = (float)hot[DEYE_BATT_SOC - DEYE_HOT_START];
+        /* The state of charge is a measurement only as a percentage: 0xFFFF
+         * or 101 is "no value" (NAN), while the power and everything else of
+         * this answer stay usable (mb_deye_soc_pct). */
+        uint16_t soc_raw = hot[DEYE_BATT_SOC - DEYE_HOT_START];
+        float soc  = mb_deye_soc_pct(soc_raw);
         float batt = (float)(int16_t)hot[DEYE_BATT_POWER - DEYE_HOT_START];
         float ct   = (float)(int16_t)hot[DEYE_GRID_CT_TOT - DEYE_HOT_START];
         float load = (float)(int16_t)c2[DEYE_LOAD_TOT - DEYE_C2_START];
         float mppt = (float)c2[DEYE_PV1 - DEYE_C2_START] +
                      (float)c2[DEYE_PV2 - DEYE_C2_START];
         a->deyeSoc = soc; a->deyeW = batt; a->deye_v = true;
+        a->soc_miss = !mb_val_ok(soc);      /* -> soc_ok false, the row shows a dash */
         a->deye_mppt = mppt; a->deye_ct = ct; a->deye_load = load;
         a->deye_present = true;
-        *o_pv = mppt; *o_w = batt; *o_soc = soc;
+        /* Whether this hybrid HAS a battery, kept like the Fronius' "proven"
+         * (the cache is per device slot and starts zeroed for a new device). */
+        if (mb_deye_shows_battery(hot[DEYE_BATT_VOLT - DEYE_HOT_START], soc_raw))
+            c->bat_proven = true;
+        *o_pv = mppt; *o_w = batt; *o_soc = mb_val_ok(soc) ? soc : 0.0f;
         return 0;
     }
     }
+}
+
+/* One device poll under configuration generation `gen`. The cached SunSpec
+ * layout and the Eltako split flag are worked on as copies: a discovery that
+ * was under way while the list was replaced used to write the OLD device's
+ * register offsets into the slot of the new one. */
+static int poll_device(int s, const mb_dev_cfg_t *d, int idx, uint32_t gen, agg_t *a,
+                       float *o_pv, float *o_w, float *o_soc)
+{
+    ss_cache_t c;
+    bool el_split;
+    portENTER_CRITICAL(&s_mux);
+    c = s_ss[idx];
+    el_split = s_el_split[idx];
+    portEXIT_CRITICAL(&s_mux);
+
+    int r = poll_device_io(s, d, idx, gen, &c, &el_split, a, o_pv, o_w, o_soc);
+
+    portENTER_CRITICAL(&s_mux);
+    if (gen == s_gc.gen) { s_ss[idx] = c; s_el_split[idx] = el_split; }
+    portEXIT_CRITICAL(&s_mux);
+    return r;
 }
 
 /* --------------------------- poll task --------------------------------- */
@@ -1008,7 +1145,19 @@ static uint32_t s_ok_ms[MB_MAX_DEVICES];    /* ms of last SUCCESSFUL poll     */
 #define MB_DEV_STALE_FACTOR   3
 #define MB_DEV_STALE_MIN_MS   15000
 
+/* Device slots that have delivered a battery or Deye power in this
+ * configuration. While such a device is not answering, the house balance
+ * lacks a term and is withheld (agg_task). */
+static bool    s_bat_seen[MB_MAX_DEVICES];
+
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
+/* No quantity carries a value (caller holds s_mux). */
+static void st_clear_values(void)
+{
+    s_st.grid_w = s_st.pv_w = s_st.house_w = s_st.pv_part_w = NAN;
+    s_st.deye_w = s_st.deye_soc = s_st.byd_w = s_st.byd_soc = NAN;
+}
 
 /* Commit a freshly loaded config into the shared state under the lock so the
  * concurrent workers always snapshot a consistent device list. */
@@ -1020,6 +1169,27 @@ static void reconfigure_apply(void)
     /* The active grid meter: the one flagged `ctrl`, else the first one. */
     int  grid_idx = mb_active_grid(tmp, cnt);
     bool has_grid = grid_idx >= 0;
+
+    /* Grid meters to compare side by side: every enabled one, in list order.
+     * The ring is only needed once there are two of them, and then stays. */
+    int8_t  cmp_of[MB_MAX_DEVICES];
+    uint8_t cmp_slot[MB_CMP_METERS] = { 0 };
+    int     cmp_n = 0;
+    for (int i = 0; i < MB_MAX_DEVICES; i++) {
+        cmp_of[i] = -1;
+        if (i < cnt && tmp[i].enabled && tmp[i].role == MB_ROLE_GRID && cmp_n < MB_CMP_METERS) {
+            cmp_of[i] = (int8_t)cmp_n;
+            cmp_slot[cmp_n++] = (uint8_t)i;
+        }
+    }
+    mb_cmp_t *cmp_new = NULL;
+    if (cmp_n >= 2 && !s_cmp) {               /* s_cmp is only ever set here */
+        cmp_new = heap_caps_calloc(1, sizeof(mb_cmp_t), MALLOC_CAP_SPIRAM);
+        if (!cmp_new)
+            ESP_LOGW(TAG, "no memory for the grid meter comparison (%u B)",
+                     (unsigned)sizeof(mb_cmp_t));
+    }
+
     if (grid_idx >= 0)
         ESP_LOGI(TAG, "grid meter steering the Deye: slot %d (%s, %s id%u)", grid_idx,
                  tmp[grid_idx].name[0] ? tmp[grid_idx].name : modbus_tcp_mfr_name(tmp[grid_idx].mfr),
@@ -1048,14 +1218,22 @@ static void reconfigure_apply(void)
         s_live[i].role  = s_devs[i].role;
         s_live[i].invert = s_devs[i].invert != 0;
         s_live[i].enabled = s_devs[i].enabled != 0;
+        /* A battery by role is one from the start; an inverter has to show
+         * its battery first (the cache above starts zeroed). */
+        s_live[i].bat_has = mb_dev_has_battery(s_devs[i].role, false);
     }
     s_live_count = cnt;
     /* Drop stale energy + mark grid INVALID so the RTU emulation stops driving
      * the Deye until a fresh read lands. */
-    s_grid_valid = false;
-    s_grid_ctrl_w = 0;
-    s_st.grid_w = s_st.pv_w = s_st.house_w = 0;
-    s_st.deye_w = s_st.deye_soc = s_st.byd_w = s_st.byd_soc = 0;
+    mb_gridctl_reconf(&s_gc);      /* and: results still on their way are void */
+    s_gc_inval_ms = now_ms();
+    if (cmp_new) s_cmp = cmp_new;
+    memcpy(s_cmp_of, cmp_of, sizeof(s_cmp_of));
+    memcpy(s_cmp_slot, cmp_slot, sizeof(s_cmp_slot));
+    s_cmp_n = cmp_n;
+    if (s_cmp) mb_cmp_reset(s_cmp, esp_timer_get_time() / 1000);   /* other meters now */
+    memset(s_bat_seen, 0, sizeof(s_bat_seen));
+    st_clear_values();
     portEXIT_CRITICAL(&s_mux);
 
     /* Worth saying out loud: without a grid meter there is no control value at
@@ -1156,9 +1334,11 @@ static void worker_task(void *arg)
     for (;;) {
         mb_dev_cfg_t devs[MB_MAX_DEVICES];
         int cnt;
+        uint32_t gen;                 /* the configuration this round works on */
         portENTER_CRITICAL(&s_mux);
         memcpy(devs, s_devs, sizeof(devs));
         cnt = s_dev_count;
+        gen = s_gc.gen;
         portEXIT_CRITICAL(&s_mux);
 
         bool idle = (slot >= cnt || !devs[slot].enabled || devs[slot].ip[0] == '\0');
@@ -1226,7 +1406,7 @@ static void worker_task(void *arg)
 
             if (s_sk[slot] < 0) {
                 portENTER_CRITICAL(&s_mux);
-                s_st.err_count++; s_live[j].connected = false;
+                if (gen == s_gc.gen) { s_st.err_count++; s_live[j].connected = false; }
                 portEXIT_CRITICAL(&s_mux);
                 continue;
             }
@@ -1234,31 +1414,56 @@ static void worker_task(void *arg)
             agg_t c = {0};
             float pv = 0, w = 0, soc = 0;
             s_cur_dev[slot] = (uint8_t)j;                 /* names the trace records */
-            int r = poll_device(s_sk[slot], &devs[j], j, &c, &pv, &w, &soc);   /* I/O -- no spinlock */
+            int r = poll_device(s_sk[slot], &devs[j], j, gen, &c, &pv, &w, &soc);   /* I/O -- no spinlock */
             uint32_t fnow = now_ms();
 
+            /* The list may have been replaced while we waited for the device.
+             * Then this result -- good or bad -- describes a device that is no
+             * longer configured in slot j (another IP, the sign flipped), and
+             * nothing of it may land in the new configuration's state. */
+            bool current;
             portENTER_CRITICAL(&s_mux);
-            if (r != 0) {
+            current = (gen == s_gc.gen);
+            if (!current) {
+                /* dropped */
+            } else if (r != 0) {
                 s_st.err_count++; s_live[j].connected = false;
             } else {
+                /* Equipment, not this round's luck: what the device has
+                 * shown itself to be (s_ss, just written back by
+                 * poll_device). Not touched by a round that failed. */
+                s_live[j].bat_has = mb_dev_has_battery(s_live[j].role, s_ss[j].bat_proven);
                 s_contrib[j] = c; s_valid[j] = true; s_ok_ms[j] = fnow;
+                if (c.bydW_v || c.deye_v || c.deye_ac_v) s_bat_seen[j] = true;
                 s_live[j].connected = true; s_live[j].pv_w = pv; s_live[j].w = w; s_live[j].soc = soc;
-                /* Keep the control-critical grid value fresh IMMEDIATELY (the RTU
-                 * emulation reads it), independent of the aggregator's cadence.
-                 * ONLY from a real grid source: the Deye's CT input (reg 619)
-                 * used to be accepted here when no grid meter was configured,
-                 * but that is the value our own emulation last sent it -- the
-                 * loop fed itself. It is still shown (agg_task), never regulated
-                 * on. Without a grid meter the value simply ages out, and
-                 * do_slave() handles that (bridge, then silence).
-                 * And only from the ACTIVE grid meter: a second one is shown,
-                 * never mixed in (modbus_tcp_grid_slot). */
-                if (c.netz_v && j == s_grid_idx) {
-                    s_st.grid_w = c.netz; s_grid_ctrl_w = c.netz;
-                    s_grid_ms = fnow; s_grid_valid = true;
-                }
+                s_live[j].pv_unknown = c.pv_miss; s_live[j].w_unknown = c.byd_miss;
+                s_live[j].soc_unknown = c.soc_miss;
+                /* Validity per field (mb_dev_pv_ok ...): what this round
+                 * measured, not what the zeroed outputs happen to say. */
+                s_live[j].pv_meas  = c.pv_v || c.deye_present;
+                s_live[j].w_meas   = c.bydW_v || c.deye_v || c.deye_ac_v;
+                s_live[j].soc_meas = c.byd_v || c.deye_v;
+                /* The control-critical grid value is NOT set here any more:
+                 * poll_device() publishes it the moment the power answer is
+                 * in (grid_publish), with that moment as its age -- not after
+                 * the phase block and the energy counters. Still ONLY from a
+                 * real grid source: the Deye's CT input (reg 619) used to be
+                 * accepted when no grid meter was configured, but that is the
+                 * value our own emulation last sent it -- the loop fed itself.
+                 * It is still shown (agg_task), never regulated on. Without a
+                 * grid meter the value simply ages out, and do_slave() handles
+                 * that (bridge, then silence). And only from the ACTIVE grid
+                 * meter: a second one is shown, never mixed in
+                 * (modbus_tcp_grid_slot). */
             }
             portEXIT_CRITICAL(&s_mux);
+            if (!current) {
+                ESP_LOGW(TAG, "slot %d: answer belongs to the previous device "
+                              "configuration -- dropped", j);
+                /* A failed read may have left half a frame on the line. */
+                if (r != 0 && !s_stream_ok[slot]) sk_close(slot, MBT_CL_RECONF);
+                break;                      /* start over with the new list */
+            }
 
             /* BYD charged/discharged energy (byd_energy.h). A gap of up to
              * three poll intervals is still bridged, a longer one skipped. */
@@ -1322,6 +1527,9 @@ static void worker_task(void *arg)
  * The decision lives in sls_guard.h (pure, host-tested). Here is only what it
  * needs from the device: the mode, a grid reading that is allowed to steer,
  * and the configured fuse rating. */
+static volatile bool s_sls_blind;
+bool modbus_tcp_sls_blind(void) { return s_sls_blind; }
+
 static void sls_guard_tick(void)
 {
     static sls_guard_state_t st;
@@ -1331,25 +1539,58 @@ static void sls_guard_tick(void)
      * CT) and carries no age limit, so the guard could throttle -- or fail to
      * throttle -- on a dead sensor. */
     float grid_w = 0;
-    if (deye_ctrl_get_mode() != DEYE_MODE_FORCE_DISCHARGE ||
-        !modbus_tcp_grid_w_fresh(&grid_w, MB_GRID_MAX_AGE_MS)) {
+    uint8_t sls_a = nvs_store_get_sls_a();
+    /* The order, its version, request, wish and read-back in ONE step (F08):
+     * read one by one, a new order could slip in between, and the correction
+     * computed from the old one's 10 kW land on the new one's 2 kW. */
+    deye_power_snap_t snap;
+    deye_ctrl_power_snapshot(&snap);
+    bool discharging = snap.mode == DEYE_MODE_FORCE_DISCHARGE;
+    sls_guard_bind(&st, snap.seq);                 /* the state belongs to ONE order */
+    bool fresh = discharging && modbus_tcp_grid_w_fresh(&grid_w, MB_GRID_MAX_AGE_MS);
+    /* Discharging with the guard switched on but nothing to steer by: the
+     * limit is NOT being watched. Said out loud (ctl_who, "ohne Messwert")
+     * instead of looking like a guard that has nothing to do. */
+    s_sls_blind = discharging && sls_a != 0 && !fresh;
+    if (!discharging) st.unconf = false;           /* a wait belongs to one discharge */
+    if (!fresh) {
         st.below_ms = 0;
         return;
     }
-    uint8_t sls_a = nvs_store_get_sls_a();
     if (sls_a == 0) { st.below_ms = 0; return; }   /* guard switched off */
 
     /* max_export = SLS_A x 3 phases x 230 V x 0.9 */
     float max_export_w = (float)sls_a * 3.0f * 230.0f * 0.9f;
     float export_w     = -grid_w;                  /* grid negative = export */
-    int   applied      = deye_ctrl_get_power();
+    /* Requested, read back, and when the meter looked -- three different
+     * things (sls_guard_decide_fb). `applied` is the REQUEST; whether the
+     * inverter holds it is fb.confirmed. A sample whose age cannot be told
+     * (the meter was reconfigured this instant) counts as old: no step on
+     * it, the next one is a poll away. */
+    int   applied      = snap.power_w;
+    sls_feedback_t fb  = { .confirmed = snap.confirmed, .confirmed_w = snap.confirmed_w,
+                           .conf_age_ms = snap.conf_age_ms, .sample_age_ms = UINT32_MAX };
+    if (!modbus_tcp_grid_age_ms(&fb.sample_age_ms)) fb.sample_age_ms = UINT32_MAX;
 
-    sls_decision_t d = sls_guard_decide(export_w, max_export_w, applied,
-                                        deye_ctrl_get_user_power(), now_ms(),
-                                        DEYE_POWER_MIN, &st);
+    static bool s_wait_logged;
+    sls_decision_t d = sls_guard_decide_fb(export_w, max_export_w, applied,
+                                           snap.user_power_w, now_ms(),
+                                           DEYE_POWER_MIN, &st, &fb);
+    if (d.waiting && d.excess_w > 0 && !s_wait_logged) {
+        s_wait_logged = true;
+        ESP_LOGW(TAG, "SLS guard: %.0f W over, but %d W is not confirmed yet (inverter last "
+                      "read back %d W) -- not reducing twice for the same excess",
+                 d.excess_w, applied, fb.confirmed_w);
+    } else if (!d.waiting) {
+        s_wait_logged = false;
+    }
     if (!d.write) return;
 
-    deye_ctrl_set_throttled(d.target_w);
+    /* Refused = the order or its set-points changed since the snapshot (a
+     * new order, also of the same mode; a retune; no discharge any more):
+     * the correction was for something no longer in force, nothing was
+     * written. The next round decides afresh for what stands then. */
+    if (deye_ctrl_set_throttled(snap.seq, snap.rev, d.target_w) != ESP_OK) return;
 
     if (d.excess_w > 0)
         ESP_LOGW(TAG, "SLS guard: export %.0f W is %.0f W over the %.0f W limit "
@@ -1362,6 +1603,25 @@ static void sls_guard_tick(void)
                  export_w, max_export_w, applied, d.target_w);
 }
 
+/* Where the sun stands, for judging a PV source that delivers nothing
+ * (mb_pv_src_judge). Unknown without a clock or a location. */
+static mb_sun_t sun_now(void)
+{
+    float elev = 0.0f;
+    bool  known = pv_forecast_sun_elev((int64_t)time(NULL), &elev);
+    return mb_sun_judge(known, elev);
+}
+
+/* An enabled device that books PV into the sum: a Fronius inverter or a
+ * production meter. (A Deye over TCP is only the fallback when nothing else
+ * delivers PV; a Fronius with role BATTERY books none.) */
+static bool pv_expected(const mb_dev_cfg_t *d)
+{
+    if (!d->enabled || d->ip[0] == '\0') return false;
+    return d->role == MB_ROLE_PRODMETER ||
+           (d->role == MB_ROLE_INVERTER && d->mfr == MB_MFR_FRONIUS);
+}
+
 /* Aggregator: applies reconfig, then every AGG_TICK_MS rebuilds the energy
  * model from the per-device contributions the workers filled, and updates the UI. */
 static void agg_task(void *arg)
@@ -1371,34 +1631,56 @@ static void agg_task(void *arg)
         if (s_reconf) { s_reconf = false; reconfigure_apply(); }
 
         agg_t contrib[MB_MAX_DEVICES]; bool valid[MB_MAX_DEVICES]; int cnt;
+        bool bat_seen[MB_MAX_DEVICES];
         uint32_t ok_ms[MB_MAX_DEVICES]; uint16_t iv[MB_MAX_DEVICES];
-        bool rtu_dv; float rtu_dw, rtu_ds; uint32_t rtu_dms; int gidx;
+        mb_rtu_deye_t rtu_d; int gidx;
         portENTER_CRITICAL(&s_mux);
         cnt = s_dev_count;
         gidx = s_grid_idx;
         memcpy(contrib, s_contrib, sizeof(contrib));
         memcpy(valid,   s_valid,   sizeof(valid));
+        memcpy(bat_seen, s_bat_seen, sizeof(bat_seen));
         memcpy(ok_ms,   s_ok_ms,   sizeof(ok_ms));
-        for (int i = 0; i < MB_MAX_DEVICES; i++)
+        mb_pv_src_t src[MB_MAX_DEVICES];
+        memset(src, 0, sizeof(src));
+        for (int i = 0; i < MB_MAX_DEVICES; i++) {
             iv[i] = s_devs[i].poll_ms ? s_devs[i].poll_ms : MB_DEFAULT_POLL_MS;
-        rtu_dv = s_rtu_deye_valid; rtu_dw = s_rtu_deye_w; rtu_ds = s_rtu_deye_soc; rtu_dms = s_rtu_deye_ms;
+            src[i].expected = i < cnt && pv_expected(&s_devs[i]);
+        }
+        rtu_d = s_rtu_deye;
         portEXIT_CRITICAL(&s_mux);
 
         agg_t a = {0};
         bool has_any = false;
+        bool bat_missing = false;     /* a battery's power is not coming in */
+        bool pv_missing  = false;     /* a producing unit cannot state its PV */
         uint32_t anow = now_ms();
         for (int i = 0; i < cnt; i++) {
+            /* The last PV value it delivered stays known after it has gone
+             * quiet: it says whether it went out asleep or under load. */
+            if (valid[i] && contrib[i].pv_v) { src[i].had = true; src[i].pv = contrib[i].pv; }
             if (!valid[i]) continue;
             /* Drop a device that has gone quiet, instead of carrying its last
              * value forever (PV at night, see MB_DEV_STALE_*). */
             uint32_t max_age = (uint32_t)iv[i] * MB_DEV_STALE_FACTOR;
             if (max_age < MB_DEV_STALE_MIN_MS) max_age = MB_DEV_STALE_MIN_MS;
-            if ((uint32_t)(anow - ok_ms[i]) > max_age) continue;
+            if ((uint32_t)(anow - ok_ms[i]) > max_age) {
+                if (bat_seen[i]) bat_missing = true;
+                continue;
+            }
             has_any = true;
             agg_t *c = &contrib[i];
-            a.pv += c->pv; if (c->pv_v) a.pv_v = true;
+            src[i].fresh = true; src[i].pv_v = c->pv_v; src[i].pv_miss = c->pv_miss;
+            /* A value from a device that is not an expected source (there is
+             * none today) still counts as it always did. */
+            if (!src[i].expected) { a.pv += c->pv; if (c->pv_v) a.pv_v = true; }
             if (c->netz_v && i == gidx) { a.netz = c->netz; a.netz_v = true; }
-            if (c->byd_v)  { a.bydW = c->bydW; a.bydSoc = c->bydSoc; a.byd_v = true; }
+            /* SoC and power are judged separately: a hybrid whose AC or DC
+             * read failed still delivers its SoC, but no power. */
+            if (c->byd_v)  { a.bydSoc = c->bydSoc; a.byd_v = true; }
+            if (c->bydW_v) { a.bydW = c->bydW; a.bydW_v = true; }
+            else if (c->byd_v || c->byd_miss) bat_missing = true;
+            if (c->pv_miss) pv_missing = true;
             if (c->deye_v) { a.deyeW = c->deyeW; a.deyeSoc = c->deyeSoc; a.deye_v = true; }
             if (c->deye_ac_v) { a.deye_ac = c->deye_ac; a.deye_ac_v = true; }
             if (c->deye_present) {
@@ -1409,61 +1691,103 @@ static void agg_task(void *arg)
 
         /* RTU Deye (modbus_rtu.c) is the SoC source and overrides reg-590; only
          * while FRESH, else it would ghost after the Deye-read bus is turned off. */
-        if (rtu_dv && (uint32_t)(now_ms() - rtu_dms) <= MB_RTU_DEYE_MAX_AGE_MS) {
-            a.deyeW = rtu_dw; a.deyeSoc = rtu_ds; a.deye_v = true;
+        mb_rtu_deye_state_t rtu_st = mb_rtu_deye_judge(&rtu_d, now_ms(), MB_RTU_DEYE_MAX_AGE_MS);
+        bool  tcp_deye_v = a.deye_v;          /* the battery register over TCP */
+        float tcp_deye_w = a.deyeW;
+        if (rtu_st == MB_RTU_DEYE_OK) {
+            a.deyeW = rtu_d.w; a.deyeSoc = rtu_d.soc; a.deye_v = true;
         }
 
-        float deye_pw   = a.deye_ac_v ? a.deye_ac : (a.deye_v ? a.deyeW : 0.0f);
-        bool  deye_pw_v = a.deye_ac_v || a.deye_v;
+        /* The Deye's share of the balance. A Deye that is read over RS485 and
+         * does not answer -- explicitly failed, or gone quiet -- leaves a
+         * hole unless its AC meter still delivers: unknown, not zero. Without
+         * any Deye there is simply no such term (mb_deye_term). */
+        float deye_pw = 0.0f;
+        bool  deye_missing = false;
+        bool  deye_pw_v = mb_deye_term(a.deye_ac_v, a.deye_ac, tcp_deye_v, tcp_deye_w,
+                                       rtu_st, rtu_d.w, &deye_pw, &deye_missing);
+        if (deye_missing) bat_missing = true;
 
-        if (!a.pv_v   && a.deye_present) { a.pv = a.deye_mppt; a.pv_v = true; }
+        /* The expected PV sources, each judged: delivered, asleep by night
+         * (a measured 0 W) or a hole by day (mb_pv_sum). With a hole the
+         * others' production is only a PART: it used to stand as the total,
+         * and house balance and load profile took 3 kW for 6. */
+        mb_pv_sum_t ps;
+        mb_pv_sum(src, cnt, sun_now(), &ps);
+        a.pv += ps.pv;
+        if (ps.pv_v) a.pv_v = true;
+        if (ps.partial) pv_missing = true;
+        static bool was_partial;
+        if (ps.partial != was_partial) {
+            was_partial = ps.partial;
+            if (ps.partial) ESP_LOGW(TAG, "agg: %u PV source(s) not delivering by day -- "
+                                          "PV sum is partial (%.0f W), no house balance",
+                                     (unsigned)ps.n_gap, (double)a.pv);
+            else            ESP_LOGI(TAG, "agg: all PV sources accounted for again");
+        }
+        float pv_part = (pv_missing && has_any && plausible_w(a.pv)) ? a.pv : NAN;
+
+        /* A unit that produces but could not say how much makes the PV sum a
+         * guess: no PV value, and so no house balance, this round. */
+        if (pv_missing) a.pv_v = false;
+        if (!a.pv_v   && a.deye_present && !pv_missing) { a.pv = a.deye_mppt; a.pv_v = true; }
         if (!a.netz_v && a.deye_present) { a.netz = a.deye_ct;  a.netz_v = true; }
 
-        if (a.pv_v && a.netz_v) {
-            float batt = (a.byd_v ? a.bydW : 0.0f) + (deye_pw_v ? deye_pw : 0.0f);
-            float h = a.pv + batt + a.netz;
-            if (h < 0) h = 0;
-            a.haus = h; a.haus_v = true;
-        } else if (a.deye_present) {
+        if (mb_house_balance(a.pv_v, a.pv, a.netz_v, a.netz, a.bydW_v, a.bydW,
+                             deye_pw_v, deye_pw, bat_missing, &a.haus)) {
+            a.haus_v = true;
+        } else if (a.deye_present && !(a.pv_v && a.netz_v) && !pv_missing) {
             a.haus = a.deye_load; a.haus_v = true;   /* pure-Deye fallback */
         }
 
+        /* Second plausibility gate: the primary filter is in poll_device();
+         * this catches anything that slips through (e.g. RTU-fed values).
+         * What fails it has no value this round, like a source that is gone. */
+        if (a.pv_v   && !plausible_w(a.pv))   { ESP_LOGW(TAG, "agg: implausible pv %.0f W skipped",   a.pv);   a.pv_v = false; }
+        if (a.haus_v && !plausible_w(a.haus)) { ESP_LOGW(TAG, "agg: implausible haus %.0f W skipped", a.haus); a.haus_v = false; }
+        if (a.netz_v && !plausible_w(a.netz)) { ESP_LOGW(TAG, "agg: implausible netz %.0f W skipped", a.netz); a.netz_v = false; }
+        if (deye_pw_v && !plausible_w(deye_pw)) { ESP_LOGW(TAG, "agg: implausible deye %.0f W skipped", deye_pw); deye_pw_v = false; }
+        if (a.bydW_v && !plausible_w(a.bydW)) { ESP_LOGW(TAG, "agg: implausible byd %.0f W skipped",  a.bydW); a.bydW_v = false; }
+
+        /* Every quantity is written on EVERY round, with its value or with
+         * NAN. This used to sit behind `has_any` and wrote only what was
+         * valid: the BYD's last SoC and power, the grid, the house and the PV
+         * value of a device that had dropped out stayed in s_st for as long as
+         * any other device answered -- and for ever once none did. An
+         * RTU-only setup (no TCP device at all) never got its Deye values in
+         * here either. */
         int connected = 0;
         portENTER_CRITICAL(&s_mux);
         for (int i = 0; i < cnt; i++) if (s_live[i].connected) connected++;
-        if (has_any) {
-            s_st.poll_count++;
-            /* Second plausibility gate: the primary filter is in poll_device();
-             * this catches anything that slips through (e.g. RTU-fed values). */
-            if (a.pv_v   && plausible_w(a.pv))    s_st.pv_w    = a.pv;
-            else if (a.pv_v)   ESP_LOGW(TAG, "agg: implausible pv %.0f W skipped",   a.pv);
-            if (a.haus_v && plausible_w(a.haus))   s_st.house_w = a.haus;
-            else if (a.haus_v) ESP_LOGW(TAG, "agg: implausible haus %.0f W skipped", a.haus);
-            if (a.netz_v && plausible_w(a.netz))   s_st.grid_w  = a.netz;
-            else if (a.netz_v) ESP_LOGW(TAG, "agg: implausible netz %.0f W skipped", a.netz);
-            if (deye_pw_v) {
-                if (plausible_w(deye_pw)) {
-                    s_st.deye_w = deye_pw;
-                    if (a.deye_v) s_st.deye_soc = a.deyeSoc;
-                } else { ESP_LOGW(TAG, "agg: implausible deye %.0f W skipped", deye_pw); }
-            } else { s_st.deye_w = 0; s_st.deye_soc = 0; }
-            if (a.byd_v) {
-                if (plausible_w(a.bydW)) { s_st.byd_w = a.bydW; s_st.byd_soc = a.bydSoc; }
-                else ESP_LOGW(TAG, "agg: implausible byd %.0f W skipped", a.bydW);
-            }
-        }
+        if (has_any) s_st.poll_count++;
+        s_st.pv_w     = a.pv_v   ? a.pv   : NAN;
+        s_st.pv_part_w = a.pv_v  ? NAN    : pv_part;
+        s_st.house_w  = a.haus_v ? a.haus : NAN;
+        s_st.grid_w   = a.netz_v ? a.netz : NAN;
+        s_st.deye_w   = deye_pw_v ? deye_pw : NAN;
+        s_st.deye_soc = a.deye_v ? a.deyeSoc : NAN;
+        s_st.byd_w    = a.bydW_v ? a.bydW   : NAN;
+        s_st.byd_soc  = a.byd_v  ? a.bydSoc : NAN;
         s_st.dev_count = cnt;
         s_st.connected = connected;
         portEXIT_CRITICAL(&s_mux);
 
         sls_guard_tick();
 
-        if (has_any && connected && app_lvgl_lock(100)) {
+        /* The tiles follow the same rule, on every round: this used to be
+         * skipped as soon as no TCP device was connected, which left the last
+         * numbers standing on the glass exactly when all of them were gone. */
+        if (app_lvgl_lock(100)) {
             if (a.pv_v)    ui_flow_set_pv(a.pv / 1000.0f);     else ui_flow_clear_pv();
             if (a.haus_v)  ui_flow_set_house(a.haus / 1000.0f); else ui_flow_clear_house();
             if (a.netz_v)  ui_flow_set_grid(a.netz / 1000.0f); else ui_flow_clear_grid();
-            if (deye_pw_v) ui_flow_set_deye(deye_pw / 1000.0f, a.deyeSoc); else ui_flow_clear_deye();
-            if (a.byd_v)   ui_flow_set_byd(a.bydW / 1000.0f, a.bydSoc); else ui_flow_clear_byd();
+            /* The state of charge may be unknown while the power is not (no
+             * SoC source, or a register that held no percentage: NAN). The
+             * tile takes a number -- 0 as before, never the NAN. */
+            if (deye_pw_v) ui_flow_set_deye(deye_pw / 1000.0f, (a.deye_v && mb_val_ok(a.deyeSoc)) ? a.deyeSoc : 0.0f); else ui_flow_clear_deye();
+            /* SoC known, power not: NAN = "Leistung unbekannt" on the tile,
+             * not 0 kW, which read as "idle". */
+            if (a.byd_v)   ui_flow_set_byd(a.bydW_v ? a.bydW / 1000.0f : NAN, a.bydSoc); else ui_flow_clear_byd();
             bat_cost_status_t bs;
             bat_cost_get(&bs);
             ui_flow_set_bat_price(bs.deye.valid ? bs.deye.out_ct : NAN,
@@ -1501,6 +1825,9 @@ const char *modbus_tcp_role_name(uint8_t role)
 
 esp_err_t modbus_tcp_start(void)
 {
+    portENTER_CRITICAL(&s_mux);
+    st_clear_values();     /* nothing measured yet -- not "0 W" */
+    portEXIT_CRITICAL(&s_mux);
     byd_energy_init();     /* stored sums first: the workers feed them */
     mbt_set_cfg(nvs_store_get_mbt_level(), nvs_store_get_mbt_mask());
     for (int i = 0; i < MB_MAX_DEVICES; i++)
@@ -1613,7 +1940,10 @@ esp_err_t modbus_tcp_set_grid_meter(int idx)
     if (same_list) {
         for (int i = 0; i < n; i++) s_devs[i].ctrl = devs[i].ctrl;
         s_grid_idx   = idx;
-        s_grid_valid = false;
+        /* No new generation: the devices are the same, and grid_publish()
+         * checks the slot against s_grid_idx at the moment it stores. */
+        s_gc.valid   = false;
+        s_gc_inval_ms = now_ms();
     }
     portEXIT_CRITICAL(&s_mux);
     if (!same_list) modbus_tcp_reconfigure();      /* list changed underneath: reload */
@@ -1636,8 +1966,13 @@ bool modbus_tcp_grid_phases_fresh(float p[3], uint32_t max_age_ms)
      * connection and then served for up to 12 s. Both are fixed at the source
      * (same_group, MB_CTRL_MAX_AGE_MS); a meter role is still required, an
      * inverter's U x I snapshot never steers. */
+    /* ...and only phases that are not OLDER than the total they would
+     * replace (modbus_tcp_grid_split, which the emulation uses, estimates
+     * from the older ones instead). */
     if (g >= 0 && s_devs[g].role == MB_ROLE_GRID &&
-        s_ph[g].valid && (uint32_t)(now - s_ph_ms[g]) <= max_age_ms) {
+        mb_gridctl_fresh(&s_gc, now, max_age_ms, NULL) &&
+        s_ph[g].valid && (uint32_t)(now - s_ph_ms[g]) <= max_age_ms &&
+        (int32_t)(s_ph_ms[g] - s_gc.rx_ms) >= 0) {
         if (p) { p[0] = s_ph[g].p[0]; p[1] = s_ph[g].p[1]; p[2] = s_ph[g].p[2]; }
         ok = true;
     }
@@ -1645,17 +1980,78 @@ bool modbus_tcp_grid_phases_fresh(float p[3], uint32_t max_age_ms)
     return ok;
 }
 
+mb_split_t modbus_tcp_grid_split(float p[3], uint32_t max_age_ms)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    mb_split_t r = MB_SPLIT_EVEN;
+    float total = 0.0f, out[3] = { 0.0f, 0.0f, 0.0f };
+    bool have = false;
+    portENTER_CRITICAL(&s_mux);
+    int g = s_grid_idx;
+    if (mb_gridctl_fresh(&s_gc, now, max_age_ms, &total)) {
+        /* A meter role is required, see modbus_tcp_grid_phases_fresh(). */
+        bool ph_ok = g >= 0 && s_devs[g].role == MB_ROLE_GRID && s_ph[g].valid;
+        r = mb_phase_split(total, s_gc.rx_ms, ph_ok, ph_ok ? s_ph[g].p : out,
+                           ph_ok ? s_ph_ms[g] : 0, now, max_age_ms, out);
+        have = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    if (have && p) { p[0] = out[0]; p[1] = out[1]; p[2] = out[2]; }
+    return r;
+}
+
 bool modbus_tcp_grid_w_fresh(float *out_w, uint32_t max_age_ms)
 {
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-    bool ok = false;
+    bool ok;
     portENTER_CRITICAL(&s_mux);
-    if (s_grid_valid && (uint32_t)(now - s_grid_ms) <= max_age_ms) {
-        if (out_w) *out_w = s_grid_ctrl_w;
-        ok = true;
-    }
+    ok = mb_gridctl_fresh(&s_gc, now, max_age_ms, out_w);
     portEXIT_CRITICAL(&s_mux);
     return ok;
+}
+
+bool modbus_tcp_grid_age_ms(uint32_t *age_ms)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    portENTER_CRITICAL(&s_mux);
+    bool     valid = s_gc.valid;
+    uint32_t age   = (uint32_t)(now - (valid ? s_gc.rx_ms : s_gc_inval_ms));
+    portEXIT_CRITICAL(&s_mux);
+    if (age_ms) *age_ms = age;
+    return valid;
+}
+
+int modbus_tcp_cmp_meters(uint8_t slot[MB_CMP_METERS])
+{
+    portENTER_CRITICAL(&s_mux);
+    int n = s_cmp_n;
+    if (slot) memcpy(slot, s_cmp_slot, sizeof(s_cmp_slot));
+    portEXIT_CRITICAL(&s_mux);
+    return n;
+}
+
+mb_cmp_t *modbus_tcp_cmp_snapshot(int64_t *now_ms_out)
+{
+    portENTER_CRITICAL(&s_mux);
+    bool on = s_cmp && s_cmp_n >= 2;
+    portEXIT_CRITICAL(&s_mux);
+    if (!on) return NULL;
+    mb_cmp_t *c = heap_caps_malloc(sizeof(*c), MALLOC_CAP_SPIRAM);
+    if (!c) return NULL;
+    /* Section by section, so the workers are never kept out for longer than
+     * one 64-byte copy. A section is only ever written while it is the
+     * current one, and the evaluation leaves that one out -- the copy needs
+     * no consistency across sections. s_cmp is never freed once set. */
+    portENTER_CRITICAL(&s_mux);
+    c->first = s_cmp->first;
+    portEXIT_CRITICAL(&s_mux);
+    for (int i = 0; i < MB_CMP_SLOTS; i++) {
+        portENTER_CRITICAL(&s_mux);
+        c->s[i] = s_cmp->s[i];
+        portEXIT_CRITICAL(&s_mux);
+    }
+    if (now_ms_out) *now_ms_out = esp_timer_get_time() / 1000;
+    return c;
 }
 
 int modbus_tcp_get_device_live(mb_dev_live_t *out, int max)

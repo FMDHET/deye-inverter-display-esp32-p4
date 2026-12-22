@@ -1,0 +1,696 @@
+
+  /* ---- Farbschema ----
+   * Helle Palette als Basis; die dunkle ueberschreibt nur die Tokens -- einmal
+   * ueber die Systemeinstellung (prefers-color-scheme), einmal ueber die
+   * Nutzerwahl (data-theme, vom Skript im <head> aus localStorage gesetzt).
+   * Die beiden dunklen Bloecke muessen identisch bleiben.
+   * color-scheme laesst den Browser seine EIGENEN Widgets passend malen:
+   * Select-Liste, Zahlenfeld-Pfeile, Datei-Button, Scrollbalken, confirm().
+   * Jede Farbe hier ist gegen ihre Flaeche auf WCAG AA gemessen (Text >=4.5:1,
+   * Bedienrahmen >=3:1); --bd ist die bewusst leise Tabellenlinie, --bdi der
+   * sichtbare Rand fuer alles Bedienbare. */
+  :root { color-scheme: light;
+          --bg:#f2f4f7; --tbg:#ffffff; --fg:#1b1f27; --mut:#5a6270;
+          --acc:#1e7b4e; --accfg:#ffffff; --acc-soft:rgba(30,123,78,.12);
+          --warn:#a9560f; --err:#b42318; --man:#7b3fa0; --link:#245fb0;
+          --bd:#dde1e7; --bdi:#7f889a; --inp:#ffffff; --btn:#e8ebf0; --dis:#eef0f3;
+          --warnbg:#fff4e0; --warnfg:#6b3d05;
+          --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --s5:#e87ba4; --s6:#6250d6;
+          --wind:#96cfd6; --sun:#e9aa80; --price:#7b8ba8; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { color-scheme: dark;
+          --bg:#0f1115; --tbg:#171a21; --fg:#e6e6e6; --mut:#8a8f99;
+          --acc:#3aa675; --accfg:#002211; --acc-soft:rgba(58,166,117,.18);
+          --warn:#d4823b; --err:#f2705f; --man:#c78bd9; --link:#9bb1d1;
+          --bd:#2a2f3a; --bdi:#6a7589; --inp:#222632; --btn:#2a2f3a; --dis:#1b1e27;
+          --warnbg:#221a10; --warnfg:#e8cba6;
+          --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --s5:#d55181; --s6:#9085e9;
+          --wind:#4c9aa3; --sun:#c98157; --price:#8193b3; }
+  }
+  :root[data-theme="dark"] { color-scheme: dark;
+          --bg:#0f1115; --tbg:#171a21; --fg:#e6e6e6; --mut:#8a8f99;
+          --acc:#3aa675; --accfg:#002211; --acc-soft:rgba(58,166,117,.18);
+          --warn:#d4823b; --err:#f2705f; --man:#c78bd9; --link:#9bb1d1;
+          --bd:#2a2f3a; --bdi:#6a7589; --inp:#222632; --btn:#2a2f3a; --dis:#1b1e27;
+          --warnbg:#221a10; --warnfg:#e8cba6;
+          --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --s5:#d55181; --s6:#9085e9;
+          --wind:#4c9aa3; --sun:#c98157; --price:#8193b3; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;
+         color:var(--fg); background:var(--bg); -webkit-text-size-adjust:100%;
+         padding:16px calc(16px + env(safe-area-inset-right)) 16px calc(16px + env(safe-area-inset-left)); }
+  h1 { margin:0 0 4px; font-size:18px; }
+  h2 { margin:0 0 8px; font-size:14px; color:var(--mut); text-transform:uppercase; letter-spacing:.05em; }
+  h3 { margin:0 0 6px; font-size:13px; color:var(--mut); }
+  .sub { color:var(--mut); margin:0 0 14px; font-size:12px; }
+  .card { background:var(--tbg); border:1px solid var(--bd); border-radius:8px; padding:12px; margin-bottom:14px; }
+  .card > summary { cursor:pointer; }
+  .card > .body { padding-top:8px; }
+  .hint { color:var(--mut); font-size:12px; }
+  code { color:var(--link); }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:5px 6px; border-bottom:1px solid var(--bd); font-variant-numeric:tabular-nums; }
+  th { color:var(--mut); font-weight:500; font-size:12px; position:sticky; top:0; background:var(--tbg); z-index:2; box-shadow:inset 0 -1px 0 var(--bd); }
+  /* dvh nach vh als Ueberschreibung: Safaris ein-/ausfahrende Toolbar aendert
+     vh mitten im Scrollen, die Tabelle sprang dabei in der Hoehe. */
+  .tscroll { max-height:60vh; max-height:60dvh; overflow:auto; }
+  #probeResult { table-layout:fixed; width:max-content; min-width:100%; }
+  #probeResult td { white-space:normal; overflow-wrap:anywhere; vertical-align:top; }
+  #probeResult th { user-select:none; }
+  #probeResult td.c-name   { color:var(--link); font-size:12px; }
+  #probeResult td.c-interp { color:var(--acc);  font-size:12px; }
+  #probeResult th .grip { position:absolute; top:0; right:0; width:8px; height:100%;
+                          cursor:col-resize; }
+  #probeResult th .grip:hover { background:var(--acc); opacity:.6; }
+  button { background:var(--btn); color:var(--fg); border:1px solid var(--bdi); border-radius:5px;
+           padding:5px 12px; cursor:pointer; font-size:12px; }
+  button:hover { border-color:var(--fg); }
+  button:focus-visible, input:focus-visible, select:focus-visible,
+  nav.tabs button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+  button.primary { background:var(--acc); color:var(--accfg); border-color:var(--acc); font-weight:600; }
+  input { background:var(--inp); color:var(--fg); border:1px solid var(--bdi); border-radius:5px;
+          padding:4px 8px; font-size:13px; font-variant-numeric:tabular-nums; }
+  /* Der Wert-Eingang wird im Modus "aus" deaktiviert. Die Browser-Vorgabe fuer
+   * :disabled ist ausgegraut auf hell gedacht und verschwindet hier fast -- also
+   * selbst abtoenen, aber lesbar lassen. */
+  input:disabled, select:disabled { background:var(--dis); color:var(--mut);
+                                    border-color:var(--bd); cursor:not-allowed; }
+  .formrow { display:flex; gap:12px; align-items:center; margin-bottom:8px; flex-wrap:wrap; }
+  .formrow label { color:var(--mut); font-size:12px; }
+  .num-s { width:80px; } .num-m { width:90px; } .num-l { width:100px; }
+/* ---- Zaehler-Tab ----
+ * Tabellenregeln sind bewusst auf #tab-meter beschraenkt: das Register-Tab
+ * darueber will linksbuendige Zellen und seinen eigenen sticky-Header. */
+  #tab-meter th, #tab-meter td { text-align:right; padding:6px 8px; }
+  #tab-meter th:first-child, #tab-meter td:first-child { text-align:left; }
+  #tab-meter thead tr.grp th { text-align:center; color:var(--fg); font-size:11px;
+                               text-transform:uppercase; letter-spacing:.04em; }
+  #tab-meter tbody tr.sum td { font-weight:600; border-top:1px solid var(--bd); }
+  #tab-meter td.big { font-size:15px; }
+  #tab-meter input[type=number] { width:110px; text-align:right; }
+  /* Zellklassen statt Inline-Styles: Inline-Styles schlagen jede Media Query. */
+  #tab-meter td.c-mode, #tab-meter td.c-eff { text-align:left; }
+  #tab-meter td.c-mode select { width:100%; }
+  #tab-meter td.c-pw { text-align:left; padding-left:18px; }
+  /* Name/IP/Typ/Rolle sind Text -- linksbuendig wie ihre Kopfzellen. */
+  #devBody > tr > td:nth-child(-n+2) { text-align:left; }
+  .pos { color:var(--warn); }   /* Bezug        */
+  .neg { color:var(--acc); }    /* Einspeisung  */
+  .man { color:var(--man); }    /* manipuliert  */
+  .pill { display:inline-block; padding:2px 8px; border-radius:10px; font-size:11px;
+          border:1px solid var(--bd); color:var(--mut); margin-right:6px; }
+  .pill.ok  { color:var(--acc);  border-color:var(--acc); }
+  .pill.bad { color:var(--err);  border-color:var(--err); }
+  .pill.hot { color:var(--warn); border-color:var(--warn); }
+  button.danger { background:transparent; color:var(--err); border-color:var(--err); }
+  select { background:var(--inp); color:var(--fg); border:1px solid var(--bdi); border-radius:5px;
+           padding:4px 8px; font-size:13px; }
+  .warn { border-left:3px solid var(--warn); background:var(--warnbg); color:var(--warnfg);
+          padding:10px 12px; border-radius:0 6px 6px 0; font-size:12px; margin:0 0 14px; }
+  .warn b { color:var(--warn); }
+  .sw { display:flex; align-items:center; gap:8px; }
+
+/* ---- Deye-Live: Kacheln fuer die Werte, die der Wechselrichter selbst misst.
+ * auto-fit statt fester Spaltenzahl, damit die Reihe auf dem Handy umbricht
+ * statt zu schrumpfen. .stale dimmt eine Gruppe, deren Registerblock in der
+ * letzten Runde nicht geantwortet hat -- die Zahlen stehen dann noch da, sind
+ * aber sichtbar von gestern. */
+  th .m { display:none; }
+  .mobonly { display:none; }
+  #manipFold > summary { list-style:none; cursor:default; }
+  #manipFold > summary::-webkit-details-marker { display:none; }
+  #manipFold > summary h2 { display:inline; }
+  .tiles { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); }
+  .tile { border:1px solid var(--bd); border-radius:6px; padding:8px 10px; background:var(--bg); }
+  .tile .lbl  { color:var(--mut); font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
+  .tile .val  { font-size:20px; font-variant-numeric:tabular-nums; margin-top:2px; }
+  .tile .foot { color:var(--mut); font-size:11px; margin-top:2px; min-height:1.25em; }
+  .tile .mini { margin-top:6px; font-size:11px; padding:2px 8px; }
+  .stale { opacity:.45; }
+  /* Breite Tabellen (bis zu zehn Spalten) passen auf kein Handy. Statt zu
+   * quetschen scrollt jede in sich -- die Seite selbst bleibt an der
+   * Bildschirmbreite. Betrifft alle mehrspaltigen Tabellen im Zaehler-Tab
+   * (Phasenuebersicht, Phasenmanipulation, Geraeteliste, Deye je Phase);
+   * anders als beim Register-Tab wird hier bewusst NICHT auf Karten
+   * umgebaut -- die Werte gehoeren spaltenweise zusammen und sollen als
+   * Tabelle vergleichbar bleiben, nicht als Fliesstext auseinanderfallen. */
+  .xscroll { overflow-x:auto; }
+  .xscroll > table { min-width:640px; }
+
+/* ---- hub chrome: header + tab bar ---- */
+  header.hub { display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; margin:0 0 12px; }
+  header.hub h1 { margin:0; }
+  header.hub .spacer { flex:1; }
+  header.hub a.ext { color:var(--link); text-decoration:none; font-size:12px; }
+  /* Die Laufzeit zaehlt zwischen zwei Abgleichen lokal weiter. Solange das
+     Geraet antwortet, ist das die Wahrheit; antwortet es nicht mehr, ist die
+     Zahl geraten -- und dann muss sie das auch sagen (.stale). */
+  .upt { font-variant-numeric:tabular-nums; }
+  .upt.stale { color:var(--warn); }
+  .upt.restarted { color:var(--err); font-weight:600; }
+  header.hub a.ext:hover { text-decoration:underline; }
+  .theme { display:inline-flex; border:1px solid var(--bdi); border-radius:6px; overflow:hidden; }
+  .theme button { border:none; border-radius:0; padding:4px 10px; font-size:12px; background:transparent; color:var(--mut); }
+  .theme button + button { border-left:1px solid var(--bdi); }
+  .theme button.on { background:var(--btn); color:var(--fg); font-weight:600; }
+  nav.tabs { display:flex; gap:6px; border-bottom:1px solid var(--bd); margin:0 0 16px; flex-wrap:wrap; }
+  nav.tabs button { background:transparent; border:1px solid transparent; border-bottom:none;
+                    border-radius:6px 6px 0 0; padding:8px 16px; color:var(--mut); font-size:13px;
+                    margin-bottom:-1px; }
+  nav.tabs button:hover { color:var(--fg); }
+  /* Der aktive Tab hebt sich sonst nur durch #171a21 gegen #0f1115 ab -- das
+   * sind 1.2:1 und damit praktisch nichts. Sichtbarer Rand + Akzentkante oben. */
+  nav.tabs button.on { color:var(--fg); background:var(--tbg); border-color:var(--bdi);
+                       border-top:2px solid var(--acc);
+                       border-bottom:1px solid var(--tbg); font-weight:600; }
+  section.tab[hidden] { display:none; }
+  .card[hidden] { display:none !important; }   /* Unterkarten im Modbus-TCP-Reiter */
+  section.tab > .lead { color:var(--mut); margin:0 0 14px; font-size:12px; }
+
+/* ---- system / update tab ---- */
+  .kv { display:flex; justify-content:space-between; font-size:13px; padding:3px 0;
+        border-bottom:1px solid var(--bd); }
+  .kv:last-child { border-bottom:none; }
+  .kv span { color:var(--mut); }
+  .kv b { font-variant-numeric:tabular-nums; }
+  .bar { height:8px; background:var(--btn); border-radius:5px; overflow:hidden; margin:8px 0; display:none; }
+  .bar > div { height:100%; width:0; background:var(--acc); transition:width .15s; }
+  input[type=file] { width:100%; font-size:13px; margin:6px 0; color:var(--fg);
+                     background:var(--inp); border:1px solid var(--bdi);
+                     border-radius:5px; padding:6px 8px; }
+  #sysStatus { font-size:12px; color:var(--mut); min-height:1.2em; white-space:pre-wrap; }
+
+/* ---- Wirkungsgrad nach Leistung ----
+ * Zwei Reihen, Entladen (--s1) und Laden (--s2), als Kategorie-Farben gegen
+ * beide Flaechen geprueft (CVD und Kontrast). Text traegt nie die
+ * Reihenfarbe; die Zuordnung leisten Legende und Beschriftung am Linienende. */
+  .cv-legend { display:flex; gap:6px 16px; flex-wrap:wrap; font-size:12px; color:var(--mut); margin:0 0 6px; }
+  .cv-key { display:inline-flex; align-items:center; gap:6px; }
+  .cv-key i { display:inline-block; width:16px; height:2px; border-radius:1px; }
+  .cv-key i.ring { width:10px; height:10px; border-radius:50%; border:2px solid var(--mut); }
+  .cv-key i.dash { background:repeating-linear-gradient(90deg, var(--mut) 0 4px, transparent 4px 7px); }
+  .cv-chart { position:relative; touch-action:pan-y; }
+  .cv-chart svg { display:block; width:100%; overflow:visible; }
+  .cv-chart text { fill:var(--mut); font-size:11px; font-variant-numeric:tabular-nums; }
+  .cv-chart text.lab { fill:var(--fg); font-size:12px; }
+  .cv-tip { position:absolute; pointer-events:none; background:var(--tbg); border:1px solid var(--bdi);
+            border-radius:6px; padding:6px 8px; font-size:12px; color:var(--fg); white-space:nowrap;
+            box-shadow:0 2px 8px rgba(0,0,0,.18); display:none; z-index:5; line-height:1.4; }
+  .cv-tip .k { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+  .cv-tip .m { color:var(--mut); }
+  #cvSummary { font-size:13px; margin:0 0 10px; }
+  #cvSummary b { font-variant-numeric:tabular-nums; }
+  .cv-empty { color:var(--mut); font-size:12px; padding:28px 0; text-align:center; }
+  #cvTable td, #cvTable th, #swTable td, #swTable th { white-space:nowrap; }
+  #tab-meter #swForm input[type=number] { width:80px; }
+  #tab-meter #swTable td:nth-child(2), #tab-meter #swTable th:nth-child(2) { text-align:left; }
+  .prog { height:6px; background:var(--btn); border-radius:3px; overflow:hidden; margin:8px 0; }
+  .prog > div { height:100%; background:var(--acc); width:0; transition:width .4s; }
+  tr.cur td { background:var(--acc-soft); }
+  /* Einklappbare Karten: zu beim Laden der Seite, die Kopfzeile sagt im
+   * zugeklappten Zustand, was drin steht (Bestwert bzw. Stand des Durchlaufs). */
+  details.fold > summary { list-style:none; cursor:pointer; display:flex; align-items:baseline;
+                           gap:4px 12px; flex-wrap:wrap; }
+  details.fold > summary::-webkit-details-marker { display:none; }
+  details.fold > summary h2 { margin:0; }
+  details.fold > summary h2::after { content:" \25B8"; }
+  details.fold[open] > summary h2::after { content:" \25BE"; }
+  details.fold[open] > summary { margin-bottom:8px; }
+  details.fold[open] > summary .hint { display:none; }
+
+/* ---- Abschnitte sortieren ----
+ * Griff oben rechts in jeder Karte des Zaehler-Tabs; ziehen mit Maus oder
+ * Finger (Pointer-Events -- natives Drag&Drop kennt das iPhone nicht),
+ * Pfeiltasten auf dem fokussierten Griff. Die Reihenfolge liegt im Browser. */
+  .card[data-sec] { position:relative; padding-right:40px; }
+  /* Karten ohne <details>: Klick auf die Ueberschrift klappt sie ein */
+  .card.foldable > h2 { cursor:pointer; }
+  .card.foldable > h2::after { content:" \25BE"; }
+  .card.foldable.folded > h2::after { content:" \25B8"; }
+  .card.folded > :not(h2):not(.sec-grip) { display:none !important; }
+  .card.folded > h2 { margin-bottom:0; }
+  .sec-grip { position:absolute; top:6px; right:6px; width:28px; height:28px; padding:0;
+              display:flex; align-items:center; justify-content:center; background:transparent;
+              border:1px solid transparent; border-radius:5px; color:var(--mut);
+              cursor:grab; touch-action:none; }
+  .sec-grip:hover { border-color:var(--bdi); color:var(--fg); }
+  .sec-grip svg { width:14px; height:14px; fill:currentColor; }
+  .card[data-sec].dragging { opacity:.85; box-shadow:0 6px 20px rgba(0,0,0,.25);
+                                 border-color:var(--acc); z-index:10; }
+  .card[data-sec].dragging .sec-grip { cursor:grabbing; color:var(--acc); }
+  body.sorting { user-select:none; -webkit-user-select:none; }
+  .secbar { margin:4px 0 14px; display:flex; gap:6px 8px; flex-wrap:wrap; justify-content:flex-end;
+            align-items:center; }
+  .secbar button { font-size:11px; color:var(--mut); }
+  tr.skip td { color:var(--mut); }
+
+/* ---- Energie-Tab ----
+ * Diagramme nutzen die Bausteine der Wirkungsgradkurve (.cv-chart, .cv-tip,
+ * .cv-legend). Farben: Laden --s1, Halten --s2, Normal neutral (--bdi);
+ * PV-Felder --s3..--s6, dann --s1/--s2. Text traegt nie die Reihenfarbe. */
+  .seg { display:inline-flex; border:1px solid var(--bdi); border-radius:6px; overflow:hidden; }
+  .seg button { border:none; border-radius:0; background:transparent; color:var(--mut); padding:5px 12px; }
+  .seg button + button { border-left:1px solid var(--bdi); }
+  .seg button.on { background:var(--acc); color:var(--accfg); font-weight:600; }
+  .cv-key i.sq { width:10px; height:10px; border-radius:2px; }
+  .cv-tip .lk { display:inline-block; width:10px; height:2px; border-radius:1px; margin-right:6px; vertical-align:middle; }
+  .cv-tip .sk { display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:6px; }
+  .cv-tip b { font-variant-numeric:tabular-nums; }
+  .em-wide { grid-column:1 / -1; }
+  #emTNow .val { display:flex; align-items:center; gap:8px; }
+  #emTNow .foot { font-size:12px; color:var(--fg); }
+  .em-dot { display:inline-block; width:12px; height:12px; border-radius:50%; flex:none; }
+  #tab-em h3 { margin:16px 0 8px; }
+  #tab-em details.fold > h3:first-of-type { margin-top:4px; }
+  .em-grid { display:grid; gap:8px 12px; grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); margin:0 0 10px; }
+  /* space-between: bricht eine Beschriftung um ("Einspeiseverguetung [ct/kWh]"),
+     bleiben die Eingabefelder der Reihe trotzdem auf einer Linie */
+  .em-grid label { display:flex; flex-direction:column; justify-content:space-between; gap:3px; color:var(--mut); font-size:12px; min-width:0; }
+  .em-grid input, .em-grid select { width:100%; min-width:0; }
+  .em-span2 { grid-column:span 2; }
+  .em-inl { display:flex; gap:6px; }
+  .em-inl input { flex:1 1 auto; }
+  .em-geo { display:flex; flex-direction:column; gap:4px; margin:0 0 10px; align-items:flex-start; }
+  .em-geo button { text-align:left; }
+  .em-plane { border:1px solid var(--bd); border-radius:6px; padding:8px 10px; margin:0 0 8px; background:var(--bg); }
+  .em-plane .hd { display:flex; align-items:center; gap:8px; margin:0 0 6px; font-weight:600; }
+  .em-plane .hd .spacer { flex:1; }
+  .em-plane .em-grid { margin:0; }
+  /* PV-Felder: "Ausrichtung" traegt Knoepfe unter dem Feld -- dort stehen die
+     Eingabefelder oben unter der Beschriftung, nicht unten buendig */
+  .em-plane .em-grid label { justify-content:flex-start; }
+  .em-az { display:flex; gap:4px; margin-top:3px; }
+  .em-az button { flex:1 1 0; padding:3px 4px; font-size:11px; }
+  #emPvTbl td, #emPvTbl th, #emTestOut td, #emTestOut th { white-space:nowrap; }
+  #emPvTbl td:nth-child(n+2), #emPvTbl th:nth-child(n+2),
+  #emTestOut td:nth-child(n+2), #emTestOut th:nth-child(n+2) { text-align:right; }
+  #emPvTbl tr.sum td { font-weight:600; }
+  #emTestOut table { margin:4px 0 10px; }
+  #emFrKv { max-width:720px; }
+  /* Akkus sperren: Name und Zustand in festen Spalten, damit beide Zeilen fluchten */
+  /* Akku-Felder: kompakte Kacheln -- Zustand oben (Batteriesymbol rechts),
+     darunter Sperre, Zwangsbetrieb, (BYD) Ladegrenze mit kleinen Bedienelementen */
+  /* Kachelraster im Status: ein Platz (.em-slot) = eine Spalte, die Akkus zwei.
+     Eine Zeile ist so hoch wie ihr hoechster Platz; ein Stapel aus zwei kleinen
+     Kacheln teilt sich diese Hoehe, steht er neben einem Akku, ist er also genau
+     so hoch wie der. */
+  .em-grid { display:grid; gap:10px; margin:10px 0 0; align-items:stretch; position:relative;
+             grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); }
+  .em-slot { display:flex; flex-direction:column; gap:10px; min-width:0; position:relative; }
+  .em-slot.em-big { grid-column:span 2; }
+  .em-slot > .tile { flex:1 1 auto; }
+  .em-slot:not(:has(> .tile:not([hidden]))) { display:none; }
+  .em-grid .tile { position:relative; }
+  .em-grid .tile .lbl, .em-grid .tile .bt-head .lbl { cursor:grab; touch-action:none; user-select:none; -webkit-user-select:none; }
+  .em-grid .tile .lbl::after { content:"\283F"; margin-left:6px; opacity:0; transition:opacity .15s; letter-spacing:0; }
+  .em-grid .tile:hover .lbl::after { opacity:.55; }
+  .em-grid .tile.em-src-drag { opacity:.3; }
+  .em-ghost { position:fixed; z-index:50; pointer-events:none; margin:0; box-shadow:0 10px 28px rgba(0,0,0,.28);
+              opacity:.95; cursor:grabbing; transform:rotate(-1deg); }
+  body.em-dragging, body.em-dragging * { cursor:grabbing !important; user-select:none; -webkit-user-select:none; }
+  /* Einrast-Anzeige: Balken zwischen zwei Plaetzen oder halbe Kachel beim Stapeln */
+  .em-drop { position:absolute; z-index:40; pointer-events:none; border-radius:6px;
+             transition:left .08s, top .08s, width .08s, height .08s; }
+  .em-drop.bar  { background:var(--acc); width:4px; }
+  .em-drop.half { border:2px dashed var(--acc); background:color-mix(in srgb, var(--acc) 14%, transparent); }
+  .em-gridbar { margin:8px 0 0; display:flex; gap:6px 8px; flex-wrap:wrap; justify-content:flex-end; align-items:center; }
+  .em-gridbar button { font-size:11px; color:var(--mut); }
+  .em-gridbar .hint { margin-right:auto; }
+  .em-gridbar[hidden] { display:none; }
+  .em-battile .bt-head { position:relative; padding-right:36px; min-height:60px; }
+  .em-battile .bt-head svg.em-bat { position:absolute; right:0; top:0; height:60px; width:auto; aspect-ratio:40 / 96; display:block; }
+  .em-battile .bt-head svg.em-bat text { font-size:17px; }
+  .em-battile input, .em-battile select, .em-battile button { font-size:12px; height:26px; min-height:0; padding:2px 6px; }
+  .em-battile button { padding:2px 9px; }
+  .bt-sec { border-top:1px solid var(--bd); margin-top:6px; padding-top:5px; }
+  .bt-sec h4 { display:flex; justify-content:space-between; align-items:baseline; gap:10px; margin:0 0 4px; font-size:10px;
+               font-weight:400; color:var(--mut); text-transform:uppercase; letter-spacing:.04em; }
+  .bt-sec h4 b { text-transform:none; letter-spacing:0; font-size:12px; color:var(--fg); text-align:right; }
+  .bt-lock { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:5px; }
+  .bt-force { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:5px; }
+  .bt-force > select, .bt-force > label:nth-of-type(1) { grid-column:span 2; }
+  .bt-force label { position:relative; display:block; min-width:0; }
+  .bt-force label input { width:100%; padding-right:30px; }
+  .bt-force label i { position:absolute; right:7px; top:50%; transform:translateY(-50%); font-style:normal; font-size:11px;
+                      color:var(--mut); pointer-events:none; }
+  .bt-force input::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
+  .bt-force input { -moz-appearance:textfield; appearance:textfield; }
+  .bt-force select, .bt-lock select, .bt-cap select { width:100%; min-width:0; }
+  .em-force-state { margin:4px 0 0; font-size:11px; }
+  /* Laden unter Preis: drei Felder, zwei Knoepfe in einer Zeile */
+  .bt-force.bt-thr { grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) minmax(0,.9fr) auto auto; }
+  .bt-force.bt-thr > label:nth-of-type(1) { grid-column:auto; }
+  .bt-force.bt-thr label input { padding-right:22px; }
+  .bt-force.bt-thr label i { right:5px; }
+  .bt-sec .em-lock-msg { font-size:11px; }
+  .bt-sec .em-lock-msg:empty { display:none; }
+  /* Ladegrenze: Titel und Auswahl in einer Zeile */
+  .em-cap { display:grid; grid-template-columns:auto minmax(0,1fr); gap:0 10px; align-items:center; }
+  .em-cap h4 { margin:0; flex-direction:column; gap:0; }
+  .em-cap .em-lock-msg { grid-column:1 / -1; }
+  /* Datenquellen: Zustand mit Zeichen und Wort, nicht nur Farbe */
+  .em-src { margin:10px 0 0; }
+  .em-src > summary { cursor:pointer; font-size:13px; font-weight:600; }
+  .em-src-t { width:100%; border-collapse:collapse; font-size:13px; margin-top:6px; }
+  .em-src-t th { text-align:left; font-weight:500; color:var(--mut); padding:4px 8px 4px 0; border-bottom:1px solid var(--bd); }
+  .em-src-t td { padding:5px 8px 5px 0; border-bottom:1px solid var(--bd); vertical-align:top; }
+  .em-src-t .host { display:block; color:var(--mut); font-size:12px; }
+  .em-src-t .err { display:block; color:var(--err); font-size:12px; }
+  .src-ok { color:var(--acc); font-weight:600; }
+  .src-bad { color:var(--err); font-weight:600; }
+  .src-wait { color:var(--warn); font-weight:600; }
+  .src-off { color:var(--mut); }
+  @media (max-width:640px) { .em-src-t .host { display:none; } }
+  .em-bat text { font-size:15px; font-weight:600; fill:var(--fg); }
+  .gc-head { margin:28px 0 4px; font-size:18px; }
+  #gcWrap button.mini { font-size:12px; padding:3px 10px; }
+  #gcWrap tr.off > td { color:var(--mut); }
+  #gcWrap td input[type=number] { text-align:right; }
+  .cfg-save { position:sticky; bottom:0; z-index:5; display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px;
+              padding:12px 0; background:var(--bg); border-top:1px solid var(--bd); }
+  .em-prob { margin:10px 0 0; padding:8px 12px; border-radius:8px; background:var(--warnbg); color:var(--warnfg); font-size:13px; }
+  .em-bc-t { width:100%; border-collapse:collapse; font-size:13px; }
+  .em-bc-t th, .em-bc-t td { text-align:right; padding:4px 8px; white-space:nowrap; }
+  .em-bc-t th:first-child, .em-bc-t td:first-child { text-align:left; }
+  .em-bc-t th { color:var(--mut); font-weight:400; }
+  /* Werte mit Schieberegler: Wert rechtsbuendig, Regler daneben */
+  #emFrKv .kv.sl { align-items:center; gap:12px; }
+  #emFrKv .kv.sl b { margin-left:auto; text-align:right; }
+  /* Eigene Schieberegler statt der Browserform: der Knopf laeuft bis buendig an
+   * die Enden der Spur, die Fuellung endet genau unter seiner Mitte (--p = 0..1,
+   * vom Skript gesetzt). */
+  #emFrKv .kv.sl input[type=range] {
+    --th:20px; --tk:6px; --p:0;
+    flex:0 0 200px; width:200px; height:var(--th); margin:0; padding:0;
+    -webkit-appearance:none; appearance:none; background:transparent; cursor:pointer;
+    border:0; border-radius:0; box-shadow:none; min-height:0;   /* nicht die Form der Textfelder */
+  }
+  #emFrKv .kv.sl input[type=range]:disabled { opacity:.45; cursor:not-allowed; background:transparent; }
+  #emFrKv .kv.sl input[type=range]::-webkit-slider-runnable-track {
+    height:var(--tk); border-radius:calc(var(--tk) / 2);
+    background:linear-gradient(var(--s1), var(--s1)) 0 / calc(var(--th) / 2 + var(--p) * (100% - var(--th))) 100% no-repeat,
+               var(--bd);
+  }
+  #emFrKv .kv.sl input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance:none; appearance:none;
+    width:var(--th); height:var(--th); border-radius:50%;
+    margin-top:calc((var(--tk) - var(--th)) / 2);
+    background:var(--tbg); border:2px solid var(--s1); box-sizing:border-box;
+    box-shadow:0 1px 3px rgba(0,0,0,.25);
+  }
+  #emFrKv .kv.sl input[type=range]::-moz-range-track { height:var(--tk); border-radius:calc(var(--tk) / 2); background:var(--bd); }
+  #emFrKv .kv.sl input[type=range]::-moz-range-progress { height:var(--tk); border-radius:calc(var(--tk) / 2); background:var(--s1); }
+  #emFrKv .kv.sl input[type=range]::-moz-range-thumb {
+    width:var(--th); height:var(--th); border-radius:50%; box-sizing:border-box;
+    background:var(--tbg); border:2px solid var(--s1); box-shadow:0 1px 3px rgba(0,0,0,.25);
+  }
+  #emFrKv .kv.sl input[type=range]:focus-visible { outline:none; }
+  #emFrKv .kv.sl input[type=range]:focus-visible::-webkit-slider-thumb { box-shadow:0 0 0 3px var(--acc-soft); }
+  @media (max-width:640px) { #emFrKv .kv.sl input[type=range] { flex:1 1 100%; width:100%; } }
+  .em-ctl { margin:0 0 6px; }
+  .em-sp { flex:1; }
+  .em-leg { margin:6px 0 0; }
+  .cv-chart text.em-pl { fill:#fff; font-size:12px; font-weight:700; }
+  .cv-tip .em-tt { width:auto; margin:2px 0 0; }
+  .cv-tip .em-tt td, .cv-tip .em-tt th { padding:0 0 0 10px; border:0; text-align:right; font-size:12px;
+                                         position:static; background:none; box-shadow:none; }
+  .cv-tip .em-tt td:first-child { padding-left:0; color:var(--mut); }
+  .cv-tip .em-tt td:last-child { text-align:left; }
+  .cv-tip .em-tt th { color:var(--mut); font-weight:400; }
+  #tab-em button:disabled { opacity:.45; cursor:not-allowed; }
+  #tab-em button:disabled:hover { border-color:var(--bdi); }
+
+/* ---- iPhone / schmale Schirme ---------------------------------------
+ * Ein Breakpoint. Der Zaehler-Tab bleibt bewusst unangetastet: seine
+ * mehrspaltigen Tabellen scrollen per .xscroll in sich, das ist oben schon
+ * so entschieden worden. Hier geht es um alles andere. */
+  @media (max-width:640px) {
+    /* Erklaerungen gehoeren auf den Schreibtisch, nicht aufs Telefon */
+    .nomob { display:none !important; }
+    .mobonly { display:inline !important; }
+
+    /* Energie: die drei Abruf-Knoepfe gleich breit, mit kurzer Aufschrift */
+    #emRefRow { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px; }
+    #emRefRow button { font-size:0; padding:6px 4px; }
+    #emRefRow button::after { content:attr(data-short); font-size:14px; }
+    #emRefRow .hint { grid-column:1 / -1; }
+
+    /* Akku-Felder untereinander; Eingaben bleiben bei 16 px (iOS zoomt sonst) */
+    .em-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+    .em-slot { gap:6px; }
+    .em-gridbar:not([hidden]) { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px; }
+    .em-gridbar .hint { grid-column:1 / -1; margin:0; }
+    .em-gridbar .hint:empty { display:none; }
+    .em-gridbar button { font-size:11px; padding:6px 4px; min-height:40px; }
+    .em-battile input, .em-battile select { font-size:16px; height:34px; }
+    .em-battile button { font-size:14px; height:34px; padding:2px 8px; }
+
+    /* Zaehler: die Knoepfe zur Reihenfolge untereinander, volle Breite */
+    /* drei kleine Knoepfe nebeneinander -- die Leiste steht in jedem Reiter */
+    .secbar { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:6px; }
+    .secbar .sec-msg { grid-column:1 / -1; }
+    .secbar .sec-msg:empty { display:none; }
+    .secbar button { font-size:11px; padding:6px 4px; min-height:40px; }
+
+    body { padding-left:calc(12px + env(safe-area-inset-left));
+           padding-right:calc(12px + env(safe-area-inset-right)); }
+
+    /* iOS Safari zoomt beim Fokus ungefragt in die Seite, sobald ein
+       Bedienfeld kleiner als 16px rendert. Deshalb hier exakt 16px. */
+    input, select, button { font-size:16px; }
+    input[type=file] { font-size:16px; }   /* eigener Selektor oben, sonst bleibt es bei 13px */
+    button { min-height:44px; padding:8px 14px; }
+    input, select { min-height:40px; }
+
+    /* System-Tab: lange Werte ("123 kB (Minimum seit Start: 98 kB)") brechen
+       rechtsbuendig um, statt die Zeile zu sprengen. */
+    .kv { flex-wrap:wrap; gap:0 8px; }
+    .kv b { margin-left:auto; text-align:right; overflow-wrap:anywhere; }
+
+    header.hub { gap:8px 12px; }
+    header.hub a.ext { padding:8px 0; }               /* Fingerziel statt 12-px-Textzeile */
+    .theme button { min-height:40px; padding:6px 12px; font-size:13px; }
+    .pill { font-size:12px; }
+    .tile .foot { font-size:12px; }
+
+    /* Drei Tabs nebeneinander statt umgebrochen, dabei fingergerecht hoch.
+       flex-basis 0 + nowrap: bei 375 px teilen sie sich die Breite, statt
+       dass der dritte in eine zweite Zeile faellt. */
+    nav.tabs { gap:4px; flex-wrap:nowrap; }
+    nav.tabs button { flex:1 1 0; min-width:0; padding:10px 4px; font-size:12px; min-height:44px;
+                      white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    nav.tabs button.on { font-size:12px; }
+    /* Fuenf Tabs: die langen Titel passen bei 375 px nicht mehr nebeneinander,
+       dort stehen die Kurztitel aus data-short. */
+    nav.tabs button, nav.tabs button.on { font-size:0; }
+    nav.tabs button::after { content:attr(data-short); font-size:12px; }
+    /* Fronius-Tab: am Telefon nur die Zahlen, keine Phasen/IP-Zeile. */
+    #tab-frm .tile .foot { display:none; }
+
+    .card { padding:10px; }
+    .formrow { gap:8px; }
+    /* Nur direkte Kinder: das Label neben der Checkbox in .sw ist ein eigener
+       Flex-Container und darf nicht auf 100 % gezwungen werden. */
+    .formrow > label, .formrow > .hint { flex:0 0 100%; }
+    .num { flex:1 1 6.5em; width:auto; min-width:0; }
+
+    /* Kein Scroll-Container im Scroll-Container: verschachteltes Wischen ist
+       unter iOS kaum treffsicher. Die Seite scrollt selbst. */
+    .tscroll { max-height:none; overflow:visible; }
+
+    #probeResult { width:100%; table-layout:auto; }
+    #probeResult thead { display:none; }
+    #probeResult th .grip { display:none; }   /* 8px sind per Finger nicht greifbar */
+
+    /* Registerzeilen werden Karten. Strikt Direktkind-Selektoren: die Spalte
+       "Interpretation" enthaelt bei bekannten Registern eine eigene <table>
+       in einem <details>, die hier nicht mit aufgebrochen werden darf. */
+    #probeResult > tbody,
+    #probeResult > tbody > tr,
+    #probeResult > tbody > tr > td { display:block; }
+    #probeResult > tbody > tr { border:1px solid var(--bd); border-radius:8px;
+                                padding:8px 10px; margin-bottom:8px; }
+    #probeResult > tbody > tr > td { border-bottom:0; padding:0; }
+    #probeResult > tbody > tr > td:nth-child(-n+4) { display:inline-block; margin-right:10px; }
+    #probeResult > tbody > tr > td:nth-child(4)::before { content:'/ '; color:var(--mut); }
+    #probeResult > tbody > tr > td:nth-child(n+5) { margin-top:4px; }
+    #probeResult > tbody > tr > td:empty { display:none; }  /* unbekannte Register: keine Leerzeilen */
+
+    /* Bedeutung/Interpretation sind am Handy der Fliesstext der Karte. */
+    #probeResult td.c-name, #probeResult td.c-interp { font-size:13px; }
+
+    /* ---- Zaehler-Tab: Tabellenzeilen werden Karten ----
+     * Seitliches Scrollen hat sich am Telefon nicht bewaehrt: genau die
+     * Spalten, um die es geht (an den Deye gesendet, Phasenleistung je
+     * Geraet, Wert der Manipulation), lagen ausserhalb des Bildes. Jede
+     * Zeile ist jetzt eine Karte, die erste Zelle ihr Titel, die uebrigen
+     * Zellen ein Raster aus Label (data-l, vom JS gesetzt) und Wert. */
+    #tab-meter .xscroll { overflow:visible; }
+    #tab-meter .xscroll > table { min-width:0; display:block; }
+    #tab-meter .xscroll thead { display:none; }
+    #tab-meter .xscroll tbody { display:block; }
+    #tab-meter .xscroll tbody > tr {
+      display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 12px;
+      border:1px solid var(--bd); border-radius:8px; padding:8px 10px; margin-bottom:8px;
+      background:var(--tbg); }
+    #tab-meter .xscroll tbody > tr.sum { background:var(--acc-soft); }
+    #tab-meter .xscroll tbody > tr > td {
+      display:block; border:0; padding:0; text-align:left; font-size:14px; min-width:0; }
+    #tab-meter .xscroll tbody > tr > td:first-child {
+      grid-column:1 / -1; font-size:14px; font-weight:600;
+      border-bottom:1px solid var(--bd); padding-bottom:4px; }
+    #tab-meter .xscroll td[data-l]::before {
+      content:attr(data-l); display:block; color:var(--mut); font-size:11px;
+      text-transform:uppercase; letter-spacing:.04em; margin-bottom:1px; }
+    #tab-meter .xscroll td:empty { display:none; }
+    #tab-meter .xscroll td.big { font-size:18px; }
+
+    /* Phasenuebersicht: gemessen und gesendet nebeneinander ganz oben, der
+       Rest darunter. Reihenfolge ueber order, das Markup bleibt Tabellenlogik. */
+    #phaseBody > tr > td:nth-child(4) { order:1; }   /* gemessen [W]  */
+    #phaseBody > tr > td:nth-child(7) { order:2; }   /* an Deye [W]   */
+    #phaseBody > tr > td:nth-child(2) { order:3; }   /* U             */
+    #phaseBody > tr > td:nth-child(3) { order:4; }   /* I             */
+    #phaseBody > tr > td:nth-child(8) { order:5; }   /* an Deye [A]   */
+    #phaseBody > tr > td:nth-child(5) { order:6; }   /* Sollwert      */
+    #phaseBody > tr > td:nth-child(6) { order:7; grid-column:1 / -1; }  /* Manipulation */
+
+    /* Manipulation: Auswahl volle Breite, Wert + Einheit in einer Zeile,
+       Wirkung als Fliesstext darunter. */
+    #manipBody > tr > td { grid-column:1 / -1; }
+    #manipBody > tr > td.c-val { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+    #manipBody > tr > td.c-val::before { flex:0 0 100%; }
+    #manipBody > tr > td.c-val input { flex:1 1 8em; width:auto; }
+    #manipBody > tr > td.c-eff { font-size:12px; }
+
+    /* Geraete: Name + Status als Kopfzeile, darunter die IP, dann die drei
+       Phasen nebeneinander, Leistung und Alter zum Schluss. (Typ und Rolle
+       standen frueher mit in der Tabelle; sie sagen nichts, was der Name nicht
+       schon sagt, und sind raus.) */
+    /* Jede Zelle bekommt ihren festen Platz -- die automatische Platzierung
+       schob die Statuspille ueber den Namen und verteilte den Rest je nach
+       Textlaenge anders. Zeile 1: Name + Status. Zeile 2: IP. Zeile 3:
+       L1 L2 L3. Zeile 4: Leistung + Alter. Die IP ist Beiwerk, deshalb kleiner. */
+    #devBody > tr { grid-template-columns:repeat(3,minmax(0,1fr)); }
+    #tab-meter #devBody > tr > td:first-child { grid-column:1 / 3; grid-row:1; }
+    #devBody > tr > td.c-st { grid-column:3; grid-row:1; justify-self:end;
+                              border-bottom:1px solid var(--bd); padding-bottom:4px; align-self:stretch; }
+    #devBody > tr > td:nth-child(2)  { grid-column:1 / -1; grid-row:2; font-size:12px; color:var(--mut); }
+    #devBody > tr > td:nth-child(4)  { grid-column:1; grid-row:3; }
+    #devBody > tr > td:nth-child(5)  { grid-column:2; grid-row:3; }
+    #devBody > tr > td:nth-child(6)  { grid-column:3; grid-row:3; }
+    #devBody > tr > td.c-pw          { grid-column:1 / 3; grid-row:4; padding-left:0; }
+    #devBody > tr > td:nth-child(8)  { grid-column:3;     grid-row:4; }
+    #tab-meter #devBody > tr > td[colspan] { grid-column:1 / -1; grid-row:auto; }
+    /* Summenzeile: die Platzhalter fuer U/I tragen nichts. */
+    #phaseBody > tr.sum > td:nth-child(2), #phaseBody > tr.sum > td:nth-child(3) { display:none; }
+
+    /* Deye je Phase: drei Gruppen zu je drei Werten -> Dreierraster. */
+    #lvPhaseBody > tr { grid-template-columns:repeat(3,minmax(0,1fr)); }
+
+    /* ---- Reduziert am Telefon: nur Leistungen und Batterie ----
+     * Spannung, Strom, Frequenz, Temperatur, IP-Adressen, Alter der Werte
+     * und die Erklaertexte sind Werkbank-Details fuer den grossen Bildschirm.
+     * Am Telefon will man sehen, was erzeugt, verbraucht, gespeichert und
+     * an den Deye gemeldet wird -- sonst nichts. Die Daten bleiben im DOM,
+     * nur ausgeblendet; wer sie braucht, dreht das Telefon nicht, sondern
+     * nimmt den Rechner. */
+    .tile .foot .det { display:none; }
+    #tab-meter p.hint.expl { display:none; }
+    /* Doppelte ID im Selektor mit Absicht: die allgemeine Zellenregel oben
+       (#tab-meter .xscroll tbody > tr > td { display:block }) ist spezifischer
+       als "#phaseBody > tr > td:nth-child()" und wuerde das display:none
+       wieder aufheben. */
+    #tab-meter #phaseBody > tr > td:nth-child(2),              /* U            */
+    #tab-meter #phaseBody > tr > td:nth-child(3),              /* I            */
+    #tab-meter #phaseBody > tr > td:nth-child(8) { display:none; }   /* an Deye [A] */
+    #tab-meter #lvPhaseBody > tr > td:nth-child(3),            /* Netz intern  */
+    #tab-meter #lvPhaseBody > tr > td:nth-child(5),            /* WR U         */
+    #tab-meter #lvPhaseBody > tr > td:nth-child(6) { display:none; } /* WR I     */
+    #tab-meter #devBody > tr > td:nth-child(2),                /* IP           */
+    #tab-meter #devBody > tr > td:nth-child(8) { display:none; }     /* Phasen-Alter */
+    #tab-meter #phaseBody > tr > td:nth-child(6),              /* Manipulation (Pille oben sagt es) */
+    #tab-meter #devBody > tr > td.c-st,                        /* Status -> "weg" am Namen */
+    #tab-meter #lvPhaseBody > tr > td:nth-child(4),            /* Netz gesamt  */
+    #tab-meter #lvPhaseBody > tr > td:nth-child(9) { display:none; } /* Backup   */
+
+    /* ---- Kompakt: die drei Werte-Tabellen sind am Telefon wieder echte
+       Tabellen. Nach der Reduktion bleiben drei bis vier schmale Spalten,
+       die passen bei 390 px nebeneinander -- eine Zeile je Phase oder Geraet
+       statt einer Karte mit acht Zeilen. Nur die Manipulation (Auswahlfelder
+       in voller Breite) bleibt Kartenlayout, und ist eingeklappt. ---- */
+    #tab-meter .xscroll > table.cpt { display:table; width:100%; min-width:0; border-collapse:collapse; }
+    #tab-meter table.cpt thead { display:table-header-group; }
+    #tab-meter table.cpt thead tr.grp { display:none; }
+    #tab-meter table.cpt tbody { display:table-row-group; }
+    #tab-meter table.cpt tbody > tr { display:table-row; border:0; border-radius:0; padding:0; margin:0; background:transparent; }
+    #tab-meter table.cpt tbody > tr.sum { background:var(--acc-soft); }
+    #tab-meter table.cpt tbody > tr > td,
+    #tab-meter table.cpt thead th { display:table-cell; padding:5px 4px; font-size:14px; text-align:right;
+                                    border-bottom:1px solid var(--bd); white-space:normal; }
+    #tab-meter table.cpt thead th { font-size:10px; line-height:1.15; position:static; box-shadow:none;
+                                    vertical-align:bottom; text-transform:uppercase; letter-spacing:.03em; }
+    #tab-meter table.cpt tbody > tr > td:first-child,
+    #tab-meter table.cpt thead th:first-child { text-align:left; font-weight:600; font-size:14px; padding-left:0; }
+    #tab-meter table.cpt tbody > tr > td.c-pw { text-align:left; padding-left:8px; }
+    #tab-meter table.cpt td[data-l]::before { display:none; }
+    #tab-meter table.cpt td.big { font-size:15px; }
+    #tab-meter table.cpt td:empty { display:table-cell; }
+    th .d { display:none; }  th .m { display:inline; }
+    /* Kopfzellen derselben Spalten -- wieder mit doppelter ID, sonst gewinnt
+       "table.cpt thead th { display:table-cell }" und die Koepfe bleiben. */
+    #tab-meter #phaseTbl th:nth-child(2), #tab-meter #phaseTbl th:nth-child(3),
+    #tab-meter #phaseTbl th:nth-child(6), #tab-meter #phaseTbl th:nth-child(8),
+    #tab-meter #devTbl th:nth-child(2), #tab-meter #devTbl th:nth-child(3), #tab-meter #devTbl th:nth-child(8),
+    #tab-meter #lvPhaseTbl th:nth-child(3), #tab-meter #lvPhaseTbl th:nth-child(4),
+    #tab-meter #lvPhaseTbl th:nth-child(5), #tab-meter #lvPhaseTbl th:nth-child(6),
+    #tab-meter #lvPhaseTbl th:nth-child(9) { display:none; }
+    #tab-meter #phaseTbl td:first-child, #tab-meter #lvPhaseTbl td:first-child { white-space:nowrap; }
+    #tab-meter #devBody > tr.off > td:first-child { color:var(--mut); }
+    #tab-meter #devBody > tr.off > td:first-child::after { content:" weg"; color:var(--err); font-weight:400; font-size:11px; }
+
+    /* Weniger Luft: Karten, Kacheln, Kopf. Beiwerk-Zeilen weg. */
+    .card { padding:8px 10px; margin-bottom:8px; }
+    h2 { font-size:12px; margin-bottom:6px; }
+    section.tab > .lead { display:none; }
+    #lvInfo, #pInfo { display:none; }
+    .tiles { gap:6px; }
+    .tile { padding:6px 8px; }
+    .tile .val { font-size:18px; }
+    .tile .mini { min-height:34px; font-size:12px; }
+    #tEff { grid-column:1 / -1; }   /* volle Breite: die Statistikzeilen brechen sonst dreimal um */
+    header.hub { gap:4px 12px; margin-bottom:8px; }
+    header.hub .spacer { display:none; }
+    header.hub a.ext { padding:4px 0; }
+    .theme button { min-height:32px; padding:4px 10px; }
+    /* Wirkungsgrad: am Telefon nur die Kurve und ihr Ergebnissatz, vom
+       Durchlauf nur der Stand. Tabellen, Formular, Knoepfe: Rechner. */
+    #tab-meter #cvFold, #tab-meter #cvFoot, #tab-meter #swForm, #tab-meter #swWarn,
+    #tab-meter #swTblWrap, #tab-meter #swCheck .det, #tab-meter #cvSummary .det { display:none; }
+    .card[data-sec] { padding-right:34px; }
+    /* Ohne min-height:0 erbt der Griff die 44 px aller Knoepfe: hoeher als
+       eine eingeklappte Karte, die Punkte rutschen unter die Titelzeile.
+       32 px hoch, Mitte auf der Titelzeile (Karte 8 px + halbe h2). */
+    .sec-grip { top:2px; right:3px; min-height:0; height:32px; }
+    #manipFold > summary { cursor:pointer; }
+    #manipFold > summary h2 { margin:0; }
+    #manipFold > summary::after { content:" ▸"; color:var(--mut); }
+    #manipFold[open] > summary::after { content:" ▾"; }
+    #manipFold[open] > summary { margin-bottom:8px; }
+
+    /* Energie-Tab: zwei Felder je Zeile, Eingaben fuellen ihre Spalte. Die
+       Betriebsart ueber die volle Breite, damit jeder Knopf ein Fingerziel ist. */
+    #tab-em .em-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    #tab-em .seg { display:flex; flex:1 1 100%; }
+    #tab-em .em-ctl .seg { flex:1 1 auto; }
+    #tab-em .em-ctl .em-sp { display:none; }
+    #tab-em .em-ctl > .hint { flex:0 0 auto; }
+    #tab-em .em-ctl > .hint:empty { display:none; }
+    #tab-em .seg button { flex:1 1 0; min-height:40px; padding:6px 4px; }
+    #tab-em .em-az button { min-height:36px; padding:4px; font-size:13px; }
+    #tab-em .em-inl button { flex:none; }
+    #tab-em .xscroll > table { min-width:0; }
+    #emPvTbl td, #emPvTbl th { padding:5px 4px; white-space:normal; }
+    #emPvTbl th { font-size:11px; line-height:1.2; vertical-align:bottom; }
+    #emTNow .foot { font-size:13px; }
+  }

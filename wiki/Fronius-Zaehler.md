@@ -47,4 +47,23 @@ Am 2026-10-18 vom Rechner aus gegen das Display gespielt: alle 16 verschiedenen 
 | Endpunkt | |
 | --- | --- |
 | `GET /api/frm` | Einstellung und Status: `en`, `unit`, `sn`, `snt`, `port`, `listening`, `fresh`, Anfragen (`req`, `ok`, `ex`, `silent`), `age` (ms seit der letzten Anfrage), `client`, Leistung `p[3]`/`total`, `imp_kwh`, `exp_kwh` |
-| `GET /api/frm/set?en=0\|1&unit=N&sn=Zahl&snt=Text` | einschalten/ausschalten, Unit-ID und Seriennummer setzen; jeder Parameter einzeln. Hinter dem Web-Passwort, wenn eines gesetzt ist |
+| `POST /api/frm/set?en=0\|1&unit=N&sn=Zahl&snt=Text` | einschalten/ausschalten, Unit-ID und Seriennummer setzen; jeder Parameter einzeln, weiterhin in der Adresse. Hinter dem Web-Passwort, wenn eines gesetzt ist. `GET` funktioniert in dieser Version noch, ist aber abgekündigt (siehe [Web-Mirror](Web-Mirror#ändern-nur-noch-mit-post)) |
+
+## BYD-Steuerung: Rücknahme an das richtige Gerät, Bestätigung je Auftrag
+
+Dieser Abschnitt betrifft nicht die Zähler-Emulation, sondern die Steuerung des BYD über den Fronius (Karte „BYD / Fronius“ im Energie-Reiter).
+
+**Gerätetausch.** Bevor der ESP zum ersten Mal in die Speicherregister schreibt, sichert er die Ausgangswerte des Betreibers. Seit Build 440 gehört zu dieser Sicherung neben IP, Port und Unit-ID auch die **Seriennummer** des Wechselrichters (SunSpec-Modell 1). Vor jedem Schreiben und vor jeder Rücknahme fragt der ESP, wer an der Adresse antwortet.
+
+- Stimmt die Seriennummer, läuft alles wie bisher.
+- Antwortet ein Gerät mit **anderer** Seriennummer (nachgewiesener Tausch), schreibt der ESP **nichts** dorthin: weder die gesicherten Werte des alten Geräts noch eine Sperre oder einen Zwangsbetrieb. Die Karte zeigt „Rücknahme für Gerät A offen – an dieser Adresse antwortet jetzt ein anderes Gerät“ und bietet zwei Knöpfe, jeweils mit Rückfrage:
+  - **Rücknahme verwerfen**: die Sicherung wird gelöscht, nichts geschrieben. Danach sucht der ESP den Speicher neu und behandelt das neue Gerät wie ein frisches.
+  - **Ausgangswerte von A auf dieses Gerät schreiben**: die gesicherten Grenzen gehen an das neue Gerät (mit Rücklesen); dessen eigene Rückfallzeit (RvrtTms) bleibt.
+  Antwortet später wieder das alte Gerät, wird die Rücknahme dort von selbst nachgeholt.
+- Ist die Seriennummer nicht lesbar (Gerät liefert keine, Abfrage abgelehnt, oder die Sicherung stammt von einer älteren Firmware), entscheidet wie bisher die Adresse; die Karte vermerkt „nicht über die Seriennummer bestätigt“.
+- Scheitert die Rücknahme dreimal hintereinander (altes Gerät dauerhaft weg), kann sie ebenfalls verworfen werden.
+- Solange ein Tausch offen ist, verweigert die Firmware den Rollback auf die ältere Firmware (wie bei einem laufenden Zwangsbetrieb): die ältere kennt nur die Adresse.
+
+API: `POST /api/em/fronius?cmd=discard&confirm=1` bzw. `cmd=adopt&confirm=1&sn=<Seriennummer des neuen Geräts>`. `GET /api/em/fronius` liefert dazu `ident` (0 nichts gesichert, 1 gleiches Gerät, 2 nicht bestätigt, 3 anderes Gerät), `dev_swapped`, `restore_sn`, `dev_sn`, `can_discard`, `can_adopt`.
+
+**Bestätigt je Auftrag.** „Übernommen“ steht beim Zwangsbetrieb erst, wenn Richtung **und** Leistung des **aktuellen** Auftrags (Auftragsnummer `force_seq`) zurückgelesen wurden. Direkt nach dem Wechsel von bestätigtem Laden auf Entladen steht „angefordert, noch nicht bestätigt“ und daneben, was das Gerät noch hält. Lehnt der Fronius den Auftrag ab, steht der Fehler beim Auftrag, und der ESP versucht es weiter. Felder: `forcing` (aktueller Auftrag bestätigt), `force_conf_seq`/`force_conf`/`force_conf_w` (zuletzt bestätigt), `force_try` (Auftrag, mit dem der letzte Versuch lief).

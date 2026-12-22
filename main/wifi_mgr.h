@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "esp_wifi_types.h"
+#include "wifi_creds.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,18 +39,31 @@ typedef struct {
     uint8_t  authmode;          /* wifi_auth_mode_t */
 } wifi_mgr_ap_t;
 
-/* A saved STA credential. Up to WIFI_MGR_MAX_CREDS are remembered; the device
- * connects to whichever one is reachable. */
-#define WIFI_MGR_MAX_CREDS 10
-typedef struct {
-    char ssid[33];
-    char psk[65];
-} wifi_cred_t;
+/* wifi_cred_t and WIFI_MGR_MAX_CREDS live in wifi_creds.h (included above),
+ * together with the storage rules of the list. */
 
 /* Bring up ESP-Hosted + esp_wifi. After this returns, the manager
  * will try STA from saved credentials, and start AP fallback after a
  * timeout if STA fails. */
 esp_err_t wifi_mgr_init(void);
+
+/* How the WiFi side came up, for the start check of a new firmware (ota.c)
+ * and for GET /ota. Three different things that all look like "offline":
+ *  - WIFI_MGR_START_INIT_FAILED: wifi_mgr_init() returned an error. No radio,
+ *    no HTTP server, no energy manager -- a failure of this start.
+ *  - WIFI_MGR_START_NO_WORKER: the radio is up, but the worker task could not
+ *    be created. The first connect still runs, but reconnecting, the fallback
+ *    AP and the DHCP steps all depend on that task -- a failure of this start.
+ *  - WIFI_MGR_START_OK with no address: the router is off or out of reach.
+ *    Not this firmware's doing. */
+typedef enum {
+    WIFI_MGR_START_NOT_RUN = 0,
+    WIFI_MGR_START_OK,
+    WIFI_MGR_START_NO_WORKER,
+    WIFI_MGR_START_INIT_FAILED,
+} wifi_mgr_start_t;
+wifi_mgr_start_t wifi_mgr_start_result(void);
+const char      *wifi_mgr_start_name(wifi_mgr_start_t r);   /* "ok", "no_worker", ... */
 
 void wifi_mgr_get_status(wifi_mgr_status_t *out);
 
@@ -60,20 +74,28 @@ bool      wifi_mgr_scan_busy(void);
 size_t    wifi_mgr_scan_results(wifi_mgr_ap_t *out, size_t max);
 
 /* Persist new STA credentials (added/updated in the saved list) and connect to
- * them immediately. Used by the captive portal and the "connect" UI. */
+ * them immediately. Used by the captive portal and the "connect" UI.
+ * The connect attempt starts in every case. The return value says whether the
+ * network is SAVED: ESP_OK yes; ESP_ERR_NO_MEM the list is full, connected
+ * for this session only; any other error the store refused (same). */
 esp_err_t wifi_mgr_set_sta(const char *ssid, const char *psk);
 
-/* Forget ALL saved STA credentials and bring the device into AP_ONLY mode. */
+/* Forget ALL saved STA credentials and bring the device into AP_ONLY mode.
+ * On a storage error nothing changes and the error is returned. */
 esp_err_t wifi_mgr_clear_sta(void);
 
 /* ---- Saved-credential list management (up to WIFI_MGR_MAX_CREDS) ---- */
 /* Copy the saved credentials into out[]; returns the count. */
 int       wifi_mgr_get_creds(wifi_cred_t *out, int max);
 /* Add a new network or update the PSK of an existing one (by SSID). Persists.
- * Returns ESP_ERR_NO_MEM if the list is full and the SSID is new. */
+ * Returns ESP_ERR_NO_MEM if the list is full and the SSID is new, the store's
+ * error if it could not be saved (the list is then unchanged). */
 esp_err_t wifi_mgr_add_cred(const char *ssid, const char *psk);
-/* Remove a saved network by SSID. Persists. If it was the active one, the
- * manager re-selects another saved network (or drops to AP). */
+/* Remove a saved network by SSID. Persists; the last one also erases the
+ * legacy single entry, so it cannot come back at the next start. If it was
+ * the active one, the manager re-selects another saved network (or drops to
+ * AP). ESP_ERR_NOT_FOUND: not saved. Any other error: the store refused, the
+ * network is still saved and nothing else happened. */
 esp_err_t wifi_mgr_remove_cred(const char *ssid);
 /* Connect now to an already-saved network (by SSID), using its stored PSK. */
 esp_err_t wifi_mgr_connect_saved(const char *ssid);

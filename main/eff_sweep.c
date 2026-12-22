@@ -2,6 +2,7 @@
 #include "deye_ctrl.h"
 #include "modbus_tcp.h"      /* the grid meter, for the cross-check */
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -29,9 +30,26 @@ static uint32_t s_offline_ms;       /* Deye silent since (0 = it answers)    */
 static bool     s_applied;          /* deye_ctrl holds a mode we put there   */
 static uint8_t  s_exp_mode;         /* ... which one                         */
 static int      s_exp_power;        /* ... at which user power               */
+static uint32_t s_exp_seq;          /* ... and under which order number      */
 static int      s_user_power0;      /* the slider value before the sweep     */
 static uint32_t s_writes0;          /* deye_ctrl's wear counter at the start */
 static uint32_t s_last_round;       /* last poll round taken into a step     */
+static uint32_t s_conf_ms;          /* step first seen confirmed (0 = not yet) */
+static uint32_t s_nosoc_ms;         /* no valid SoC since (0 = there is one) */
+
+/* F04: a SoC that may release or end a step. The live record says whether
+ * register 588 held a percentage (bat_soc_ok); checked here once more --
+ * finite and 0..100 -- because what follows compares it with the limits and
+ * converts it to 8 bits: 65535 passed "above the lower limit" and the cast
+ * of a NAN is undefined. Fresh: the round it came from still counts. */
+static bool soc_valid(const mb_deye_live_t *l, uint8_t *pct)
+{
+    if (!(l->valid && l->online && l->age_ms < 10000 && l->bat_soc_ok)) return false;
+    float v = l->bat_soc;
+    if (!isfinite(v) || v < 0.0f || v > 100.0f) return false;
+    if (pct) *pct = (uint8_t)(v + 0.5f);
+    return true;
+}
 
 static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 static void     lock(void)   { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
@@ -45,22 +63,45 @@ static int clamp_power(int w, int floor_w)
 }
 
 /* Put a mode or a power into deye_ctrl and remember what we expect it to
- * hold, so a change from anywhere else can be told apart from our own. */
-static void put(uint8_t mode, int power_w)
+ * hold, so a change from anywhere else can be told apart from our own.
+ * Not ESP_OK: deye_ctrl refused (no control bus, the marker could not be
+ * stored, Normal owed to another device) -- nothing of ours is in force then
+ * and the expectation is left as it was; the caller ends the sweep. */
+static esp_err_t put(uint8_t mode, int power_w)
 {
+    uint32_t seq = s_exp_seq;
+    esp_err_t e;
     if (mode == DEYE_MODE_NORMAL) {
         power_w = clamp_power(power_w, DEYE_POWER_MIN);
-        deye_ctrl_apply(DEYE_MODE_NORMAL, power_w);
+        e = deye_ctrl_apply_from(DEYE_SRC_SWEEP, DEYE_MODE_NORMAL, power_w, &seq);
     } else {
         power_w = clamp_power(power_w, DEYE_POWER_FLOOR);
         if (s_applied && deye_ctrl_get_mode() == (deye_mode_t)mode)
-            deye_ctrl_retune(power_w);
+            e = deye_ctrl_retune(power_w);      /* keeps the order's number */
         else
-            deye_ctrl_apply_sweep((deye_mode_t)mode, power_w);
+            e = deye_ctrl_apply_sweep_seq((deye_mode_t)mode, power_w, &seq);
     }
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "deye_ctrl refused %s %d W (0x%x)", deye_ctrl_mode_name((deye_mode_t)mode),
+                 power_w, (unsigned)e);
+        return e;
+    }
+    s_exp_seq   = seq;
     s_applied   = true;
     s_exp_mode  = mode;
     s_exp_power = power_w;
+    return ESP_OK;
+}
+
+/* The step's power is IN the inverter: our order, the set-points asked for
+ * now (deye_ctrl's `confirmed` refers to the current version, never to the
+ * one before a retune or a throttle), and the power read back is the one
+ * requested. All of it together -- "no failed register" alone is also true
+ * while the write has not even started. */
+static bool step_confirmed(const deye_ctrl_status_t *cs)
+{
+    return cs->seq == s_exp_seq && cs->mode == (deye_mode_t)s_exp_mode &&
+           cs->confirmed && cs->confirmed_w == cs->power_w;
 }
 
 /* Mark the steps of `mode` from `from` on as skipped, as far as they run. */
@@ -79,8 +120,11 @@ static void finish(uint8_t state, const char *why, bool normal)
         if (p->state == STEP_MEASURE && p->n) p->state = STEP_DONE;   /* keep it */
         else if (p->state != STEP_DONE)       p->state = STEP_SKIPPED;
     }
+    /* Only over the sweep's OWN order, by its number: a person who took over
+     * the very same step at the very same watts keeps what they ordered. */
     if (normal && s_applied && deye_ctrl_get_mode() != DEYE_MODE_NORMAL)
-        deye_ctrl_apply(DEYE_MODE_NORMAL, s_user_power0);
+        if (deye_ctrl_release(s_exp_seq, DEYE_SRC_SWEEP) == ESP_OK)
+            deye_ctrl_set_preset(s_user_power0);    /* the user's slider value again */
     deye_ctrl_status_t cs;
     deye_ctrl_get_status(&cs);
     s_st.writes  = cs.writes - s_writes0;     /* the closing Normal is wear too */
@@ -101,13 +145,14 @@ static bool step_tick(uint32_t now, const mb_deye_live_t *l, bool online,
     eff_sweep_step_t *p = &s_st.step[s_st.cur];
     const eff_sweep_req_t *rq = &s_st.req;
     bool    dis   = p->mode == DEYE_MODE_FORCE_DISCHARGE;
-    uint8_t soc   = (uint8_t)(l->bat_soc + 0.5f);
-    bool    limit = dis ? soc <= rq->soc_min : soc >= rq->soc_max;
+    uint8_t soc   = 0;
+    bool    sok   = soc_valid(l, &soc);   /* F04: no step on a SoC that is none */
+    bool    limit = sok && (dis ? soc <= rq->soc_min : soc >= rq->soc_max);
     s_st.step_s   = p->state == STEP_PENDING ? 0 : (now - s_step_t0_ms) / 1000u;
 
     switch (p->state) {
     case STEP_PENDING:
-        if (!online) return false;                       /* wait for the Deye */
+        if (!online || !sok) return false;               /* wait for the Deye and its SoC */
         if (limit) {
             skip_mode(s_st.cur, p->mode);
             while (s_st.cur < s_st.nsteps && s_st.step[s_st.cur].state == STEP_SKIPPED)
@@ -117,15 +162,25 @@ static bool step_tick(uint32_t now, const mb_deye_live_t *l, bool online,
         }
         if (s_applied && s_exp_mode != DEYE_MODE_NORMAL && s_exp_mode != p->mode) {
             /* Direction change: through Normal (see eff_sweep.h). */
-            put(DEYE_MODE_NORMAL, s_user_power0);
+            if (put(DEYE_MODE_NORMAL, s_user_power0) != ESP_OK) {
+                finish(SWEEP_ABORTED, "Deye hat die Rückkehr zu Normal abgelehnt", true);
+                return false;
+            }
             s_st.paused      = true;
             s_pause_until_ms = now + SWEEP_PAUSE_S * 1000u;
             return false;
         }
-        put(p->mode, p->target_w);
+        if (put(p->mode, p->target_w) != ESP_OK) {
+            /* Refused at acceptance: the step is not in force and never will
+             * be. Measuring on would book whatever the inverter does on its
+             * own under this step's watts. */
+            finish(SWEEP_ABORTED, "Deye hat den Auftrag abgelehnt \u2013 Grund im Protokoll", true);
+            return false;
+        }
         p->state     = STEP_SETTLE;
         p->soc0      = soc;
         s_step_t0_ms = now;
+        s_conf_ms    = 0;
         s_st.step_s  = 0;
         ESP_LOGI(TAG, "step %u/%u: %s %u W", s_st.cur + 1, s_st.nsteps,
                  dis ? "discharge" : "charge", p->target_w);
@@ -139,27 +194,53 @@ static bool step_tick(uint32_t now, const mb_deye_live_t *l, bool online,
                 s_st.cur++;
             return false;
         }
+        if (step_confirmed(cs)) { if (!s_conf_ms) s_conf_ms = now ? now : 1; }
+        else                      s_conf_ms = 0;
+        if (cs->power_w < cs->user_power_w) p->throttled = 1;
         if (now - s_step_t0_ms >= rq->settle_s * 1000u) {
-            /* By now deye_ctrl has written and read back the step's power.
-             * A step whose power the inverter did not take measures some
-             * other power -- worse than no step. */
-            if (cs->failed) {
-                finish(SWEEP_ABORTED, "Wechselrichter hat die Leistung nicht best\u00e4tigt", true);
+            /* Normally deye_ctrl has written and read back the step's power
+             * long before this. A step whose power the inverter did not take
+             * measures some other power -- worse than no step. So:
+             *   refused (the read-back differs)  -> end the sweep;
+             *   still to be written or on the bus (slow bus, an SLS throttle
+             *   in between) -> keep waiting, SWEEP_CONFIRM_MAX_S at most;
+             *   confirmed, but only just -> let the inverter get there first.
+             * The measuring window keeps its full length: its clock is set
+             * back to "settling just over" when it finally starts. */
+            uint32_t over = now - s_step_t0_ms - rq->settle_s * 1000u;
+            if (!s_conf_ms) {
+                if (cs->seq == s_exp_seq && cs->state == DEYE_ST_FAILED) {
+                    finish(SWEEP_ABORTED, "Wechselrichter hat die Leistung nicht best\u00e4tigt", true);
+                    return false;
+                }
+                if (over >= SWEEP_CONFIRM_MAX_S * 1000u) {
+                    finish(SWEEP_ABORTED, "Best\u00e4tigung der Leistung blieb aus", true);
+                    return false;
+                }
                 return false;
             }
+            if (now - s_conf_ms < SWEEP_CONFIRM_SETTLE_S * 1000u) return false;
             p->state     = STEP_MEASURE;
             p->soc0      = soc;
+            p->late_s    = (uint16_t)(over / 1000u);
+            s_step_t0_ms = now - rq->settle_s * 1000u;
+            s_st.step_s  = rq->settle_s;
             s_last_round = l->rounds;       /* rounds from the settling don't count */
         }
         return false;
 
     case STEP_MEASURE:
-        if (online && l->rounds != s_last_round) {
+        if (online && sok && l->rounds != s_last_round) {
             s_last_round = l->rounds;
             p->soc1 = soc;
             /* Only rounds the curve counted too (steady, plausible), and only
              * in the step's direction -- a zero crossing is no measurement. */
-            if (l->eff_ok && (dis ? l->bat_p > 0.0f : l->bat_p < 0.0f)) {
+            /* ... and only while the power in the inverter is the one
+             * asked for: a throttle or retune still on its way makes the
+             * round a measurement of the power before it. A throttled step
+             * measures the power it got (eff_sweep.h) and says so. */
+            if (cs->power_w < cs->user_power_w) p->throttled = 1;
+            if (step_confirmed(cs) && l->eff_ok && (dis ? l->bat_p > 0.0f : l->bat_p < 0.0f)) {
                 float dc = l->bat_p + l->pv_total;   /* + = feeds the inverter */
                 float ac = -l->inv_total;            /* + = delivers on AC     */
                 p->in_sum  += dis ? dc : -ac;
@@ -203,14 +284,18 @@ static void sweep_tick(uint32_t now, const mb_deye_live_t *l, bool grid_ok, floa
     s_st.elapsed_s = (now - s_t0_ms) / 1000u;
     s_st.writes    = cs.writes - s_writes0;
 
+    /* A takeover from outside comes FIRST, before the sweep's own stop: the
+     * order's number tells it even when mode and watts are the same. */
+    if (s_applied && (deye_ctrl_get_seq() != s_exp_seq ||
+                      deye_ctrl_get_mode() != (deye_mode_t)s_exp_mode ||
+                      deye_ctrl_get_user_power() != s_exp_power)) {
+        s_stop_req = false;
+        finish(SWEEP_ABORTED, "Betriebsart oder Leistung von außen geändert", false);
+        return;
+    }
     if (s_stop_req) {
         s_stop_req = false;
         finish(SWEEP_ABORTED, "abgebrochen", true);
-        return;
-    }
-    if (s_applied && (deye_ctrl_get_mode() != (deye_mode_t)s_exp_mode ||
-                      deye_ctrl_get_user_power() != s_exp_power)) {
-        finish(SWEEP_ABORTED, "Betriebsart oder Leistung von außen geändert", false);
         return;
     }
 
@@ -222,6 +307,19 @@ static void sweep_tick(uint32_t now, const mb_deye_live_t *l, bool grid_ok, floa
     } else if (now - s_offline_ms >= SWEEP_OFFLINE_S * 1000u) {
         finish(SWEEP_ABORTED, "Deye antwortet nicht mehr", true);
         return;
+    }
+
+    /* F04: the SoC limits cannot be watched without a valid SoC. A short
+     * gap is waited out (no step is released meanwhile, no round counted);
+     * after SWEEP_OFFLINE_S the sweep ends and goes back to Normal. */
+    if (soc_valid(l, NULL)) {
+        s_nosoc_ms = 0;
+    } else if (online) {
+        if (!s_nosoc_ms) s_nosoc_ms = now ? now : 1;
+        else if (now - s_nosoc_ms >= SWEEP_OFFLINE_S * 1000u) {
+            finish(SWEEP_ABORTED, "kein g\u00fcltiger Ladestand vom Deye", true);
+            return;
+        }
     }
 
     if (s_st.paused) {
@@ -293,7 +391,12 @@ esp_err_t eff_sweep_start(const eff_sweep_req_t *in, char *err, size_t errlen)
         unlock();
         return refuse(err, errlen, "Erst die laufende Zwangsladung/-entladung beenden");
     }
-    float soc = l.bat_soc;
+    uint8_t pct = 0;
+    if (!soc_valid(&l, &pct)) {
+        unlock();
+        return refuse(err, errlen, "kein g\u00fcltiger Ladestand vom Deye");
+    }
+    float soc = (float)pct;
     bool can_dis = (rq.dirs & SWEEP_DIR_DIS) && soc > rq.soc_min;
     bool can_chg = (rq.dirs & SWEEP_DIR_CHG) && soc < rq.soc_max;
     if (!can_dis && !can_chg) {
@@ -322,6 +425,7 @@ esp_err_t eff_sweep_start(const eff_sweep_req_t *in, char *err, size_t errlen)
     s_user_power0 = deye_ctrl_get_user_power();
     s_t0_ms       = now_ms();
     s_offline_ms  = 0;
+    s_nosoc_ms    = 0;
     s_applied     = false;
     s_stop_req    = false;
     time_t t = time(NULL);

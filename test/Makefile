@@ -18,7 +18,7 @@ BUILD    = build
 SUITES = test_modbus_rtu test_webauth test_deye_ctrl test_nvs_store test_sls_guard \
          test_dns_hijack test_eff_sweep test_em_cfg test_price_feed test_pv_forecast \
          test_load_profile test_fronius_storage test_em_planner test_bat_lock test_sunspec_mppt test_deye_force \
-         test_energy_ctr test_em_hist test_bat_cost test_em_loss test_load_weather test_em_byd_plan test_mb_grid test_mb_trace
+         test_energy_ctr test_em_hist test_em_savings test_bat_cost test_em_loss test_load_weather test_em_byd_plan test_mb_grid test_mb_trace test_config_doc
 
 OBJ_COMMON = $(BUILD)/harness.o $(BUILD)/fakes/fakes.o
 OBJ_HTTP   = $(BUILD)/fakes/fakes_http.o
@@ -91,7 +91,22 @@ $(BUILD)/test_bat_cost: $(BUILD)/test_bat_cost.o $(BUILD)/harness.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 $(BUILD)/test_em_hist: $(BUILD)/test_em_hist.o $(OBJ_COMMON)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+# em_savings: the record and the battery price are faked in the suite.
+$(BUILD)/test_em_savings: $(BUILD)/test_em_savings.o $(OBJ_COMMON)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 $(BUILD)/test_em_cfg: $(BUILD)/test_em_cfg.o $(OBJ_COMMON)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+# energy_mgr: the manager's own round with both inverters, the feeds and the
+# settings faked in the suite; ctl_who: the "against its order" diagnosis.
+SUITES += test_energy_mgr test_ctl_who
+$(BUILD)/test_energy_mgr: $(BUILD)/test_energy_mgr.o $(OBJ_COMMON)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/test_ctl_who: $(BUILD)/test_ctl_who.o $(OBJ_COMMON)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+# em_side: the area next to the quarter-hour record, on a flash faked in RAM.
+SUITES += test_em_side
+$(BUILD)/test_em_side: $(BUILD)/test_em_side.o $(OBJ_COMMON)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 # sls_guard is a pure header: no fakes at all, not even a clock.
@@ -102,8 +117,51 @@ $(BUILD)/test_sls_guard: $(BUILD)/test_sls_guard.o $(BUILD)/harness.o
 $(BUILD)/test_dns_hijack: $(BUILD)/test_dns_hijack.o $(BUILD)/harness.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+# config_doc: the settings backup against the real nvs_store.c, the NVS fake,
+# cJSON and the base64 that lives with the HTTP fakes.
+$(BUILD)/test_config_doc: $(BUILD)/test_config_doc.o $(BUILD)/harness.o $(OBJ_NVS) $(OBJ_HTTP) $(OBJ_CJSON)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+# mqtt_cmd: mqtt_fwd.c with a fake MQTT client. Its ESP header stubs live in
+# fakes_mqtt/ and are seen by this suite only; every module mqtt_fwd.c calls
+# is faked inside the suite, so it links against the harness alone.
+SUITES += test_mqtt_cmd
+$(BUILD)/test_mqtt_cmd.o: INC += -Ifakes_mqtt
+$(BUILD)/test_mqtt_cmd: $(BUILD)/test_mqtt_cmd.o $(BUILD)/harness.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 # nvs_store brings its own NVS fake and needs none of the others.
 $(BUILD)/test_nvs_store: $(BUILD)/test_nvs_store.o $(BUILD)/harness.o $(OBJ_NVS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+# wifi_creds: the saved-network list (pure header) against the real
+# nvs_store.c and the NVS fake. ota_probation and touch_gate are pure headers.
+SUITES += test_wifi_creds test_ota_probation test_touch_gate
+$(BUILD)/test_wifi_creds: $(BUILD)/test_wifi_creds.o $(BUILD)/harness.o $(OBJ_NVS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/test_ota_probation: $(BUILD)/test_ota_probation.o $(BUILD)/harness.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(BUILD)/test_touch_gate: $(BUILD)/test_touch_gate.o $(BUILD)/harness.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+# cycle: one complete local cycle of the energy manager. Unlike the suites
+# above this one does not #include one module: energy_mgr, em_planner, em_cfg,
+# deye_ctrl, deye_force, fronius_storage, ctl_who, ctl_log, nvs_store and
+# mqtt_fwd are each compiled on their own (their static names clash in one
+# file) and linked together; the world around them -- flash, both inverters,
+# the clock -- is test/fakes_cycle. Wrapped modules come through
+# fakes_cycle/cyc_<module>.c, the rest straight from ../main.
+SUITES += test_cycle
+CYC_WRAP = cyc_world cyc_deye_ctrl cyc_deye_force cyc_ctl_log cyc_ctl_who cyc_energy_mgr \
+           cyc_em_planner cyc_fronius_storage cyc_mqtt_fwd
+CYC_MAIN = nvs_store em_cfg em_loss
+OBJ_CYC  = $(addprefix $(BUILD)/fakes_cycle/,$(addsuffix .o,$(CYC_WRAP))) \
+           $(addprefix $(BUILD)/cycle_main/,$(addsuffix .o,$(CYC_MAIN)))
+$(OBJ_CYC) $(BUILD)/test_cycle.o: INC := -Ifakes_cycle -Ifakes_mqtt $(INC)
+$(BUILD)/cycle_main/%.o: ../main/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(WARN) $(INC) -MMD -MP -c -o $@ $<
+$(BUILD)/test_cycle: $(BUILD)/test_cycle.o $(BUILD)/harness.o $(OBJ_CYC) $(OBJ_CJSON)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 run: $(BINS)

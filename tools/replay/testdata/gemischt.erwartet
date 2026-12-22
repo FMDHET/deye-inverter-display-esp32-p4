@@ -1,0 +1,68 @@
+# Ein Tag, wie er am Tag eines Firmware-Updates aussieht: Export im neuen
+# Format, aber bis 12:00 aeltere Eintraege ohne die Wh-Spalten. 30 ct,
+# Verguetung 8 ct, Haus 800 W, keine PV. Je Viertelstunde also 0,8 kW Bezug
+# = 0,2 kWh = 200 Wh -- mit diesen Ausnahmen:
+#    00:00-01:00  (4)  gar keine Messzeit aufgezeichnet
+#    02:00        (1)  abdeckung_s = 300: nur 5 min gemessen
+#    10:00-12:00  (8)  der Deye entlaedt 1800 W, 1000 W gehen ins Netz
+#    13:00        (1)  Netz und Haus nur 450 s gelesen: 100 Wh gezaehlt
+#    14:00        (1)  Netz gar nicht gelesen: kein Netzwert, kein Hauswert
+#    15:00        (1)  kein Preis aufgezeichnet (200 Wh gezaehlt)
+#  * Kopf: luecken = 2 (14:00 fehlt das Haus, 15:00 der Preis; fuer die
+#    Simulation gilt je der letzte bekannte Wert, 800 W und 30 ct);
+#    messzeit_kurz = 2 (02:00 nach abdeckung_s, 13:00 nach messzeit_netz_s und
+#    messzeit_haus_s; 14:00 zaehlt nicht dazu -- was gar nicht gelesen wurde,
+#    hat keinen Wert und ist eine Luecke); messzeit_unbekannt = 4.
+#  * ist (die Zeile "Geraet"): gezaehlt sind 94 Viertelstunden. 14:00 hat
+#    keinen Netzwert; 15:00 hat keinen Preis und bleibt wie in der
+#    Ersparnis-Tabelle des Geraets aus allen Summen, auch aus den kWh.
+#    Genaehert (ist.naeherung = 48, die Eintraege bis 12:00), mittlere
+#    Leistung mal 15 min:
+#      40 * 0,8 kW * 0,25 h = 8,00 kWh Bezug       * 30 ct = 240 ct
+#       8 * 1,0 kW * 0,25 h = 2,00 kWh Einspeisung *  8 ct =  16 ct
+#    Gezaehlt (46, aus netz_bezug_wh): 45 * 200 Wh + 100 Wh = 9,10 kWh
+#                                                    * 30 ct = 273 ct
+#    Zusammen 17,10 kWh Bezug, 2,00 kWh Einspeisung, 513 ct Kosten, 16 ct
+#    Erloes, bleiben 497 ct.
+#  * ist.messzeit_kurz = 2: 13:00 (gezaehlt ist, was gemessen wurde: 100 Wh,
+#    nichts hochgerechnet) und 02:00 (genaehert: der Mittelwert gilt trotzdem
+#    fuer die ganze Viertelstunde, 200 Wh).
+#  * ist.mittelwert_abweichung_ct = 3,00: die 46 gezaehlten Viertelstunden aus
+#    ihrer mittleren Leistung waeren 46 * 0,2 kWh * 30 ct = 276 ct statt
+#    273 ct. Die 3 ct sind die Viertelstunde 13:00.
+#  * ist.soc_ende = 22,4: der Deye-SoC faellt von 10:00 bis 12:00 je Zeile um
+#    4,7, 60,0 - 8 * 4,7. ist.rest_kwh = 0: Haus = PV + Deye + Netz in jeder
+#    Zeile (800 = 0 + 1800 - 1000).
+#  * a (ohne Plan, --start-soc 10 = Reserve, der simulierte Akku gibt nichts
+#    her): 0,8 kW Haus + 0,05 kW Leerlauf aus dem Netz,
+#    96 * 0,85 kW * 0,25 h = 20,40 kWh * 30 ct = 6,12 EUR.
+tag=2026-06-02
+viertelstunden=96
+luecken=2
+messzeit_kurz=2
+messzeit_unbekannt=4
+start_soc=10.0
+a.bezug_kwh=20.40
+a.einspeisung_kwh=0.00
+a.kosten_eur=6.12
+a.erloes_eur=0.00
+a.netzladung_kwh=0.00
+a.laden_slots=0
+a.halten_slots=0
+a.soc_ende=10.0
+a.soc_min=10.0
+a.ohne_plan_eur=6.12
+ist.viertelstunden=94
+ist.bezug_kwh=17.10
+ist.einspeisung_kwh=2.00
+ist.kosten_eur=5.13
+ist.erloes_eur=0.16
+ist.kosten_ct=513.00
+ist.erloes_ct=16.00
+ist.saldo_ct=497.00
+ist.naeherung=48
+ist.messzeit_kurz=2
+ist.mittelwert_abweichung_ct=3.00
+ist.soc_ende=22.4
+ist.rest_kwh=0.00
+exit=0

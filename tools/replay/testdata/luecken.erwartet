@@ -1,0 +1,6 @@
+# 12 Viertelstunden ohne Aufzeichnung, erlaubt sind 8: kein Ergebnis, Ende
+# mit Fehler (exit 2).
+tag=2026-06-02
+viertelstunden=96
+luecken=12
+exit=2

@@ -440,8 +440,54 @@ static void test_the_state_is_bound_to_one_order(void)
     CHECK_I(s.write_ms, 0);
 }
 
+/* 2026-12-24, the import side: 10 kW charge, car 11 kW, 35 A SLS (7245 W a
+ * phase). One step down, no second one while the Deye ramps, and back up in
+ * one step once there is room -- not 1.5 kW and 500 W a minute. */
+static void test_import_one_step_down_and_up_again(void)
+{
+    sls_imp_state_t st = { 0 };
+    sls_imp_bind(&st, 7);
+    const float lim = 35 * 230.0f * 0.9f;
+    uint32_t t = 1000;
+    sls_decision_t d = sls_import_decide(7750, lim, 10000, 10000, 10000, t, 250, &st);
+    CHECK(d.write);
+    CHECK_I(d.target_w, 8000);                    /* 3 x 505 W off, rounded down to 500 */
+    /* 6 s later: the register holds 8000, the Deye still charges 10 kW, the
+     * meter still shows the old import -- no second step on the same excess */
+    t += 6000;
+    d = sls_import_decide(7750, lim, 8000, 10000, 10000, t, 250, &st);
+    CHECK(!d.write);
+    /* arrived: 8 kW, the phase at 7083 W -- inside, nothing to do */
+    t += 6000;
+    d = sls_import_decide(7083, lim, 8000, 10000, 8000, t, 250, &st);
+    CHECK(!d.write);
+    /* a real new excess (the BYD starts) is answered at once, from 8 kW */
+    d = sls_import_decide(8800, lim, 8000, 10000, 8000, t + 100, 250, &st);
+    CHECK(d.write);
+    CHECK(d.urgent);
+    CHECK_I(d.target_w, 3000);                    /* 3 x 1555 W off */
+    /* the car stops: 20 A on every phase; up after 30 s in ONE step */
+    t += 20000;
+    d = sls_import_decide(4500, lim, 3000, 10000, 3000, t, 250, &st);
+    CHECK(!d.write);                              /* the room starts counting */
+    d = sls_import_decide(4500, lim, 3000, 10000, 3000, t + 29000, 250, &st);
+    CHECK(!d.write);
+    d = sls_import_decide(4500, lim, 3000, 10000, 3000, t + 30000, 250, &st);
+    CHECK(d.write);
+    CHECK_I(d.target_w, 10000);                   /* 3000 + 3 x 2445, capped at the wish */
+    /* no room: no step up; at the floor and still over: nothing to write */
+    sls_imp_state_t s2 = { 0 };
+    d = sls_import_decide(7300, lim, 250, 10000, 250, 50000, 250, &s2);
+    CHECK(!d.write);
+    CHECK(d.excess_w > 0);
+    /* a new order starts clean */
+    sls_imp_bind(&st, 8);
+    CHECK(!st.written && st.room_ms == 0);
+}
+
 int main(void)
 {
+    RUN(test_import_one_step_down_and_up_again);
     RUN(test_the_state_is_bound_to_one_order);
     RUN(test_within_limit_writes_nothing);
     RUN(test_over_the_limit_throttles);

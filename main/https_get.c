@@ -7,6 +7,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -23,6 +24,7 @@ static const char *TAG = "https_get";
 #define HTTPS_WAIT_POLLS        60      /* up to 30 s */
 
 static SemaphoreHandle_t s_lock;
+static volatile int64_t  s_postponed_ms;    /* first postpone of the current run, 0 = none */
 static portMUX_TYPE      s_init_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static bool lock_ready(void)
@@ -32,6 +34,8 @@ static bool lock_ready(void)
     portEXIT_CRITICAL(&s_init_mux);
     return s_lock != NULL;
 }
+
+int64_t https_postponed_since_ms(void) { return s_postponed_ms; }
 
 bool https_pause(uint32_t wait_ms)
 {
@@ -63,9 +67,11 @@ esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, i
     if (free_int < HTTPS_MIN_INTERNAL_FREE) {
         ESP_LOGW(TAG, "%.48s... postponed: %u B internal free (< %u)", rq->url,
                  (unsigned)free_int, (unsigned)HTTPS_MIN_INTERNAL_FREE);
+        if (!s_postponed_ms) s_postponed_ms = esp_timer_get_time() / 1000;
         xSemaphoreGive(s_lock);
         return ESP_ERR_NO_MEM;
     }
+    s_postponed_ms = 0;
 
     esp_http_client_config_t cfg = {
         .url               = rq->url,
@@ -101,7 +107,12 @@ esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, i
         int st = esp_http_client_get_status_code(c);
         if (status) *status = st;
         size_t got = 0;
+        /* Every single read is bounded by timeout_ms, the body as a whole
+         * was not: a server that trickles a byte now and then held the task
+         * for as long as it liked. Three timeouts for the whole body. */
+        const int64_t until_us = esp_timer_get_time() + 3LL * 1000 * cfg.timeout_ms;
         for (;;) {
+            if (esp_timer_get_time() > until_us) { e = ESP_ERR_TIMEOUT; break; }
             if (got >= cap - 1) {               /* still more? then it did not fit */
                 char probe;
                 if (esp_http_client_read(c, &probe, 1) > 0) e = ESP_ERR_INVALID_SIZE;

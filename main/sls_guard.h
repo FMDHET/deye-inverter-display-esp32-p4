@@ -228,6 +228,83 @@ static inline sls_decision_t sls_guard_decide_fb(float export_w, float max_expor
     return d;
 }
 
+
+/* ------------------------------------------------------------------------
+ * Import side (2026-12-24): a forced CHARGE from the grid. Its own rule,
+ * because what was right for the export throttled a night charge from 10 kW
+ * down to 1.5 kW with 20 A left on every phase, and then crept back up at
+ * 500 W a minute:
+ *  - The Deye ramps for seconds after a write. Until it has, the meter still
+ *    shows the old import -- the export rule stacked a second and a third
+ *    step on the same excess. Here the charge that is still going away
+ *    (measured above requested) is taken off the import first.
+ *  - Up in ONE step to what the worst phase has room for, once there has
+ *    been room for SLS_IMP_HOLD_S, the inverter has arrived at what was
+ *    asked and nothing was written for SLS_IMP_MIN_WRITE_MS -- not 500 W a
+ *    minute.
+ * Per phase: worst_ph_w and limit_ph_w are the busiest phase's import and
+ * what one phase may carry; the Deye charges on all three, so a phase over
+ * by X costs 3 X of charge power. measured_w: the charge the Deye runs now
+ * (W, >= 0), NAN unknown. */
+#define SLS_IMP_HYST_PH_W     300    /* headroom a phase keeps after a step up  */
+#define SLS_IMP_HOLD_S         30
+#define SLS_IMP_SETTLE_W      600    /* "arrived": measured within this of requested */
+#define SLS_IMP_MIN_WRITE_MS 5000
+
+typedef struct {
+    uint32_t write_ms;   /* when it last wrote                       */
+    bool     written;
+    uint32_t room_ms;    /* since when there has been room, 0 = none */
+    uint32_t seq;        /* the order it belongs to                  */
+} sls_imp_state_t;
+
+static inline void sls_imp_bind(sls_imp_state_t *st, uint32_t seq)
+{
+    if (st->seq == seq) return;
+    sls_imp_state_t z = { 0 };
+    z.seq = seq;
+    *st = z;
+}
+
+static inline sls_decision_t sls_import_decide(float worst_ph_w, float limit_ph_w, int requested_w, int user_w,
+                                               float measured_w, uint32_t now_ms, int floor_w,
+                                               sls_imp_state_t *st)
+{
+    sls_decision_t d = { .write = false, .target_w = requested_w };
+    bool  known   = measured_w == measured_w;                  /* not NAN */
+    float going   = known && measured_w > requested_w ? measured_w - requested_w : 0.0f;
+    float eff     = worst_ph_w - going / 3.0f;                  /* after the ramp has ended */
+    bool  recent  = st->written && (uint32_t)(now_ms - st->write_ms) < SLS_IMP_MIN_WRITE_MS;
+    if (eff > limit_ph_w) {
+        st->room_ms = 0;
+        d.excess_w  = 3.0f * (eff - limit_ph_w);
+        d.urgent    = d.excess_w > SLS_URGENT_W;
+        int target  = requested_w - (int)(d.excess_w + 0.999f);
+        if (target > 0) target -= target % SLS_STEP_W;
+        if (target < floor_w) target = floor_w;
+        if (target >= requested_w) return d;                    /* at the floor already */
+        if (recent && !d.urgent) return d;
+        d.write = true; d.target_w = target;
+        st->write_ms = now_ms; st->written = true;
+        return d;
+    }
+    float room = limit_ph_w - SLS_IMP_HYST_PH_W - eff;
+    bool  arrived = !known || measured_w >= requested_w - SLS_IMP_SETTLE_W;
+    if (requested_w >= user_w || room <= 0 || !arrived || recent) {
+        if (requested_w >= user_w || room <= 0) st->room_ms = 0;
+        return d;
+    }
+    if (!st->room_ms) st->room_ms = now_ms ? now_ms : 1;
+    if ((uint32_t)(now_ms - st->room_ms) < (uint32_t)SLS_IMP_HOLD_S * 1000u) return d;
+    int target = requested_w + (int)(3.0f * room);
+    target -= target % SLS_STEP_W;
+    if (target > user_w) target = user_w;
+    if (target <= requested_w) return d;
+    d.write = true; d.target_w = target;
+    st->write_ms = now_ms; st->written = true; st->room_ms = 0;
+    return d;
+}
+
 #ifdef __cplusplus
 }
 #endif

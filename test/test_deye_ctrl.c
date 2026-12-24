@@ -2622,8 +2622,66 @@ static void test_f08_the_guard_state_belongs_to_one_order(void)
     CHECK_I(deye_ctrl_get_power(), 5500);
 }
 
+/* 2026-12-24: the SLS import guard throttles a forced CHARGE -- written as
+ * the charge current (128), the user's wish kept, floor DEYE_POWER_FLOOR. */
+static void test_a_charge_can_be_throttled_for_the_sls(void)
+{
+    reset_all();
+    inverter_normal();
+    deye_ctrl_apply(DEYE_MODE_FORCE_CHARGE, 13000);
+    deye_ctrl_tick(true);
+    CHECK_I(fake_rtu_reg(128), 260);
+    CHECK_I(throttle(7000), ESP_OK);
+    deye_ctrl_tick(true);
+    CHECK_I(fake_rtu_reg(128), 140);        /* 7000 W / 50 V */
+    deye_power_snap_t s;
+    deye_ctrl_power_snapshot(&s);
+    CHECK_I(s.power_w, 7000);
+    CHECK_I(s.user_power_w, 13000);
+    CHECK_I(throttle(100), ESP_OK);         /* below the floor: cut to it */
+    CHECK_I(deye_ctrl_get_power(), DEYE_POWER_FLOOR);
+    CHECK_I(throttle(20000), ESP_OK);       /* never above the wish */
+    CHECK_I(deye_ctrl_get_power(), 13000);
+}
+
+/* 2026-12-24: a charge starts with what the connection has free, a renewal
+ * and a retune too -- the wish stays, a discharge is not touched. */
+static int f_cap_w;
+static int cap_fn(int user_w) { (void)user_w; return f_cap_w; }
+static void test_a_charge_starts_with_what_the_connection_has_free(void)
+{
+    reset_all();
+    inverter_normal();
+    deye_ctrl_set_charge_cap(cap_fn);
+    f_cap_w = 6000;
+    uint32_t seq = 0;
+    CHECK_I(deye_ctrl_apply_auto_from(DEYE_SRC_THRESHOLD, DEYE_MODE_FORCE_CHARGE, 18000, 100, 3600, &seq), ESP_OK);
+    CHECK_I(status().power_w, 6000);
+    CHECK_I(status().user_power_w, 18000);
+    deye_ctrl_tick(true);
+    CHECK_I(fake_rtu_reg(128), 120);                /* 6000 W / 50, never the 360 A of the wish */
+    f_cap_w = 9000;                                 /* the renewal: again what is free, not 18 kW */
+    CHECK_I(deye_ctrl_apply_auto_from(DEYE_SRC_THRESHOLD, DEYE_MODE_FORCE_CHARGE, 18000, 100, 3600, &seq), ESP_OK);
+    CHECK_I(status().power_w, 9000);
+    f_cap_w = 4000;
+    CHECK_I(deye_ctrl_retune_charge_seq(seq, 12000, 100), ESP_OK);
+    CHECK_I(status().power_w, 4000);
+    CHECK_I(status().user_power_w, 12000);
+    f_cap_w = 50000;                                /* more room than wish: the wish */
+    CHECK_I(deye_ctrl_apply_auto_from(DEYE_SRC_THRESHOLD, DEYE_MODE_FORCE_CHARGE, 5000, 100, 3600, &seq), ESP_OK);
+    CHECK_I(status().power_w, 5000);
+    f_cap_w = 0;                                    /* none: the floor */
+    CHECK_I(deye_ctrl_apply_auto_from(DEYE_SRC_THRESHOLD, DEYE_MODE_FORCE_CHARGE, 5000, 100, 3600, &seq), ESP_OK);
+    CHECK_I(status().power_w, DEYE_POWER_FLOOR);
+    deye_ctrl_apply(DEYE_MODE_FORCE_DISCHARGE, 8000);
+    CHECK_I(status().power_w, 8000);
+    deye_ctrl_set_charge_cap(NULL);
+}
+
 int main(void)
 {
+    RUN(test_a_charge_can_be_throttled_for_the_sls);
+    RUN(test_a_charge_starts_with_what_the_connection_has_free);
     RUN(test_normal_writes_the_reset_values);
     RUN(test_discharge_writes_mode_and_power);
     RUN(test_charge_converts_watt_to_ampere);

@@ -1,4 +1,6 @@
 #include "bat_cost.h"
+#include "ctl_log.h"
+#include "esp_attr.h"
 #include "modbus_rtu.h"
 #include "modbus_tcp.h"
 #include "nvs_store.h"
@@ -119,6 +121,28 @@ void bat_cost_init(void)
 
 void bat_cost_reset(void) { s_reset_req = true; }
 
+static volatile bool s_fix_req;
+static int           s_fix_bat;
+static float         s_fix_ct, s_fix_eur;
+
+bool bat_cost_fix(int bat, float out_ct, float cost_eur)
+{
+    if (bat != 0 && bat != 1) return false;
+    if (!isnan(out_ct) && !(isfinite(out_ct) && out_ct > BC_CT_MIN && out_ct < BC_CT_MAX)) return false;
+    if (!isfinite(cost_eur) || fabsf(cost_eur) > 1000.0f) return false;
+    portENTER_CRITICAL(&s_mux);
+    bool have = bat == 0 ? s_rec.have_deye : s_rec.have_byd;
+    /* one correction at a time: a second one while the first still waits for
+     * its tick is refused, not dropped behind an "ok" (2026-12-24) */
+    bool ok = have && !s_fix_req;
+    if (ok) {
+        s_fix_bat = bat; s_fix_ct = out_ct; s_fix_eur = cost_eur;
+        s_fix_req = true;
+    }
+    portEXIT_CRITICAL(&s_mux);
+    return ok;
+}
+
 /* The Deye's efficiencies from its long-term conversion record (Wh, DC and
  * AC side of every charge and discharge since commissioning of the record). */
 static void deye_eta(const mb_deye_live_t *l, float *ec, float *ed, bool *measured)
@@ -154,7 +178,7 @@ void bat_cost_tick(int64_t now, const em_cfg_t *c, float price_now_ct)
     s_last_us = us;
 
     /* ---- what the batteries are doing ---- */
-    static mb_deye_live_t l;                 /* ~0.5 kB: not on the task stack */
+    static EXT_RAM_BSS_ATTR mb_deye_live_t l;                 /* ~0.5 kB: not on the task stack */
     modbus_rtu_get_deye_live(&l);
     float ec_d, ed_d; bool measured;
     deye_eta(&l, &ec_d, &ed_d, &measured);
@@ -201,6 +225,33 @@ void bat_cost_tick(int64_t now, const em_cfg_t *c, float price_now_ct)
         memset(&r, 0, sizeof(r));
         r.grid_ct = g; r.have_grid = hg;
         ESP_LOGI(TAG, "reset: both batteries start again at the feed-in tariff");
+    }
+    if (s_fix_req) {
+        portENTER_CRITICAL(&s_mux);
+        int bat = s_fix_bat; float fct = s_fix_ct, feur = s_fix_eur;
+        s_fix_req = false;
+        portEXIT_CRITICAL(&s_mux);
+        bc_pack_t  *p  = bat == 0 ? &r.deye : &r.byd;
+        bc_stats_t *st = bat == 0 ? &r.sd : &r.sb;
+        float       ed = bat == 0 ? ed_d : e_b;
+        double old_out = bc_out_ct(p, ed);
+        if (isfinite(fct)) {
+            double dc = fct * (ed > 0 ? ed : 1.0f);
+            if (dc < BC_CT_MIN) dc = BC_CT_MIN;
+            if (dc > BC_CT_MAX) dc = BC_CT_MAX;
+            p->ct = dc;
+        }
+        st->cost_ct += feur * 100.0;
+        if (st->cost_ct < 0) st->cost_ct = 0;
+        ESP_LOGW(TAG, "%s corrected by hand: %.2f -> %.2f ct/kWh, cost counter %+.2f EUR", bat ? "BYD" : "Deye",
+                 old_out, bc_out_ct(p, ed), (double)feur);
+        ctl_log("Akkupreis", "%s von Hand berichtigt: %.2f \xe2\x86\x92 %.2f ct/kWh, Kosten %+.2f \xe2\x82\xac",
+                bat ? "BYD" : "Deye", old_out, bc_out_ct(p, ed), (double)feur);
+        s_saved_ms = 0;               /* saved below without waiting */
+        portENTER_CRITICAL(&s_mux);
+        s_rec = r;
+        portEXIT_CRITICAL(&s_mux);
+        save(true);
     }
     /* F11: the price is the one of THIS moment (energy_mgr: price_at(now)).
      * NAN -- a gap in the prices -- is "unknown": nothing is valued in this

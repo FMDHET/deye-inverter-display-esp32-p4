@@ -76,6 +76,15 @@ void bat_cost_save_now(void);
  * (applied on the next tick). */
 void bat_cost_reset(void);
 
+/* The operator corrects one battery by hand (2026-12-24: a night charged
+ * from the grid was booked at a stale forecast of 33 ct instead of Tibber's
+ * 19 ct). bat 0 = Deye, 1 = BYD. out_ct: the price per kWh it delivers (AC
+ * side, as shown), NAN = keep; cost_eur: added to its cost counter (negative
+ * lowers it), 0 = keep. Applied on the next tick and saved at once. Refused
+ * (false) while the battery has no price yet, a value is outside the band or
+ * an earlier correction still waits for its tick. */
+bool bat_cost_fix(int bat, float out_ct, float cost_eur);
+
 #ifdef __cplusplus
 }
 #endif

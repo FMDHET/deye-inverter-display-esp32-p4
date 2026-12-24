@@ -1,4 +1,5 @@
 #include "ui_flow.h"
+#include "esp_attr.h"
 #include "ui_settings.h"
 #include "build_info.h"
 #include "wifi_mgr.h"
@@ -729,7 +730,7 @@ static void notice_timer_cb(lv_timer_t *t)
      * Normal owed, an order the inverter did not confirm -- outranks every
      * other hint; plain information ("Deye · Display · Laden bis 18:30")
      * shows only when nothing below has anything to say. */
-    static ctl_who_t who_d, who_b, who_a;        /* LVGL task only */
+    static EXT_RAM_BSS_ATTR ctl_who_t who_d, who_b, who_a;        /* LVGL task only */
     ctl_who_deye(&who_d);
     ctl_who_byd(&who_b);
     ctl_who_auto(&who_a);
@@ -1183,7 +1184,7 @@ static void deye_node_cb(lv_event_t *e)
 
     /* Who regulates right now, and did the inverter take it (ctl_who.h). */
     {
-        static ctl_who_t w;                          /* LVGL task only */
+        static EXT_RAM_BSS_ATTR ctl_who_t w;                          /* LVGL task only */
         ctl_who_deye(&w);
         lv_obj_t *wl = lv_label_create(card);
         lv_obj_set_width(wl, LV_PCT(100));

@@ -1,4 +1,5 @@
 #include "fronius_storage.h"
+#include "esp_attr.h"
 #include "nvs_store.h"
 #include "modbus_tcp.h"
 
@@ -115,7 +116,7 @@ static bool fs_restore_owed(void);
 /* Is ip:port still an enabled Modbus-TCP device? */
 static bool addr_configured(const char *ip, uint16_t port)
 {
-    static mb_dev_cfg_t devs[MB_MAX_DEVICES];
+    static EXT_RAM_BSS_ATTR mb_dev_cfg_t devs[MB_MAX_DEVICES];
     int n = modbus_tcp_get_devices(devs, MB_MAX_DEVICES);
     if (n > MB_MAX_DEVICES) n = MB_MAX_DEVICES;
     for (int i = 0; i < n; i++)

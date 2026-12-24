@@ -38,6 +38,12 @@ void em_mgr_get_status(em_status_t *o) { *o = f_es; }
 void em_cfg_get(em_cfg_t *o) { *o = f_cfg; }
 int64_t em_mgr_pause_until(void) { return f_pause; }
 bool em_mgr_feeds_suspended(void) { return f_feeds_off; }
+static char f_trouble[96];             /* em_mgr_feeds_trouble(): "" = fine */
+bool em_mgr_feeds_trouble(char *out, size_t len)
+{
+    snprintf(out, len, "%s", f_trouble);
+    return f_trouble[0] != '\0';
+}
 
 /* for the facts (ctl_who_facts_*) */
 static int          f_bus;                 /* control target, -1 = none */

@@ -5,7 +5,9 @@
 #include "ui_flow.h"
 #include "lvgl_port.h"
 #include "deye_ctrl.h"
+#include "modbus_rtu.h"
 #include "sls_guard.h"
+#include "ctl_log.h"
 #include "energy_ctr.h"
 #include "byd_energy.h"
 #include "mb_trace.h"
@@ -1530,6 +1532,115 @@ static void worker_task(void *arg)
 static volatile bool s_sls_blind;
 bool modbus_tcp_sls_blind(void) { return s_sls_blind; }
 
+/* ------------------------- SLS import guard ---------------------------
+ * 2026-12-24: the export guard only ever watched a forced DISCHARGE. A night
+ * charge from the grid (Deye at 13 kW, the BYD and the house on top) drew
+ * 27.8 kW -- 40 A a phase against a 35 A SLS switch, which tripped. Now a
+ * forced CHARGE is watched as well: the worst phase's import may reach 90 %
+ * of the SLS rating; above it the Deye's charge power comes down (its loop
+ * runs on all three phases, so a phase over by X costs 3 X of charge power).
+ * The same decision as for the export (sls_guard_decide_fb): prompt down,
+ * urgent past 2 kW, back up only after a minute of headroom, never above
+ * the power the order asked for. */
+static volatile bool s_sls_imp_blind, s_sls_imp_floor;
+bool modbus_tcp_sls_import_blind(void) { return s_sls_imp_blind; }
+bool modbus_tcp_sls_import_at_floor(void) { return s_sls_imp_floor; }
+
+/* Room kept free for a load that is about to come (the BYD's grid charge,
+ * energy_mgr.c): counted as if it were drawn already, for a minute. */
+static volatile uint32_t s_imp_rsv_ms;
+static volatile int      s_imp_rsv_w;
+void modbus_tcp_sls_import_reserve(int w)
+{
+    s_imp_rsv_w  = w > 0 ? w : 0;
+    s_imp_rsv_ms = now_ms() ? now_ms() : 1;
+}
+static float imp_reserve_ph(void)
+{
+    uint32_t at = s_imp_rsv_ms;
+    if (!at || (uint32_t)(now_ms() - at) > 60000u) return 0.0f;
+    return (float)s_imp_rsv_w / 3.0f;
+}
+
+/* What a charge may start with (deye_ctrl_set_charge_cap): what the Deye
+ * charges now plus what every phase has free under the guard's limit. No
+ * fresh meter value: the floor -- a guard that sees nothing lets nothing
+ * through. SLS guard off: the wish. */
+static int sls_charge_cap(int user_w)
+{
+    uint8_t a = nvs_store_get_sls_a();
+    if (a == 0) return user_w;
+    float p[3] = { 0 }, tot = 0;
+    bool ph  = modbus_tcp_grid_phases_fresh(p, MB_GRID_MAX_AGE_MS);
+    bool any = ph || modbus_tcp_grid_w_fresh(&tot, MB_GRID_MAX_AGE_MS);
+    if (!any) return DEYE_POWER_FLOOR;
+    float worst = tot / 3.0f;
+    if (ph) { worst = p[0]; if (p[1] > worst) worst = p[1]; if (p[2] > worst) worst = p[2]; }
+    /* called from whoever places the order (httpd, MQTT, the manager): the
+     * live record is too big for their stacks and a static is not theirs */
+    float cur = 0.0f;
+    mb_deye_live_t *l = malloc(sizeof(*l));
+    if (l) {
+        modbus_rtu_get_deye_live(l);
+        if (l->valid && l->online && (l->blocks & MB_DEYE_BLK_BAT) && l->age_ms < 6000 && isfinite(l->bat_p) &&
+            l->bat_p < 0) cur = -l->bat_p;
+        free(l);
+    }
+    float room = (float)a * 230.0f * 0.9f - SLS_IMP_HYST_PH_W - worst - imp_reserve_ph();
+    int w = (int)(cur + 3.0f * room);
+    if (w > 0) w -= w % SLS_STEP_W;
+    if (w < DEYE_POWER_FLOOR) w = DEYE_POWER_FLOOR;
+    return w < user_w ? w : user_w;
+}
+
+static void sls_import_tick(const deye_power_snap_t *snap, uint8_t sls_a)
+{
+    static sls_imp_state_t st;
+    static uint32_t s_logged_seq;
+    sls_imp_bind(&st, snap->seq);
+    float p[3] = { 0 }, tot = 0;
+    bool ph  = modbus_tcp_grid_phases_fresh(p, MB_GRID_MAX_AGE_MS);
+    bool any = ph || modbus_tcp_grid_w_fresh(&tot, MB_GRID_MAX_AGE_MS);
+    s_sls_imp_blind = sls_a != 0 && !any;
+    if (s_sls_imp_blind && snap->power_w > DEYE_POWER_FLOOR) {
+        /* No meter value younger than MB_GRID_MAX_AGE_MS: the charge used to
+         * go on at its last power, unseen. Down to the floor until the meter
+         * is back; the way up again is the ordinary one (room for 30 s). */
+        static uint32_t s_blind_seq;
+        if (deye_ctrl_set_throttled(snap->seq, snap->rev, DEYE_POWER_FLOOR) == ESP_OK && s_blind_seq != snap->seq) {
+            s_blind_seq = snap->seq;
+            ctl_log("SLS-Schutz", "Kein frischer Netzz\xc3\xa4hler-Messwert: Deye-Ladung %d \xe2\x86\x92 %d W, "
+                    "bis der Z\xc3\xa4hler wieder misst", snap->power_w, DEYE_POWER_FLOOR);
+        }
+    }
+    if (!any || sls_a == 0) { st.room_ms = 0; s_sls_imp_floor = false; return; }
+    float worst = tot / 3.0f;                       /* no phases: assume an even split */
+    if (ph) { worst = p[0]; if (p[1] > worst) worst = p[1]; if (p[2] > worst) worst = p[2]; }
+    worst += imp_reserve_ph();
+    float limit_ph = (float)sls_a * 230.0f * 0.9f;
+    /* what the Deye charges right now (cell side, a few % under the AC side) */
+    static mb_deye_live_t l;
+    modbus_rtu_get_deye_live(&l);
+    float measured = (l.valid && l.online && (l.blocks & MB_DEYE_BLK_BAT) && l.age_ms < 6000 && isfinite(l.bat_p))
+                         ? (l.bat_p < 0 ? -l.bat_p : 0.0f) : NAN;
+    sls_decision_t d = sls_import_decide(worst, limit_ph, snap->power_w, snap->user_power_w, measured, now_ms(),
+                                         DEYE_POWER_FLOOR, &st);
+    s_sls_imp_floor = d.excess_w > 0 && snap->power_w <= DEYE_POWER_FLOOR;
+    if (!d.write) return;
+    if (deye_ctrl_set_throttled(snap->seq, snap->rev, d.target_w) != ESP_OK) return;
+    if (d.excess_w > 0) {
+        ESP_LOGW(TAG, "SLS import guard: worst phase %.0f W over %.0f W (SLS %u A)%s -- charge %d -> %d W",
+                 worst, limit_ph, (unsigned)sls_a, d.urgent ? ", urgent" : "", snap->power_w, d.target_w);
+        if (s_logged_seq != snap->seq) {          /* once per order in the control log */
+            s_logged_seq = snap->seq;
+            ctl_log("SLS-Schutz", "Netzbezug %.1f A je Phase \xc3\xbc" "ber %.1f A (SLS %u A): Deye-Ladung %d \xe2\x86\x92 %d W",
+                    worst / 230.0f, limit_ph / 230.0f, (unsigned)sls_a, snap->power_w, d.target_w);
+        }
+    } else {
+        ESP_LOGI(TAG, "SLS import guard: room on every phase -- charge back up %d -> %d W", snap->power_w, d.target_w);
+    }
+}
+
 static void sls_guard_tick(void)
 {
     static sls_guard_state_t st;
@@ -1545,6 +1656,8 @@ static void sls_guard_tick(void)
      * computed from the old one's 10 kW land on the new one's 2 kW. */
     deye_power_snap_t snap;
     deye_ctrl_power_snapshot(&snap);
+    if (snap.mode == DEYE_MODE_FORCE_CHARGE) sls_import_tick(&snap, sls_a);
+    else { s_sls_imp_blind = false; s_sls_imp_floor = false; }
     bool discharging = snap.mode == DEYE_MODE_FORCE_DISCHARGE;
     sls_guard_bind(&st, snap.seq);                 /* the state belongs to ONE order */
     bool fresh = discharging && modbus_tcp_grid_w_fresh(&grid_w, MB_GRID_MAX_AGE_MS);
@@ -1829,6 +1942,7 @@ esp_err_t modbus_tcp_start(void)
     st_clear_values();     /* nothing measured yet -- not "0 W" */
     portEXIT_CRITICAL(&s_mux);
     byd_energy_init();     /* stored sums first: the workers feed them */
+    deye_ctrl_set_charge_cap(sls_charge_cap);
     mbt_set_cfg(nvs_store_get_mbt_level(), nvs_store_get_mbt_mask());
     for (int i = 0; i < MB_MAX_DEVICES; i++)
         if (!s_io_mx[i] && !(s_io_mx[i] = xSemaphoreCreateMutex())) return ESP_FAIL;

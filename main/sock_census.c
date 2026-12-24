@@ -1,4 +1,5 @@
 #include "sock_census.h"
+#include "esp_attr.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -137,7 +138,7 @@ void sock_census_poll(void)
     s_why = NULL;
 
     const int first = LWIP_SOCKET_OFFSET, n = CONFIG_LWIP_MAX_SOCKETS;
-    static char line[720];                 /* one caller: the MQTT task */
+    static EXT_RAM_BSS_ATTR char line[720];                 /* one caller: the MQTT task */
     int o = 0, used = 0;
     for (int fd = first; fd < first + n && o < (int)sizeof(line) - 48; fd++) {
         sk_info_t s;

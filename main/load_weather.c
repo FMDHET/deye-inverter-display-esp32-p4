@@ -1,4 +1,5 @@
 #include "load_weather.h"
+#include "esp_attr.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -107,7 +108,7 @@ static void set_err(const char *e)
  * for the forecast days. days[]/temps[] as Open-Meteo gave them. */
 static void fit_and_publish(const int32_t *days, const float *temps, int nd, int32_t today, int64_t now)
 {
-    static load_profile_t lp;                /* ~0.8 kB: off the task stack */
+    static EXT_RAM_BSS_ATTR load_profile_t lp;                /* ~0.8 kB: off the task stack */
     load_profile_get(&lp);
     double e_prof[2] = { 0, 0 };
     int    k_prof[2] = { 0, 0 };
@@ -117,8 +118,8 @@ static void fit_and_publish(const int32_t *days, const float *temps, int nd, int
     }
     for (int w = 0; w < 2; w++) if (k_prof[w] < 90) e_prof[w] = 0;   /* profile not whole yet */
 
-    static lw_point_t pts[LW_PAST_DAYS];
-    static lh_day_t   d;
+    static EXT_RAM_BSS_ATTR lw_point_t pts[LW_PAST_DAYS];
+    static EXT_RAM_BSS_ATTR lh_day_t   d;
     int n = 0;
     double e_sum = 0;
     for (int k = 0; n < LW_PAST_DAYS && load_hist_get(k, &d); k++) {
@@ -193,8 +194,8 @@ void load_weather_tick(int64_t now, const em_cfg_t *c)
     const cJSON *tm = cJSON_GetObjectItem(daily, "time"), *tv = cJSON_GetObjectItem(daily, "temperature_2m_mean");
     int nd = cJSON_IsArray(tm) && cJSON_IsArray(tv) ? cJSON_GetArraySize(tm) : 0;
     if (nd > LW_PAST_DAYS + LW_FC_DAYS + 2) nd = LW_PAST_DAYS + LW_FC_DAYS + 2;
-    static int32_t days[LW_PAST_DAYS + LW_FC_DAYS + 2];
-    static float   temps[LW_PAST_DAYS + LW_FC_DAYS + 2];
+    static EXT_RAM_BSS_ATTR int32_t days[LW_PAST_DAYS + LW_FC_DAYS + 2];
+    static EXT_RAM_BSS_ATTR float   temps[LW_PAST_DAYS + LW_FC_DAYS + 2];
     int k = 0;
     for (int i = 0; i < nd; i++) {
         const cJSON *ds = cJSON_GetArrayItem(tm, i), *t = cJSON_GetArrayItem(tv, i);

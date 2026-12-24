@@ -173,6 +173,9 @@ int64_t   em_mgr_next_hour(int hour);
 bool      em_mgr_rsv_preview(uint8_t soc, uint32_t until, em_rsv_out_t *out, int64_t *t0, em_rsv_win_t *win);
 /* The internet fetches are suspended (see em_status_t.feeds_off). */
 bool      em_mgr_feeds_suspended(void);
+/* The fetches run but get nowhere (hang, or every request postponed for
+ * lack of internal RAM) for 20 min or more: true and a German line in out. */
+bool      em_mgr_feeds_trouble(char *out, size_t len);
 /* Pause until an absolute unix time (at most ~25 h ahead). */
 esp_err_t em_mgr_pause_to(int64_t until_unix);
 void em_mgr_get_plan(em_plan_t *out);       /* ~5 kB: pass a static buffer   */

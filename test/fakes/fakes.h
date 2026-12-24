@@ -54,3 +54,7 @@ void fake_http_reset(void);
 void fake_web_pw_set(const char *pw);
 /* --- nvs_store_degraded(): true = NVS in its recovery state --- */
 extern bool fake_nvs_degraded;
+
+/* https_get.c: since when every request is postponed (0 = not). */
+extern int64_t fake_https_postponed_ms;
+int64_t https_postponed_since_ms(void);

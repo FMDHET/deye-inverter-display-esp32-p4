@@ -209,7 +209,7 @@ static void dns_task(void *arg)
 static esp_err_t h_scan(httpd_req_t *req)
 {
     /* single httpd worker task -> these statics are not re-entered */
-    static wifi_mgr_ap_t aps[SCAN_MAX_APS];
+    static EXT_RAM_BSS_ATTR wifi_mgr_ap_t aps[SCAN_MAX_APS];
     static EXT_RAM_BSS_ATTR char json[4096];
 
     wifi_mgr_scan_start();

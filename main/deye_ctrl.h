@@ -346,8 +346,10 @@ typedef struct {
 } deye_power_snap_t;
 void        deye_ctrl_power_snapshot(deye_power_snap_t *out);
 
-/* Throttle the discharge power without changing the user setpoint.
- * Called exclusively by the SLS grid-export guard in modbus_tcp.c.
+/* Throttle the discharge power -- or, since 2026-12-24, the power of a
+ * forced CHARGE (SLS import guard; written as the charge values, floor
+ * DEYE_POWER_FLOOR) -- without changing the user setpoint.
+ * Called exclusively by the SLS guards in modbus_tcp.c.
  * Writes the sell-power register ALONE -- the work mode is already what it
  * should be, and register 142 lives in the inverter's EEPROM like 143 does.
  * A mode change requested in parallel still wins and writes both. A throttle
@@ -361,6 +363,11 @@ void        deye_ctrl_power_snapshot(deye_power_snap_t *out);
  * (another seq, also for the same mode) or a retune (another rev).
  * ESP_ERR_INVALID_STATE, nothing changed, otherwise. */
 esp_err_t deye_ctrl_set_throttled(uint32_t seq, uint32_t rev, int power_w);
+
+/* The power a charge from the grid may START with (and be renewed or retuned
+ * to): fn gets the wish and returns what the grid connection has free now.
+ * NULL (the default): the wish. Called outside the placing lock. */
+void deye_ctrl_set_charge_cap(int (*fn)(int user_w));
 
 /* Read-only comparison "what is in the inverter now" against "what Normal
  * will write" (the profile that applies NOW -- the operator's own one when

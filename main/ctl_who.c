@@ -1,4 +1,5 @@
 #include "ctl_who.h"
+#include "esp_attr.h"
 #include "nvs_store.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -116,7 +117,7 @@ static struct {
 static void byd_effect_tick(int64_t now)
 {
     /* ~400 bytes and this runs on the energy manager's task: static. */
-    static fronius_storage_status_t fs;
+    static EXT_RAM_BSS_ATTR fronius_storage_status_t fs;
     fronius_storage_get(&fs);
     modbus_tcp_status_t ts;
     modbus_tcp_get_status(&ts);
@@ -258,7 +259,9 @@ void ctl_who_deye(ctl_who_t *o)
                      deye_ctrl_src_name((deye_src_t)cs.src), cs.user_power_w / 1000.0);
     if (cs.power_w != cs.user_power_w && n < (int)sizeof(o->detail))
         n += snprintf(o->detail + n, sizeof(o->detail) - (size_t)n,
-                      ", wegen Exportgrenze auf %.1f kW begrenzt", cs.power_w / 1000.0);
+                      cs.mode == DEYE_MODE_FORCE_CHARGE ? ", wegen SLS-Schutz (Netzbezug) auf %.1f kW begrenzt"
+                                                                    : ", wegen Exportgrenze auf %.1f kW begrenzt",
+                      cs.power_w / 1000.0);
     if (n < (int)sizeof(o->detail)) {
         /* The state belongs to the set-points asked for NOW (deye_ctrl's
          * rev): a new target is never shown next to the old success. */
@@ -384,11 +387,19 @@ static void ctl_who_byd_fill(ctl_who_t *o, const fronius_storage_status_t *fsp, 
         if (!who || !who[0]) who = es.thr_active[1] ? "Preisschwelle" : es.byd_chg_ours ? "Ladeplan" : "Handbetrieb";
         snprintf(o->line, sizeof(o->line), "BYD \xc2\xb7 %s \xc2\xb7 %s %s", who,
                  fs.force == FRONIUS_FORCE_CHARGE ? "Laden" : "Entladen", until);
+        /* The registers read back as written are no proof: the Fronius'
+         * own charge state (SunSpec ChaSt 3 DISCHARGING, 4 CHARGING) must
+         * agree too (2026-12-24: confirmed, ChaSt 3, 5 kW out). */
+        bool st_wrong = fs.forcing &&
+            ((fs.force == FRONIUS_FORCE_CHARGE && fs.cha_st == 3) ||
+             (fs.force == FRONIUS_FORCE_DISCHARGE && fs.cha_st == 4));
         snprintf(o->detail, sizeof(o->detail), "Angefordert %.1f kW bis %.0f %%, vom Fronius %s%s%s",
                  fs.force_w / 1000.0, (double)fs.force_soc,
-                 fs.forcing ? "best\xc3\xa4tigt." : "noch NICHT best\xc3\xa4tigt.",
+                 st_wrong ? (fs.cha_st == 3 ? "\xc3\xbc" "bernommen, er meldet aber ENTLADEN."
+                                            : "\xc3\xbc" "bernommen, er meldet aber LADEN.")
+                 : fs.forcing ? "best\xc3\xa4tigt." : "noch NICHT best\xc3\xa4tigt.",
                  fs.err[0] ? " " : "", fs.err);
-        if (!fs.forcing) o->level = CTL_WHO_WARN;
+        if (!fs.forcing || st_wrong) o->level = CTL_WHO_WARN;
         byd_effect_note(o, false);
         return;
     }
@@ -422,6 +433,21 @@ static void ctl_who_byd_fill(ctl_who_t *o, const fronius_storage_status_t *fsp, 
  * on the automation's line whatever else stands there. */
 static void feeds_note(ctl_who_t *o)
 {
+    char tr[96];
+    if (em_mgr_feeds_trouble(tr, sizeof(tr))) {
+        /* the task runs but gets nowhere (energy_mgr: feed watchdog) */
+        o->show = true;
+        if (o->level < CTL_WHO_WARN) o->level = CTL_WHO_WARN;
+        size_t n = strlen(o->line);
+        if (n < sizeof(o->line)) snprintf(o->line + n, sizeof(o->line) - n, " \xc2\xb7 Abrufe gest\xc3\xb6rt");
+        n = strlen(o->detail);
+        if (n < sizeof(o->detail))
+            snprintf(o->detail + n, sizeof(o->detail) - n,
+                     "%s%s: Preise und Prognosen werden nicht erneuert, die Preisregel l\xc3\xa4" "dt nur zu echten "
+                     "Preisen. Nach einer Stunde startet das Ger\xc3\xa4t neu, sobald kein Zwangsbetrieb l\xc3\xa4uft.",
+                     n ? " " : "", tr);
+        return;
+    }
     if (!em_mgr_feeds_suspended()) return;
     o->show = true;
     if (o->level < CTL_WHO_WARN) o->level = CTL_WHO_WARN;

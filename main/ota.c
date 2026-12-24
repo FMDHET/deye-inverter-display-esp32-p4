@@ -445,7 +445,7 @@ static esp_err_t ota_upload(httpd_req_t *req, bool repair)
             "Die laufende Firmware ist noch in ihrer Startpr\xc3\xbc""fung und nicht best\xc3\xa4tigt. "
             "Bitte in etwa einer Minute noch einmal senden. Nichts wurde geschrieben.\n");
     case OTA_UPL_REFUSE_FAILED: {
-        static char why[640];   /* static: off the httpd stack; one upload at a time */
+        static EXT_RAM_BSS_ATTR char why[640];   /* static: off the httpd stack; one upload at a time */
         snprintf(why, sizeof(why),
             "Die laufende Firmware hat ihre Startpr\xc3\xbc""fung nicht bestanden (%s) und ist nicht "
             "best\xc3\xa4tigt: beim n\xc3\xa4""chsten Neustart kehrt von selbst die vorige Version zur\xc3\xbc""ck. "
@@ -767,7 +767,7 @@ static esp_err_t ota_rollback_handler(httpd_req_t *req)
     if (!fronius_storage_rollback_safe()) {
         ESP_LOGW(TAG, "rollback refused: BYD forced mode not yet put back, or a device swap is open");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "BYD-Zwangsbetrieb erst beenden bzw. offene R\xc3\xbccknahme nach Ger\xc3\xa4tewechsel "
+                            "BYD-Zwangsbetrieb erst beenden bzw. offene R\xc3\xbc""cknahme nach Ger\xc3\xa4tewechsel "
                             "entscheiden (Fronius-Karte), dann erneut versuchen");
         return ESP_FAIL;
     }

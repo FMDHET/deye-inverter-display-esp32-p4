@@ -32,9 +32,15 @@
 #include "eff_sweep.h"
 #include "modbus_rtu.h"
 #include "byd_energy.h"
+#include "keep_ram.h"
+#include "https_get.h"
 
 cyc_world_t *W;
 int64_t fake_now_us;                 /* uptime: starts at 0 with every boot */
+
+/* LP RAM (keep_ram.c) and https_get.c's postpone clock: never postponed. */
+keep_ram_t g_keep_ram;
+int64_t https_postponed_since_ms(void) { return 0; }
 
 bool cyc_task_made[CYC_TASK_N];
 bool cyc_task_notified[CYC_TASK_N];
@@ -163,7 +169,7 @@ static void fr_map(int dev, const char *sn)
     /* The operator's own values: both limits switched on (StorCtl_Mod 3),
      * 26.04 % each way, no revert timer (0), grid charge allowed. */
     static const uint16_t pl[24] = {
-        7680, 100, 100, 3, 0xFFFF, 1200, 7920, 0xFFFF, 0xFFFF, 3,
+        7680, 100, 100, 3, 0xFFFF, 1200, 7920, 0xFFFF, 0xFFFF, 6,   /* ChaSt 6 HOLDING */
         2604, 2604, 0, 65535, 0, 1,
         0, 0, 0x8000, (uint16_t)-2, (uint16_t)-2, 0x8000, 0x8000, (uint16_t)-2,
     };
@@ -506,6 +512,10 @@ bool modbus_tcp_grid_w_fresh(float *w, uint32_t max_age_ms)
     return true;
 }
 bool modbus_tcp_sls_blind(void) { return false; }
+bool modbus_tcp_sls_import_at_floor(void) { return false; }
+void modbus_tcp_sls_import_reserve(int w) { (void)w; }
+/* No phase split in this world: the SLS guards fall back on the total. */
+bool modbus_tcp_grid_phases_fresh(float p[3], uint32_t max_age_ms) { (void)p; (void)max_age_ms; return false; }
 int  modbus_tcp_get_device_live(mb_dev_live_t *out, int max) { (void)out; (void)max; return 0; }
 bool modbus_tcp_get_energy(int idx, mb_energy_t *out) { (void)idx; (void)out; return false; }
 const char *modbus_tcp_mfr_name(uint8_t mfr) { (void)mfr; return ""; }

@@ -561,8 +561,8 @@ static mqtt_curve_mark_t s_curve;
 static void publish_em_state(void)
 {
     if (!s_client || !s_st.connected) return;
-    static em_status_t st;
-    static em_cfg_t c;
+    static EXT_RAM_BSS_ATTR em_status_t st;
+    static EXT_RAM_BSS_ATTR em_cfg_t c;
     static EXT_RAM_BSS_ATTR fronius_storage_status_t fs;
     em_mgr_get_status(&st);
     em_cfg_get(&c);

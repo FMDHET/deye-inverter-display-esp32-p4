@@ -21,6 +21,10 @@
 /* The LP RAM keep object (keep_ram.c on the device). */
 keep_ram_t g_keep_ram;
 
+/* https_get.c's "postponed since" (uptime ms, 0 = not postponed). */
+int64_t fake_https_postponed_ms;
+int64_t https_postponed_since_ms(void) { return fake_https_postponed_ms; }
+
 /* -------------------------------- time --------------------------------- */
 
 int64_t fake_now_us = 0;

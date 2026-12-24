@@ -1,4 +1,5 @@
 #include "eff_sweep.h"
+#include "esp_attr.h"
 #include "deye_ctrl.h"
 #include "modbus_tcp.h"      /* the grid meter, for the cross-check */
 
@@ -473,7 +474,7 @@ void eff_sweep_get(eff_sweep_status_t *out)
 static void sweep_task(void *arg)
 {
     (void)arg;
-    static mb_deye_live_t l;             /* off the task stack */
+    static EXT_RAM_BSS_ATTR mb_deye_live_t l;             /* off the task stack */
     for (;;) {
         ulTaskNotifyTake(pdTRUE, eff_sweep_running() || s_stop_req
                                  ? pdMS_TO_TICKS(1000) : portMAX_DELAY);

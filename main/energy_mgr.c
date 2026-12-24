@@ -22,6 +22,8 @@
 #include "em_savings.h"
 #include "ctl_log.h"
 #include "ctl_who.h"
+#include "https_get.h"
+#include "keep_ram.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -94,6 +96,9 @@ static bool     s_byd_retry;               /* the BYD's SoC was missing: its par
 /* The task for the internet fetches could not be created: they are suspended
  * (feed_task_create), never run on the control task. */
 static volatile bool s_feeds_off;
+/* The feed watchdog's finding ("" = fine). Written by the em task under
+ * s_lock (feed_watch), read there and through em_mgr_feeds_trouble(). */
+static char s_feed_trouble_txt[96];
 static EXT_RAM_BSS_ATTR uint8_t s_byd_block[EM_MAX_SLOTS]; /* BYD plan: keep it from discharging */
 static int64_t  s_byd_t0;                  /* slot 0 of s_byd_block           */
 static uint16_t s_byd_n;
@@ -137,6 +142,13 @@ static int64_t  s_thr_deye_off_until;      /* someone took over: hands off until
 static int64_t  s_thr_byd_until, s_thr_byd_at;
 static bool     s_thr_full[2];             /* hysteresis (em_thr_want)          */
 static bool     s_thr_blk;                 /* we block the BYD's discharge for it */
+static bool     s_thr_fc;                  /* the price of now is only a forecast (thr_tick) */
+static int64_t  s_sls_byd_hold;            /* SLS import guard: no BYD grid charge until then */
+static int64_t  s_byd_wrong_hold;          /* the BYD ran against our charge: no new one until then */
+static int      s_byd_wrong_n;             /* how often in a row (1: retried once, 2: given up) */
+static int64_t  s_byd_wrong_last;          /* when it last ran against it */
+#define EM_THR_FC_CT 1.0e6f
+#define EM_FC_MAX_AGE_S (12 * 3600)        /* an older price forecast is not planned with */                /* ... and reads as this: above every threshold */
 #define THR_RENEW_S  1800                  /* renew the charge this often       */
 #define THR_LIMIT_S  3600                  /* ... which ends on its own after this */
 #define BYD_PMAX_KW  2.0f                  /* its discharge limit (OutWRte, set in the Fronius) */
@@ -175,6 +187,13 @@ static bool build_common(int64_t now, const em_cfg_t *c, char *err, size_t errle
     price_feed_get(&ps);
     pv_forecast_get(&pv);
     s_pv_seen = pv.fetched;
+    /* A forecast older than EM_FC_MAX_AGE_S is no basis for a plan: the plan
+     * ends where the real prices end (2026-12-24: a two-day-old forecast
+     * planned a whole day). Re-judged every quarter hour (replan). */
+    if (ps.known < ps.total.n && (!ps.fc_fetched || now - ps.fc_fetched > EM_FC_MAX_AGE_S)) {
+        for (int i = ps.known; i < ps.total.n; i++) ps.total.v[i] = ps.energy.v[i] = NAN;
+        ps.total.n = ps.energy.n = ps.known;
+    }
 
     memset(&s_in, 0, sizeof(s_in));
     s_in.t0 = em_slot_floor(now);
@@ -509,6 +528,29 @@ static void rsv_fill(em_rsv_in_t *ri, int64_t now, const em_cfg_t *c, bool on, u
         .on = on && c->byd_ctrl, .target_pct = soc, .until = until };
 }
 
+/* 2026-12-24: a grid charge of the BYD starts only when the connection has
+ * room for it (it used to start whatever the car and the Deye drew, and was
+ * taken away again only once the Deye could give no more). No fresh meter
+ * value with the SLS guard on: no start. The Deye charges and could give:
+ * the room is asked for (the import guard throttles it by `w`), and the BYD
+ * starts in one of the next rounds. */
+static bool byd_sls_room(int w)
+{
+    uint8_t a = nvs_store_get_sls_a();
+    if (a == 0) return true;
+    float p[3], tot = 0, worst;
+    if (modbus_tcp_grid_phases_fresh(p, MB_GRID_MAX_AGE_MS)) {
+        worst = p[0]; if (p[1] > worst) worst = p[1]; if (p[2] > worst) worst = p[2];
+    } else if (modbus_tcp_grid_w_fresh(&tot, MB_GRID_MAX_AGE_MS)) {
+        worst = tot / 3.0f;
+    } else return false;
+    float room = 3.0f * ((float)a * 230.0f * 0.9f - 300.0f - worst);
+    if (room >= (float)w) return true;
+    if (deye_ctrl_get_mode() == DEYE_MODE_FORCE_CHARGE && !modbus_tcp_sls_import_at_floor())
+        modbus_tcp_sls_import_reserve(w);
+    return false;
+}
+
 static void byd_grid_stop(const char *why)
 {
     fronius_storage_status_t fs;
@@ -550,6 +592,11 @@ static void byd_grid_act(int64_t now, const em_cfg_t *c)
         if (s_byd_chg_until) byd_grid_stop("Ladefenster zu Ende");
         return;
     }
+    if (now < s_sls_byd_hold) {                  /* the SLS guard took it away (sls_byd_tick) */
+        if (s_byd_chg_until) byd_grid_stop("SLS-Schutz: Netzbezug zu hoch");
+        return;
+    }
+    if (now < s_byd_wrong_hold) return;          /* it ran against our charge (byd_wrong_tick) */
     if (fs.force != FRONIUS_FORCE_OFF && !byd_chg_ours(&fs)) return;   /* the operator's or the threshold's */
     if (s_thr_byd_until) return;                 /* the threshold charges it: it goes first */
     /* (Re)start when none of ours runs or the block got longer. A block
@@ -560,6 +607,7 @@ static void byd_grid_act(int64_t now, const em_cfg_t *c)
     /* A changed power or target is taken at once, not with the next block. */
     bool changed = s_byd_chg_until && (fs.force_w != c->byd_grid_w || fabsf(fs.force_soc - target) > 0.5f);
     if (s_byd_chg_until && s_byd_chg_until >= bend && !changed) return;
+    if (!s_byd_chg_until && !byd_sls_room(c->byd_grid_w)) return;   /* no room at the connection yet */
     uint16_t minutes = (uint16_t)((bend - now + 59) / 60);
     if (minutes < 1) minutes = 1;
     if (minutes > FRONIUS_FORCE_MAX_MIN) minutes = FRONIUS_FORCE_MAX_MIN;
@@ -637,7 +685,8 @@ static void thr_deye(int64_t now, const em_cfg_t *c, float price)
                  !c->thr_on[EM_THR_DEYE] ? "switched off" : s_thr_full[EM_THR_DEYE] ? "target reached" : "price");
         ctl_log("Preisschwelle", "Deye-Ladung endet: %s",
                 !c->thr_on[EM_THR_DEYE] ? "ausgeschaltet" : s_thr_full[EM_THR_DEYE] ? "Ziel erreicht"
-                : hands_off ? "Handbetrieb hat Vorrang" : "Preis über der Schwelle");
+                : hands_off ? "Handbetrieb hat Vorrang"
+                : s_thr_fc ? "nur Prognosepreis, kein echter Preis" : "Preis über der Schwelle");
         s_thr_deye = false;
     }
 }
@@ -645,7 +694,8 @@ static void thr_deye(int64_t now, const em_cfg_t *c, float price)
 static void thr_byd(int64_t now, const em_cfg_t *c, float price)
 {
     float soc  = em_byd_soc_now();
-    bool  want = c->byd_ctrl && now >= s_auto_pause_until &&
+    bool  want = c->byd_ctrl && now >= s_auto_pause_until && now >= s_sls_byd_hold &&
+                 now >= s_byd_wrong_hold &&
                  em_thr_want(c->thr_on[EM_THR_BYD], c->thr_ct[EM_THR_BYD], price, soc,
                              c->thr_soc[EM_THR_BYD], &s_thr_full[EM_THR_BYD]);
     fronius_storage_status_t fs;
@@ -666,6 +716,7 @@ static void thr_byd(int64_t now, const em_cfg_t *c, float price)
                                 fabsf(fs.force_soc - c->thr_soc[EM_THR_BYD]) > 0.5f);
         if (!ours || changed || now - s_thr_byd_at >= THR_RENEW_S) {
             uint16_t w = c->thr_w[EM_THR_BYD];
+            if (!ours && !byd_sls_room(w)) return;               /* no room at the connection yet */
             if (fronius_storage_force_start(FRONIUS_FORCE_CHARGE, w, THR_LIMIT_S / 60, c->thr_soc[EM_THR_BYD], now,
                                             FRONIUS_SRC_THRESHOLD, &s_thr_byd_seq) == ESP_OK) {
                 if (!ours || changed)
@@ -679,18 +730,131 @@ static void thr_byd(int64_t now, const em_cfg_t *c, float price)
         }
     } else if (ours) {
         fronius_storage_force_release(s_thr_byd_seq, s_thr_full[EM_THR_BYD] ? "Ziel der Preisschwelle erreicht"
-                                                                            : "Preis wieder über der Schwelle");
+                                                    : s_thr_fc ? "nur Prognosepreis, kein echter Preis"
+                                                               : "Preis wieder über der Schwelle");
         s_thr_byd_until = 0;
         s_thr_byd_seq   = 0;
     }
 }
 
+/* SLS import guard, second stage (2026-12-24). The first stage throttles the
+ * Deye's charge (modbus_tcp.c). When that is not enough -- the Deye is at its
+ * charge floor, or not charging at all -- and the worst phase still draws
+ * more than 90 % of the SLS rating for two rounds in a row, OUR grid charge
+ * of the BYD ends (plan and price rule) and none starts for SLS_BYD_HOLD_S.
+ * A forced charge started by hand ends too (same breaker), without a pause. */
+#define SLS_BYD_HOLD_S (15 * 60)
+static void sls_byd_tick(int64_t now)
+{
+    static int over_n;
+    uint8_t a = nvs_store_get_sls_a();
+    float p[3], tot = 0, worst;
+    if (a == 0) { over_n = 0; return; }
+    if (modbus_tcp_grid_phases_fresh(p, MB_GRID_MAX_AGE_MS)) {
+        worst = p[0]; if (p[1] > worst) worst = p[1]; if (p[2] > worst) worst = p[2];
+    } else if (modbus_tcp_grid_w_fresh(&tot, MB_GRID_MAX_AGE_MS)) {
+        worst = tot / 3.0f;
+    } else {
+        /* No meter value: a guard that sees nothing lets nothing through.
+         * Two rounds, then our BYD charges end until the meter is back. */
+        over_n = 0;
+        static int blind_n;
+        bool ours_b = s_thr_byd_until || s_byd_chg_until;
+        blind_n = ours_b ? blind_n + 1 : 0;
+        if (blind_n < 2) return;
+        blind_n = 0;
+        ctl_log("SLS-Schutz", "Kein frischer Netzz\xc3\xa4hler-Messwert: BYD-Netzladung beendet, bis der "
+                "Z\xc3\xa4hler wieder misst");
+        if (s_thr_byd_until) {
+            fronius_storage_force_release(s_thr_byd_seq, "SLS-Schutz: kein Netzz\xc3\xa4hler-Messwert");
+            s_thr_byd_until = 0;
+            s_thr_byd_seq   = 0;
+        }
+        if (s_byd_chg_until) byd_grid_stop("SLS-Schutz: kein Netzz\xc3\xa4hler-Messwert");
+        return;
+    }
+    float limit = (float)a * 230.0f * 0.9f;
+    bool deye_can = deye_ctrl_get_mode() == DEYE_MODE_FORCE_CHARGE && !modbus_tcp_sls_import_at_floor();
+    over_n = worst > limit && !deye_can ? over_n + 1 : 0;
+    if (over_n < 2) return;
+    bool ours = s_thr_byd_until || s_byd_chg_until;
+    if (now >= s_sls_byd_hold && ours)
+        ctl_log("SLS-Schutz", "Netzbezug %.1f A je Phase \xc3\xbc" "ber %.1f A (SLS %u A): BYD-Netzladung beendet, "
+                "15 min Pause", worst / 230.0f, limit / 230.0f, (unsigned)a);
+    s_sls_byd_hold = now + SLS_BYD_HOLD_S;
+    if (s_thr_byd_until) {
+        fronius_storage_force_release(s_thr_byd_seq, "SLS-Schutz: Netzbezug zu hoch");
+        s_thr_byd_until = 0;
+        s_thr_byd_seq   = 0;
+    }
+    if (s_byd_chg_until) byd_grid_stop("SLS-Schutz: Netzbezug zu hoch");
+    /* A forced CHARGE someone started by hand draws from the same breaker:
+     * it ends too (a discharge relieves it and stays). */
+    fronius_storage_status_t fs;
+    fronius_storage_get(&fs);
+    if (!ours && fs.force == FRONIUS_FORCE_CHARGE) {
+        ctl_log("SLS-Schutz", "Netzbezug %.1f A je Phase \xc3\xbc" "ber %.1f A (SLS %u A): BYD-Zwangsladen von Hand "
+                "beendet", worst / 230.0f, limit / 230.0f, (unsigned)a);
+        fronius_storage_force_stop("SLS-Schutz: Netzbezug zu hoch");
+    }
+}
+
+/* The BYD runs AGAINST our grid charge (2026-12-24: the Fronius held
+ * StorCtl_Mod 3, OutWRte -65 %, ChaGriSet 1 -- read back as written -- and
+ * discharged at exactly the 5 kW of the order, ChaSt DISCHARGING). The
+ * registers are no proof; what the battery does is. After 2 min: withdraw
+ * the order and set it again after a pause, once. If it runs against it
+ * again within 30 min: the grid charge ends for an hour, with a log line.
+ * Only our own charges -- the operator's forced mode is left alone. */
+#define BYD_WRONG_AFTER_S  120
+#define BYD_WRONG_RETRY_S  60
+#define BYD_WRONG_GIVEUP_S (60 * 60)
+#define BYD_WRONG_FORGET_S (30 * 60)
+static void byd_wrong_tick(int64_t now)
+{
+    uint32_t since = 0; float w = NAN;
+    bool ours = s_thr_byd_until || s_byd_chg_until;
+    if (s_byd_wrong_n && s_byd_wrong_last && now - s_byd_wrong_last > BYD_WRONG_FORGET_S && now >= s_byd_wrong_hold)
+        s_byd_wrong_n = 0;
+    if (!ours || ctl_who_effect_byd(&since, &w) != CTL_FX_WRONG || since < BYD_WRONG_AFTER_S) return;
+    s_byd_wrong_last = now;
+    s_byd_wrong_n++;
+    bool give_up = s_byd_wrong_n >= 2;
+    s_byd_wrong_hold = now + (give_up ? BYD_WRONG_GIVEUP_S : BYD_WRONG_RETRY_S);
+    if (give_up)
+        ctl_log("BYD-Pr\xc3\xbc" "fung", "BYD entl\xc3\xa4" "dt wieder trotz Ladeauftrag (%.1f kW seit %u s): "
+                "Netzladung beendet, 60 min Pause. Einstellungen am Fronius pr\xc3\xbc" "fen.",
+                isfinite(w) ? fabsf(w) / 1000.0f : 0.0f, (unsigned)since);
+    else
+        ctl_log("BYD-Pr\xc3\xbc" "fung", "BYD arbeitet gegen den Ladeauftrag (%.1f kW seit %u s): Auftrag "
+                "zur\xc3\xbc" "ckgenommen, in 60 s neu gesetzt", isfinite(w) ? fabsf(w) / 1000.0f : 0.0f,
+                (unsigned)since);
+    const char *why = give_up ? "BYD arbeitet wiederholt gegen den Auftrag" : "BYD arbeitet gegen den Auftrag";
+    if (s_thr_byd_until) {
+        fronius_storage_force_release(s_thr_byd_seq, why);
+        s_thr_byd_until = 0;
+        s_thr_byd_seq   = 0;
+    }
+    if (s_byd_chg_until) byd_grid_stop(why);
+}
+
 /* Both thresholds, every tick and in every mode -- before the plan acts. */
 static void thr_tick(int64_t now, const em_cfg_t *c)
 {
+    sls_byd_tick(now);
+    byd_wrong_tick(now);
     static EXT_RAM_BSS_ATTR price_set_t ps;
     price_feed_get(&ps);
     float price = em_series_at(&ps.total, now);
+    /* Only a REAL price (the auction's) may start or keep a charge from the
+     * grid. A forecast is no price: on 2026-12-24 a two-day-old one stood
+     * at 33 ct while Tibber billed 20 -- with the next stale forecast the
+     * other way round the rule would charge at the dearest hour. A forecast
+     * reads as "above the threshold" (a known price, not an unknown one:
+     * a running charge ends instead of going on). */
+    bool real = isfinite(price) && now >= ps.total.t0 && (now - ps.total.t0) / EM_SLOT_S < (int64_t)ps.known;
+    s_thr_fc = isfinite(price) && !real;
+    if (s_thr_fc) price = EM_THR_FC_CT;
     thr_deye(now, c, price);
     thr_byd(now, c, price);
     /* While the Deye charges for the threshold, the BYD must not feed it
@@ -856,7 +1020,7 @@ static void price_signals(const price_set_t *ps, int64_t now, int w, bool *cheap
     if (i0 < 0) return;
     float p_now = ps->total.v[i0];
     /* the cheapest quarter of the next 24 h */
-    static float v[96];
+    static EXT_RAM_BSS_ATTR float v[96];
     int n = 0;
     for (int i = i0; i < ps->total.n && n < 96; i++) if (isfinite(ps->total.v[i])) v[n++] = ps->total.v[i];
     if (n >= 8 && isfinite(p_now)) {
@@ -906,6 +1070,7 @@ static void problems(int64_t now, const em_cfg_t *c, const price_set_t *ps, cons
                       o_ = strlen(out); snprintf(out + o_, n - o_, __VA_ARGS__); } while (0)
     /* Not something that settles by itself: said at once. */
     if (s_feeds_off) ADD("Internetabrufe ausgesetzt (eingeschr\xc3\xa4nkter Betrieb)");
+    if (s_feed_trouble_txt[0]) ADD("%s", s_feed_trouble_txt);
     if (nvs_store_degraded()) ADD("Einstellungsspeicher nicht lesbar \xe2\x80\x93 keine Automatik");
     if (s_rsv_del_pending) ADD("Reserve abgelaufen, L\xc3\xb6schen ausstehend (Speichern fehlgeschlagen)");
     if (now - boot < 600) return;                 /* settle after a restart */
@@ -999,7 +1164,7 @@ static void describe(int64_t now)
     float pv_today = 0, pv_tom = 0;
     for (int k = 0; k < pv.n; k++) { pv_today += pv.p[k].kwh_today; pv_tom += pv.p[k].kwh_tomorrow; }
 
-    static em_cfg_t c;
+    static EXT_RAM_BSS_ATTR em_cfg_t c;
     em_cfg_get(&c);
     bool cheap; int64_t wf, wt; float wavg;
     price_signals(&ps, now, (c.win_hours ? c.win_hours : EM_DEF_WIN_HOURS) * 4, &cheap, &wf, &wt, &wavg);
@@ -1245,12 +1410,15 @@ static int64_t       s_feed_try_ms;        /* uptime of the last attempt to crea
 #define FEED_RETRY_MS 60000
 static void feeds_run(int64_t now)
 {
-    static em_cfg_t fc;
+    static EXT_RAM_BSS_ATTR em_cfg_t fc;
     em_cfg_get(&fc);
     price_feed_tick(now);
     pv_forecast_tick(now);
     load_weather_tick(now, &fc);
 }
+
+/* Uptime (ms) at which the feed task last finished a pass; 0 = no task. */
+static volatile int64_t s_feed_beat_ms;
 
 static void feed_task(void *arg)
 {
@@ -1258,6 +1426,7 @@ static void feed_task(void *arg)
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(TICK_MS));
         feeds_run((int64_t)time(NULL));
+        s_feed_beat_ms = esp_timer_get_time() / 1000;
     }
 }
 
@@ -1273,6 +1442,7 @@ static void feed_task_create(void)
         s_feeds_off = true;
         return;
     }
+    s_feed_beat_ms = esp_timer_get_time() / 1000;
     if (s_feeds_off) {
         ESP_LOGW(TAG, "feed task created after all -- fetches resume");
         ctl_log("Meldung", "Entwarnung: Internetabrufe laufen wieder");
@@ -1281,6 +1451,104 @@ static void feed_task_create(void)
 }
 
 bool em_mgr_feeds_suspended(void) { return s_feeds_off; }
+
+/* ------------------------------ feed watchdog ----------------------------
+ * The fetches can stop while their task exists:
+ *  - the task hangs inside a request: no pass completes;
+ *  - every request is postponed for lack of internal RAM (https_get). Build
+ *    442 ran like that from 22.12. to 24.12.2026: no Tibber price and no
+ *    new forecast for a whole day, the plan and the price rule worked on a
+ *    two-day-old forecast, and nothing said so.
+ * After FEED_WARN_MS either one is reported (problems line, "Wer regelt
+ * gerade?", control log). After FEED_RESTART_MS the device restarts -- a
+ * fresh heap ended the 2026-12-24 case -- but only while nothing is forced:
+ * the Deye on Normal, no forced mode at the display, no BYD force, nothing
+ * owed to the Fronius. Otherwise it waits for that. The reason survives the
+ * restart in LP RAM and goes into the control log after it. */
+#define FEED_WARN_MS    (20LL * 60 * 1000)
+#define FEED_RESTART_MS (60LL * 60 * 1000)
+#define FEED_WD_MAGIC   0x46454544u                    /* "FEED" */
+typedef struct {
+    uint32_t magic;
+    char     why[100];
+} feed_wd_t;
+_Static_assert(sizeof(feed_wd_t) <= sizeof(g_keep_ram.wd), "feed_wd_t fits its keep area");
+/* The keep area is only ever accessed through this type (a pointer, not a
+ * cast in every expression: no strict-aliasing warning). */
+static feed_wd_t *wd_keep(void) { return (feed_wd_t *)(void *)g_keep_ram.wd; }
+#define s_wd_keep (*wd_keep())
+static uint8_t s_feed_trouble;               /* 0 none, 1 hangs, 2 postponed (em task) */
+static bool    s_feed_restart_held;          /* "restart waits" logged once            */
+
+static void feed_watch(void)
+{
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    int64_t beat = s_feed_beat_ms, pp = https_postponed_since_ms(), since = 0;
+    uint8_t t = 0;
+    if (s_feed_task && beat && now_ms - beat >= FEED_WARN_MS)  { t = 1; since = beat; }
+    else if (s_feed_task && pp && now_ms - pp >= FEED_WARN_MS) { t = 2; since = pp; }
+    char txt[96] = "";
+    if (t == 1)
+        snprintf(txt, sizeof(txt), "Internetabrufe h\xc3\xa4ngen seit %lld min", (long long)((now_ms - since) / 60000));
+    else if (t == 2)
+        snprintf(txt, sizeof(txt), "Internetabrufe seit %lld min verschoben (zu wenig interner Speicher)",
+                 (long long)((now_ms - since) / 60000));
+    lock();
+    snprintf(s_feed_trouble_txt, sizeof(s_feed_trouble_txt), "%s", txt);
+    unlock();
+    if (t != s_feed_trouble) {
+        if (t) {
+            ESP_LOGE(TAG, "feed watchdog: %s", t == 1 ? "the feed task hangs" : "every request is postponed");
+            ctl_log("Meldung", "Beginn: %s \xe2\x80\x93 Preise und Prognosen veralten", txt);
+        } else {
+            ESP_LOGW(TAG, "feed watchdog: fetches run again");
+            ctl_log("Meldung", "Entwarnung: Internetabrufe laufen wieder");
+        }
+        s_feed_trouble      = t;
+        s_feed_restart_held = false;
+    }
+    if (!t || now_ms - since < FEED_RESTART_MS) return;
+
+    static EXT_RAM_BSS_ATTR fronius_storage_status_t fs;
+    deye_force_t df;
+    deye_force_get(&df);
+    fronius_storage_get(&fs);
+    if (deye_ctrl_get_mode() != DEYE_MODE_NORMAL || df.mode != DEYE_FORCE_OFF || fs.forcing ||
+        fronius_storage_owed()) {
+        if (!s_feed_restart_held) {
+            ESP_LOGW(TAG, "feed watchdog: restart waits until nothing is forced");
+            ctl_log("Meldung", "Neustart wegen h\xc3\xa4ngender Internetabrufe wartet, bis kein Zwangsbetrieb mehr l\xc3\xa4uft");
+            s_feed_restart_held = true;
+        }
+        return;
+    }
+    s_wd_keep.magic = FEED_WD_MAGIC;
+    snprintf(s_wd_keep.why, sizeof(s_wd_keep.why), "%s", txt);
+    ESP_LOGE(TAG, "feed watchdog: restarting (%s)", txt);
+    ctl_log("Meldung", "Neustart: %s", txt);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+}
+
+/* After a restart by the watchdog: say so once. Clears the record. */
+static void feed_watch_boot(void)
+{
+    if (s_wd_keep.magic != FEED_WD_MAGIC) return;
+    s_wd_keep.why[sizeof(s_wd_keep.why) - 1] = '\0';
+    ESP_LOGW(TAG, "restarted by the feed watchdog: %s", s_wd_keep.why);
+    ctl_log("Meldung", "Neustart durch den Abruf-W\xc3\xa4" "chter (%s)", s_wd_keep.why);
+    memset(&s_wd_keep, 0, sizeof(s_wd_keep));
+}
+
+bool em_mgr_feeds_trouble(char *out, size_t len)
+{
+    if (!out || !len) return false;
+    if (!s_lock) { out[0] = '\0'; return false; }
+    lock();
+    snprintf(out, len, "%s", s_feed_trouble_txt);
+    unlock();
+    return out[0] != '\0';
+}
 
 /* The reserve is gone or not computed: nothing of it stays in the plan. */
 static void rsv_void(uint8_t state)
@@ -1348,10 +1616,11 @@ static void em_round(void)
     int64_t now = (int64_t)time(NULL);
     /* The operator's locks first and in every state -- also before the
      * clock is set: a lock "until lifted" must not lapse after a restart. */
-    static em_cfg_t lc;
+    static EXT_RAM_BSS_ATTR em_cfg_t lc;
     em_cfg_get(&lc);
     bat_lock_tick(now, lc.byd_ctrl);
     if (!s_feed_task && s_round_ms - s_feed_try_ms >= FEED_RETRY_MS) feed_task_create();
+    feed_watch();
     if (now < CLOCK_OK) {
         /* No clock yet (cold start, time server unreachable): what a
          * previous run left in the Fronius is still taken back, and the
@@ -1364,7 +1633,7 @@ static void em_round(void)
     }
     deye_force_tick(now);
 
-    static em_cfg_t c;
+    static EXT_RAM_BSS_ATTR em_cfg_t c;
     em_cfg_get(&c);
     lock(); s_st.mode = c.mode; unlock();
     /* F11: the price of THIS moment, determined before anything is recorded
@@ -1489,6 +1758,7 @@ void em_mgr_start(void)
         ESP_LOGE(TAG, "no mutex -- energy manager NOT started");
         return;
     }
+    feed_watch_boot();
     memset(&s_st, 0, sizeof(s_st));
     s_st.price_now_ct = s_st.ren_now_pct = s_st.solar_now_pct = s_st.wind_now_pct = NAN;
     s_st.pv_today_kwh = s_st.pv_tomorrow_kwh = s_st.deye_soc = NAN;
@@ -1652,7 +1922,7 @@ void em_mgr_request(const char *what)
 bool em_mgr_rsv_preview(uint8_t soc, uint32_t until, em_rsv_out_t *out, int64_t *t0, em_rsv_win_t *win)
 {
     if (!out || !s_lock) return false;
-    static em_cfg_t pc;                /* httpd task only */
+    static EXT_RAM_BSS_ATTR em_cfg_t pc;                /* httpd task only */
     static EXT_RAM_BSS_ATTR uint8_t pm[EM_MAX_SLOTS];
     em_cfg_get(&pc);
     int64_t now = (int64_t)time(NULL);

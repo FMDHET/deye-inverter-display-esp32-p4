@@ -14,7 +14,7 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
  * the TLS handshakes need (see the note in modbus_tcp.h on the socket pool). */
 static EXT_RAM_BSS_ATTR mbt_rec_t s_ring[MBT_RING];
 static uint32_t    s_seq;                    /* last assigned               */
-static mbt_stats_t s_win[MBT_DEVS], s_tot[MBT_DEVS];
+static EXT_RAM_BSS_ATTR mbt_stats_t s_win[MBT_DEVS], s_tot[MBT_DEVS];
 static uint32_t    s_last_req_up[MBT_DEVS];  /* 0 = none yet                */
 static uint8_t     s_level, s_mask = 0xFF;
 static bool        s_inited;                 /* stats start at the first record */

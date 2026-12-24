@@ -37,3 +37,9 @@ esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, i
  * https_resume(). Returns false if it could not get hold of the lock. */
 bool https_pause(uint32_t wait_ms);
 void https_resume(void);
+
+/* Since when (uptime, ms) every request has been postponed for lack of
+ * internal RAM -- 0 while the last one got to start. Build 442 ran a whole
+ * day like this (2026-12-23): every fetch postponed, the prices went stale,
+ * and nothing said so. The energy manager watches it. */
+int64_t https_postponed_since_ms(void);

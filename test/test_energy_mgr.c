@@ -103,6 +103,12 @@ esp_err_t em_cfg_rsv_clear(void)
     return ESP_OK;
 }
 
+/* ---- SLS import guard (second stage) ---- */
+static uint8_t f_sls_a;
+static bool    f_imp_floor;
+uint8_t nvs_store_get_sls_a(void) { return f_sls_a; }
+bool modbus_tcp_sls_import_at_floor(void) { return f_imp_floor; }
+
 /* ---- feeds ---- */
 static price_set_t f_ps;
 static pv_fc_t     f_pv;
@@ -192,7 +198,10 @@ void fronius_storage_get(fronius_storage_status_t *out) { *out = f_fs; }
 void fronius_storage_tick(int64_t now) { (void)now; }
 bool fronius_storage_owed(void) { return false; }
 void fronius_storage_set_charge_cap(uint8_t p) { (void)p; }
-void fronius_storage_force_stop(const char *why) { (void)why; }
+static int f_force_stops;
+void fronius_storage_force_stop(const char *why) { (void)why; f_force_stops++; }
+static int f_reserve_w, f_reserves;
+void modbus_tcp_sls_import_reserve(int w) { f_reserve_w = w; f_reserves++; }
 esp_err_t fronius_storage_block_discharge(bool on, uint16_t s)
 {
     (void)s;
@@ -247,9 +256,10 @@ void ctl_log(const char *src, const char *fmt, ...)
     snprintf(f_log + o, sizeof(f_log) - o, "[%s] %s\n", src, line);
 }
 static uint8_t f_fx_byd;
+static uint32_t f_fx_byd_since = 600;
 void    ctl_who_effect_tick(void) {}
 uint8_t ctl_who_effect(uint32_t *s, float *w) { (void)s; (void)w; return CTL_FX_NONE; }
-uint8_t ctl_who_effect_byd(uint32_t *s, float *w) { (void)s; (void)w; return f_fx_byd; }
+uint8_t ctl_who_effect_byd(uint32_t *s, float *w) { if (s) *s = f_fx_byd_since; if (w) *w = 5000.0f; return f_fx_byd; }
 void cJSON_InitHooks(cJSON_Hooks *h) { (void)h; }
 
 #include "../main/energy_mgr.c"
@@ -300,7 +310,7 @@ static void fresh(void)
     f_applies = f_releases = f_retunes = 0;
     f_apply_rc = f_retune_rc = ESP_OK; f_retune_swaps = false;
     f_starts = f_force_releases = f_block_on = f_block_off = 0; f_blocked = false;
-    f_h_src = f_h_conf = 0; f_fx_byd = CTL_FX_NONE;
+    f_h_src = f_h_conf = 0; f_fx_byd = CTL_FX_NONE; f_fx_byd_since = 600;
     f_log[0] = '\0';
     f_feed_task_fails = false; f_feed_task_tries = 0;
 
@@ -315,6 +325,12 @@ static void fresh(void)
     s_byd_n = 0; s_byd_t0 = 0; s_byd_chg_want = false; s_byd_chg_until = 0; s_byd_seq = s_thr_byd_seq = 0;
     s_rsv_hold = false; s_thr_deye = false; s_thr_byd_until = 0; s_thr_blk = false;
     s_rsv_del_pending = false; s_rsv_del_try_ms = 0;
+    s_feed_beat_ms = 0; s_feed_trouble = 0; s_feed_trouble_txt[0] = '\0'; s_feed_restart_held = false;
+    s_thr_fc = false; fake_https_postponed_ms = 0;
+    s_sls_byd_hold = 0; f_sls_a = 0; f_imp_floor = false;
+    s_byd_wrong_hold = 0; s_byd_wrong_n = 0; s_byd_wrong_last = 0;
+    f_force_stops = 0; f_reserve_w = 0; f_reserves = 0;
+    fake_grid_fresh = false; fake_grid_phases_fresh = false;
     s_thr_full[0] = s_thr_full[1] = false; s_thr_deye_off_until = 0; s_thr_deye_at = 0;
     memset(&s_plan, 0, sizeof(s_plan)); memset(&s_in, 0, sizeof(s_in));
     em_mgr_start();
@@ -1137,6 +1153,225 @@ static void test_deye_soc_needs_its_flag(void)
     CHECK_F(st.deye_soc, 55.0, 0);
 }
 
+/* ------------------- 2026-12-24: stale prices, stuck feeds ------------------ */
+
+/* The price rule charges at a REAL price only: a forecast neither starts a
+ * charge nor keeps one going. */
+static void test_price_threshold_needs_a_real_price(void)
+{
+    fresh();
+    f_cfg.mode = EM_MODE_OFF;
+    f_cfg.thr_on[EM_THR_DEYE] = 1; f_cfg.thr_ct[EM_THR_DEYE] = 40.0f;
+    f_cfg.thr_w[EM_THR_DEYE] = 3000; f_cfg.thr_soc[EM_THR_DEYE] = 80;
+    f_ps.known = 0;                                    /* 30 ct, but only forecast */
+    round_at(T0 + 60);
+    CHECK_I(f_applies, 0);
+    CHECK(!st.thr_active[EM_THR_DEYE]);
+    f_ps.known = 96;                                   /* the auction's price: it charges */
+    round_at(T0 + 70);
+    CHECK_I(f_applies, 1);
+    CHECK(st.thr_active[EM_THR_DEYE]);
+    f_ps.known = 0;                                    /* forecast again: the charge ends */
+    round_at(T0 + 80);
+    CHECK_I(f_releases, 1);
+    CHECK(!st.thr_active[EM_THR_DEYE]);
+    CHECK(strstr(f_log, "Prognose") != NULL);
+}
+
+/* The plan ends where the real prices end once the forecast is older than
+ * 12 h; a fresh forecast is planned with. */
+static void test_stale_forecast_is_not_planned_with(void)
+{
+    fresh();
+    f_ps.known = 8;                                    /* two hours real ... */
+    f_ps.fc_fetched = T0 - 13 * 3600;                  /* ... the rest a 13 h old forecast */
+    f_rev++;
+    round_at(T0 + 60);
+    CHECK(plan.n > 0);
+    CHECK(plan.n <= 8);
+    fresh();
+    f_ps.known = 8;
+    f_ps.fc_fetched = T0 - 3600;                       /* fresh: planned with */
+    f_rev++;
+    round_at(T0 + 60);
+    CHECK(plan.n > 8);
+}
+
+/* The feeds stop (a hang, or every request postponed): reported after
+ * 20 min, a restart after an hour -- not while something is forced. */
+static void test_feed_watchdog(void)
+{
+    char tr[96];
+    fresh();
+    *fake_restart_count() = 0;
+    round_at(T0 + 60);
+    CHECK(!em_mgr_feeds_trouble(tr, sizeof(tr)));
+    /* every request postponed; the task itself goes round */
+    fake_https_postponed_ms = fake_now_us / 1000;
+    for (int i = 0; i < 21; i++) {
+        fake_time_advance_ms(60000);
+        s_feed_beat_ms = fake_now_us / 1000;
+        round_at(T0 + 120 + i * 60);
+    }
+    CHECK(em_mgr_feeds_trouble(tr, sizeof(tr)));
+    CHECK(strstr(tr, "verschoben") != NULL);
+    CHECK(strstr(st.problems, "verschoben") != NULL);
+    CHECK_I(*fake_restart_count(), 0);
+    /* an hour, but a BYD force runs: it waits */
+    f_fs.forcing = true;
+    for (int i = 0; i < 41; i++) {
+        fake_time_advance_ms(60000);
+        s_feed_beat_ms = fake_now_us / 1000;
+        round_at(T0 + 1500 + i * 60);
+    }
+    CHECK_I(*fake_restart_count(), 0);
+    f_fs.forcing = false;
+    round_at(T0 + 4000);
+    CHECK_I(*fake_restart_count(), 1);
+    CHECK(strstr(s_wd_keep.why, "verschoben") != NULL);
+    /* back: the warning goes, and the next start says why it restarted */
+    fake_https_postponed_ms = 0;
+    s_feed_beat_ms = fake_now_us / 1000;
+    round_at(T0 + 4010);
+    CHECK(!em_mgr_feeds_trouble(tr, sizeof(tr)));
+    feed_watch_boot();
+    CHECK(strstr(f_log, "Abruf-W") != NULL);
+    CHECK(s_wd_keep.magic == 0);
+
+    /* the task itself hangs: no pass for 20 min */
+    fresh();
+    *fake_restart_count() = 0;
+    fake_https_postponed_ms = 0;
+    round_at(T0 + 60);
+    fake_time_advance_ms(21 * 60000);
+    round_at(T0 + 1400);
+    CHECK(em_mgr_feeds_trouble(tr, sizeof(tr)));
+    CHECK(strstr(tr, "h\xc3\xa4ngen") != NULL);
+    *fake_restart_count() = 0;
+}
+
+/* 2026-12-24: car 11 kW + both batteries from the grid tripped the 35 A SLS.
+ * Once the Deye cannot give more (at its floor, or not charging), the BYD's
+ * grid charge of ours ends and none starts for 15 min. */
+static void test_sls_guard_takes_the_byd_charge(void)
+{
+    fresh();
+    f_cfg.mode = EM_MODE_OFF;
+    f_cfg.thr_on[EM_THR_BYD] = 1; f_cfg.thr_ct[EM_THR_BYD] = 40.0f;
+    f_cfg.thr_w[EM_THR_BYD] = 3000; f_cfg.thr_soc[EM_THR_BYD] = 100;
+    f_sls_a = 35;
+    fake_grid_phases_fresh = true; fake_grid_fresh = true;
+    fake_grid_phases[0] = fake_grid_phases[1] = fake_grid_phases[2] = 5000.0f;   /* 21.7 A */
+    round_at(T0 + 60);
+    CHECK_I(f_starts, 1);                              /* the price rule charges the BYD */
+    CHECK(s_thr_byd_until != 0);
+    fake_grid_phases[1] = 9200.0f;                     /* L2 at 40 A, the Deye not charging */
+    round_at(T0 + 70);
+    CHECK_I(f_force_releases, 0);                      /* one round is not yet enough */
+    round_at(T0 + 80);
+    CHECK_I(f_force_releases, 1);
+    CHECK(s_thr_byd_until == 0);
+    CHECK(strstr(f_log, "SLS-Schutz") != NULL);
+    fake_grid_phases[1] = 5000.0f;                     /* back under: no restart for 15 min */
+    for (int i = 0; i < 10; i++) round_at(T0 + 90 + i * 10);
+    CHECK_I(f_starts, 1);
+    round_at(T0 + 80 + SLS_BYD_HOLD_S + 10);
+    CHECK_I(f_starts, 2);
+    /* the Deye can still give: the first stage acts, the BYD stays */
+    fresh();
+    f_cfg.mode = EM_MODE_OFF;
+    f_cfg.thr_on[EM_THR_BYD] = 1; f_cfg.thr_ct[EM_THR_BYD] = 40.0f;
+    f_cfg.thr_w[EM_THR_BYD] = 3000; f_cfg.thr_soc[EM_THR_BYD] = 100;
+    f_sls_a = 35; fake_grid_phases_fresh = true;
+    fake_grid_phases[0] = fake_grid_phases[1] = fake_grid_phases[2] = 5000.0f;
+    f_cs.mode = DEYE_MODE_FORCE_CHARGE;
+    round_at(T0 + 50);                                 /* it starts while there is room */
+    CHECK_I(f_starts, 1);
+    fake_grid_phases[0] = fake_grid_phases[1] = fake_grid_phases[2] = 9200.0f;
+    for (int i = 0; i < 4; i++) round_at(T0 + 60 + i * 10);
+    CHECK_I(f_force_releases, 0);
+    f_imp_floor = true;                                /* ... until it is at its floor */
+    for (int i = 0; i < 2; i++) round_at(T0 + 100 + i * 10);
+    CHECK_I(f_force_releases, 1);
+}
+
+static void test_byd_against_the_order_is_retried_once_then_given_up(void)
+{
+    fresh();
+    f_cfg.mode = EM_MODE_OFF;
+    f_cfg.thr_on[EM_THR_BYD] = 1; f_cfg.thr_ct[EM_THR_BYD] = 40.0f;
+    f_cfg.thr_w[EM_THR_BYD] = 3000; f_cfg.thr_soc[EM_THR_BYD] = 100;
+    round_at(T0 + 60);
+    CHECK_I(f_starts, 1);
+    f_fx_byd = CTL_FX_WRONG; f_fx_byd_since = 30;      /* not yet 2 min */
+    round_at(T0 + 70);
+    CHECK_I(f_force_releases, 0);
+    f_fx_byd_since = 130;
+    round_at(T0 + 80);
+    CHECK_I(f_force_releases, 1);                      /* withdrawn ... */
+    CHECK(strstr(f_log, "neu gesetzt") != NULL);
+    f_fx_byd = CTL_FX_OK;
+    round_at(T0 + 100);
+    CHECK_I(f_starts, 1);                              /* ... the pause ... */
+    round_at(T0 + 80 + BYD_WRONG_RETRY_S + 10);
+    CHECK_I(f_starts, 2);                              /* ... and set again once */
+    f_fx_byd = CTL_FX_WRONG;
+    round_at(T0 + 400);
+    CHECK_I(f_force_releases, 2);                      /* again: given up for an hour */
+    CHECK(strstr(f_log, "60 min Pause") != NULL);
+    f_fx_byd = CTL_FX_OK;
+    for (int i = 0; i < 10; i++) round_at(T0 + 500 + i * 60);
+    CHECK_I(f_starts, 2);
+    round_at(T0 + 400 + BYD_WRONG_GIVEUP_S + 10);
+    CHECK_I(f_starts, 3);
+}
+
+static void test_byd_charge_starts_only_with_room_at_the_connection(void)
+{
+    fresh();
+    f_cfg.mode = EM_MODE_OFF;
+    f_cfg.thr_on[EM_THR_BYD] = 1; f_cfg.thr_ct[EM_THR_BYD] = 40.0f;
+    f_cfg.thr_w[EM_THR_BYD] = 3000; f_cfg.thr_soc[EM_THR_BYD] = 100;
+    f_sls_a = 35;                                      /* limit 7245 W a phase */
+    fake_grid_phases_fresh = false; fake_grid_fresh = false;
+    round_at(T0 + 60);
+    CHECK_I(f_starts, 0);                              /* no meter value: no start */
+    fake_grid_phases_fresh = true; fake_grid_fresh = true;
+    fake_grid_phases[0] = fake_grid_phases[1] = fake_grid_phases[2] = 6500.0f;   /* 1335 W free */
+    round_at(T0 + 70);
+    CHECK_I(f_starts, 0);                              /* 3 kW do not fit */
+    CHECK_I(f_reserves, 0);                            /* nobody who could give */
+    f_cs.mode = DEYE_MODE_FORCE_CHARGE;                /* the Deye charges: it is asked to make room */
+    round_at(T0 + 80);
+    CHECK_I(f_starts, 0);
+    CHECK_I(f_reserve_w, 3000);
+    fake_grid_phases[0] = fake_grid_phases[1] = fake_grid_phases[2] = 5500.0f;   /* it did */
+    round_at(T0 + 90);
+    CHECK_I(f_starts, 1);
+    /* the meter falls silent while it charges: two rounds, then it ends */
+    fake_grid_phases_fresh = false; fake_grid_fresh = false;
+    round_at(T0 + 100);
+    CHECK_I(f_force_releases, 0);
+    round_at(T0 + 110);
+    CHECK_I(f_force_releases, 1);
+    CHECK(strstr(f_log, "Kein frischer") != NULL);
+    round_at(T0 + 120);
+    CHECK_I(f_starts, 1);                              /* and no new one without it */
+}
+
+static void test_sls_guard_ends_a_byd_charge_by_hand(void)
+{
+    fresh();
+    f_cfg.mode = EM_MODE_OFF;
+    f_sls_a = 35; fake_grid_phases_fresh = true; fake_grid_fresh = true;
+    fake_grid_phases[0] = fake_grid_phases[1] = fake_grid_phases[2] = 9200.0f;
+    f_fs.force = FRONIUS_FORCE_CHARGE; f_fs.force_seq = 77;      /* not ours */
+    round_at(T0 + 60);
+    CHECK_I(f_force_stops, 0);
+    round_at(T0 + 70);
+    CHECK_I(f_force_stops, 1);
+}
+
 int main(void)
 {
     RUN(test_without_the_feed_task_nothing_is_fetched_here);
@@ -1158,5 +1393,12 @@ int main(void)
     RUN(test_expired_reserve_is_removed_only_when_the_store_took_it);
     RUN(test_f11_price_of_now);
     RUN(test_deye_soc_needs_its_flag);
+    RUN(test_price_threshold_needs_a_real_price);
+    RUN(test_stale_forecast_is_not_planned_with);
+    RUN(test_feed_watchdog);
+    RUN(test_sls_guard_takes_the_byd_charge);
+    RUN(test_byd_against_the_order_is_retried_once_then_given_up);
+    RUN(test_byd_charge_starts_only_with_room_at_the_connection);
+    RUN(test_sls_guard_ends_a_byd_charge_by_hand);
     return t_report("energy_mgr");
 }

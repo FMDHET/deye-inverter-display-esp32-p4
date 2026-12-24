@@ -1,4 +1,5 @@
 #include "wifi_mgr.h"
+#include "esp_attr.h"
 #include "nvs_store.h"
 
 #include <string.h>
@@ -55,7 +56,7 @@ static char             s_ap_ip[16];
 static int8_t           s_rssi;
 static bool             s_ap_active;
 static bool             s_scan_busy;
-static wifi_mgr_ap_t    s_scan_results[SCAN_MAX_APS];
+static EXT_RAM_BSS_ATTR wifi_mgr_ap_t    s_scan_results[SCAN_MAX_APS];
 static size_t           s_scan_count;
 static TimerHandle_t    s_fallback_timer;
 static TimerHandle_t    s_reconnect_timer;   /* throttled STA retry in AP fallback */
@@ -393,7 +394,7 @@ static void netwd_timer_cb(TimerHandle_t t)
  * under one name). Blocking scan on the worker; false when there is none. */
 static bool pick_other_bssid(const char *ssid, uint8_t out[6])
 {
-    static wifi_ap_record_t recs[SCAN_MAX_APS];    /* ~3 kB: not on the stack */
+    static EXT_RAM_BSS_ATTR wifi_ap_record_t recs[SCAN_MAX_APS];    /* ~3 kB: not on the stack */
     wifi_scan_config_t cfg = { .ssid = (uint8_t *)ssid, .show_hidden = false,
                                .scan_type = WIFI_SCAN_TYPE_ACTIVE };
     s_own_scan = true;
@@ -605,7 +606,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
             /* static, NOT on the stack: this handler runs on the small
              * sys_evt task stack (~2.3 KB) and wifi_ap_record_t[32] is
              * ~3 KB -- a stack array here overflows it and panics. */
-            static wifi_ap_record_t recs[SCAN_MAX_APS];
+            static EXT_RAM_BSS_ATTR wifi_ap_record_t recs[SCAN_MAX_APS];
             if (s_own_scan) break;          /* pick_other_bssid() reads its own result */
             esp_wifi_scan_get_ap_records(&n, recs);
             s_scan_count = 0;

@@ -1,3 +1,4 @@
+#include <stdarg.h>
 #include "harness.h"
 
 /* What the energy in the batteries cost. Efficiencies are the Deye's measured
@@ -45,6 +46,14 @@ void modbus_tcp_get_status(modbus_tcp_status_t *out) { *out = f_ts; }
 bool modbus_tcp_grid_w_fresh(float *w, uint32_t max_age_ms) { (void)max_age_ms; if (w) *w = f_grid_w; return f_grid_ok; }
 
 #include "../main/bat_cost.c"
+
+static char f_ctl[256];
+void ctl_log(const char *src, const char *fmt, ...)
+{
+    (void)src;
+    va_list ap; va_start(ap, fmt); vsnprintf(f_ctl, sizeof(f_ctl), fmt, ap); va_end(ap);
+}
+
 
 #define EC 0.9306f
 #define ED 0.8964f
@@ -578,6 +587,36 @@ static void test_price_gap_is_not_valued(void)
     CHECK_F(vw.deye.st.grid_kwh, a.deye.st.grid_kwh, 1e-9);
 }
 
+/* The operator's correction (2026-12-24): price and cost counter of ONE
+ * battery, on the next tick, saved at once; refused for a battery without
+ * a price or a value outside the band. */
+static void test_fix_by_hand(void)
+{
+    world();
+    step(30.0f);
+    f_live.bat_p = -3000.0f; f_grid_w = 4000.0f;
+    for (int i = 0; i < 90; i++) step(30.0f);
+    double byd0 = s_rec.byd.ct, c0 = vw.deye.st.cost_ct;
+    int saves = f_saves;
+    CHECK(!bat_cost_fix(2, 20.0f, 0));
+    CHECK(!bat_cost_fix(0, 5000.0f, 0));
+    CHECK(bat_cost_fix(0, 20.0f, -0.10f));
+    CHECK(!bat_cost_fix(1, 20.0f, 0));                       /* the first still waits: refused */
+    step(30.0f);                                             /* applied, then this step at 30 ct */
+    CHECK(f_saves > saves);
+    CHECK(strstr(f_ctl, "Deye") != NULL);
+    CHECK_F(s_rec.byd.ct, byd0, 1e-12);                      /* the other battery untouched */
+    f_live.bat_p = 0.0f;                                     /* idle: the price stays as set */
+    step(30.0f);
+    CHECK_F(vw.deye.out_ct, 20.0, 0.5);
+    CHECK(vw.deye.st.cost_ct < c0 - 9.0);                    /* -0.10 EUR (+ one step at 30 ct) */
+    /* cost only, the price kept */
+    double ct1 = s_rec.deye.ct;
+    CHECK(bat_cost_fix(0, NAN, 0.5f));
+    step(30.0f);
+    CHECK_F(s_rec.deye.ct, ct1, 1e-9);
+}
+
 /* F04: the RTU reader's flag. bat_soc_ok false: bat_soc is NAN or an OLDER
  * value -- no content from it, even when it looks like a percentage. */
 static void test_deye_content_needs_the_soc_flag(void)
@@ -613,5 +652,6 @@ int main(void)
     RUN(test_battery_value_needs_a_real_soc);
     RUN(test_price_gap_is_not_valued);
     RUN(test_deye_content_needs_the_soc_flag);
+    RUN(test_fix_by_hand);
     return t_report("bat_cost");
 }

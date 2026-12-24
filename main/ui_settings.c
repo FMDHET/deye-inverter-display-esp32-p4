@@ -1,4 +1,5 @@
 #include "ui_settings.h"
+#include "esp_attr.h"
 #include "wifi_mgr.h"
 #include "display.h"
 #include "lvgl_port.h"
@@ -94,12 +95,12 @@ static lv_obj_t       *s_mb_tmo;
 static lv_obj_t       *s_mb_kbd;
 static int             s_mb_edit_idx;
 static int             s_mb_devn;
-static mb_dev_cfg_t    s_mb_devs[MB_MAX_DEVICES];
+static EXT_RAM_BSS_ATTR mb_dev_cfg_t    s_mb_devs[MB_MAX_DEVICES];
 /* The STORED list as it was when s_mb_devs was loaded. The web page and
  * /meter/gridsel write the same list; before this copy is saved it is compared
  * with what is stored now, so a newer configuration is never overwritten by
  * an older working copy (see mb_stored_changed). */
-static mb_dev_cfg_t    s_mb_base[MB_MAX_DEVICES];
+static EXT_RAM_BSS_ATTR mb_dev_cfg_t    s_mb_base[MB_MAX_DEVICES];
 static int             s_mb_basen;
 static lv_obj_t       *s_mb_note;       /* tab: outcome of the last save / conflict */
 static lv_obj_t       *s_mb_dlg_title;  /* dialog bar: title, or why it did not save */
@@ -334,14 +335,14 @@ static void wifi_saved_refresh(void)
 
     /* All sizable buffers are static -- this runs only on the LVGL task, and
      * keeping them off the stack avoids overflowing it (settings crash fix). */
-    static char        saved_ssids[WIFI_MGR_MAX_CREDS][33];
-    static wifi_cred_t creds[WIFI_MGR_MAX_CREDS];
+    static EXT_RAM_BSS_ATTR char        saved_ssids[WIFI_MGR_MAX_CREDS][33];
+    static EXT_RAM_BSS_ATTR wifi_cred_t creds[WIFI_MGR_MAX_CREDS];
     int                n = wifi_mgr_get_creds(creds, WIFI_MGR_MAX_CREDS);
     char               active[33];
     wifi_mgr_get_active_ssid(active, sizeof(active));
 
-    static char sig_prev[420];
-    static char sig[420];
+    static EXT_RAM_BSS_ATTR char sig_prev[420];
+    static EXT_RAM_BSS_ATTR char sig[420];
     int o = snprintf(sig, sizeof(sig), "%d|%s|", n, active);
     for (int i = 0; i < n && o < (int)sizeof(sig); i++)
         o += snprintf(sig + o, sizeof(sig) - o, "%s,", creds[i].ssid);
@@ -441,7 +442,7 @@ static void wifi_refresh(void)
 
     /* Populate scan list when finished. */
     if (!wifi_mgr_scan_busy()) {
-        static wifi_mgr_ap_t aps[16];   /* static: keep off the LVGL-task stack */
+        static EXT_RAM_BSS_ATTR wifi_mgr_ap_t aps[16];   /* static: keep off the LVGL-task stack */
         size_t n = wifi_mgr_scan_results(aps, 16);
         if (n != s_scan_rendered && n > 0) {
             lv_obj_clean(s_wifi_list);
@@ -452,7 +453,7 @@ static void wifi_refresh(void)
                          aps[i].authmode == WIFI_AUTH_OPEN ? "  [open]" : "");
                 lv_obj_t *btn = lv_list_add_button(s_wifi_list,
                                                   LV_SYMBOL_WIFI, line);
-                static char ssid_storage[16][33];
+                static EXT_RAM_BSS_ATTR char ssid_storage[16][33];
                 if (i < 16) {
                     strncpy(ssid_storage[i], aps[i].ssid, 32);
                     ssid_storage[i][32] = '\0';
@@ -907,7 +908,7 @@ static void mb_dlg_msg(const char *txt)
  * every writer would have to remember to bump. */
 static bool mb_stored_changed(void)
 {
-    static mb_dev_cfg_t now[MB_MAX_DEVICES];     /* LVGL task only */
+    static EXT_RAM_BSS_ATTR mb_dev_cfg_t now[MB_MAX_DEVICES];     /* LVGL task only */
     memset(now, 0, sizeof(now));
     int n = modbus_tcp_get_devices(now, MB_MAX_DEVICES);
     return n != s_mb_basen ||
@@ -997,7 +998,7 @@ static void dev_save_cb(lv_event_t *e)
 
     /* Build the new list in a copy; s_mb_devs stays what is stored until the
      * write has succeeded. */
-    static mb_dev_cfg_t nl[MB_MAX_DEVICES];        /* LVGL task only */
+    static EXT_RAM_BSS_ATTR mb_dev_cfg_t nl[MB_MAX_DEVICES];        /* LVGL task only */
     int nn = s_mb_devn;
     memcpy(nl, s_mb_devs, sizeof(nl));
     if (c.ctrl)
@@ -1071,7 +1072,7 @@ static void dev_del_cb(lv_event_t *e)
         s_mb_confirm = MB_CONFIRM_DEL;
         return;
     }
-    static mb_dev_cfg_t nl[MB_MAX_DEVICES];        /* LVGL task only */
+    static EXT_RAM_BSS_ATTR mb_dev_cfg_t nl[MB_MAX_DEVICES];        /* LVGL task only */
     memcpy(nl, s_mb_devs, sizeof(nl));
     for (int i = idx; i < s_mb_devn - 1; i++) nl[i] = nl[i + 1];
 
@@ -2293,11 +2294,11 @@ static void sls_update_status(uint8_t a)
     if (!s_sls_status_lbl) return;
     char buf[80];
     if (a == 0) {
-        snprintf(buf, sizeof(buf), "Export-Begrenzung deaktiviert");
+        snprintf(buf, sizeof(buf), "SLS-Schutz deaktiviert");
     } else {
         float max_kw = (float)a * 3.0f * 230.0f * 0.9f / 1000.0f;
-        snprintf(buf, sizeof(buf), "Max. Export: %.1f kW  (%u A \xc3\x97 3 \xc3\x97 230 V \xc3\x97 90%%)",
-                 max_kw, (unsigned)a);
+        snprintf(buf, sizeof(buf), "Max. %.1f A je Phase, %.1f kW  (%u A \xc3\x97 3 \xc3\x97 230 V \xc3\x97 90%%)",
+                 (double)a * 0.9, max_kw, (unsigned)a);
     }
     lv_label_set_text(s_sls_status_lbl, buf);
 }
@@ -2437,7 +2438,7 @@ static void nvs_recovery_build(lv_obj_t *parent)
     lv_obj_set_style_text_font(h, F_MD, 0);
     lv_obj_set_style_text_color(h, COL_WARN, 0);
 
-    static char txt[640];                      /* LVGL task only; off the stack */
+    static EXT_RAM_BSS_ATTR char txt[640];                      /* LVGL task only; off the stack */
     snprintf(txt, sizeof(txt),
         "Grund: %s. Nichts wurde gel\xc3\xb6scht \xe2\x80\x94 die Daten liegen noch im Ger\xc3\xa4t. "
         "Solange das so ist, l\xc3\xa4uft es mit Werkseinstellungen, kann nichts speichern, "
@@ -2495,9 +2496,10 @@ static void system_tab_build(lv_obj_t *parent)
 
     lv_obj_t *sub = lv_label_create(parent);
     lv_label_set_text(sub,
-        "Bei Zwangsentladung wird Register 143 (Entladeleistung)\n"
-        "automatisch gedrosselt, sobald die Netzeinspeisung 90%\n"
-        "des SLS-Nennstroms \xc3\xbc""berschreitet.");
+        "Netzbezug und Einspeisung bleiben unter 90% des SLS-Nennstroms:\n"
+        "Beim Laden aus dem Netz wird zuerst die Deye-Ladung gedrosselt,\n"
+        "reicht das nicht, endet die BYD-Netzladung (15 min Pause).\n"
+        "Bei Zwangsentladung wird die Einspeisung gedrosselt.");
     lv_obj_set_style_text_font(sub, F_SM, 0);
     lv_obj_set_style_text_color(sub, COL_SUB, 0);
     lv_obj_set_width(sub, 560);

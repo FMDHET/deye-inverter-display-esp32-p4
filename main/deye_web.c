@@ -561,7 +561,7 @@ static esp_err_t normal_post_handler(httpd_req_t *req)
 
 static esp_err_t normal_handler(httpd_req_t *req)
 {
-    static deye_normal_row_t rows[DEYE_NORMAL_ROWS];
+    static EXT_RAM_BSS_ATTR deye_normal_row_t rows[DEYE_NORMAL_ROWS];
     char *out = s_normal_json;                    /* shared with the POST: single httpd task */
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -1932,8 +1932,24 @@ static esp_err_t em_post_handler(httpd_req_t *req)
         if (!strcmp(cmd, "reset")) {
             bat_cost_reset();
             snprintf(okmsg, sizeof(okmsg), "beginnt neu (innerhalb 10 s)");
+        } else if (!strcmp(cmd, "set")) {
+            /* cmd=set&bat=deye|byd[&ct=<ct/kWh out>][&cost=<EUR, +/->] */
+            char bs[8] = "", cs[16] = "", es[16] = "";
+            httpd_query_key_value(q, "bat", bs, sizeof(bs));
+            bool has_ct = httpd_query_key_value(q, "ct", cs, sizeof(cs)) == ESP_OK && cs[0];
+            bool has_e  = httpd_query_key_value(q, "cost", es, sizeof(es)) == ESP_OK && es[0];
+            int  bat    = !strcmp(bs, "deye") ? 0 : !strcmp(bs, "byd") ? 1 : -1;
+            char *end1 = NULL, *end2 = NULL;
+            float ct  = has_ct ? strtof(cs, &end1) : NAN;
+            float eur = has_e ? strtof(es, &end2) : 0.0f;
+            if (bat < 0 || (!has_ct && !has_e) || (has_ct && (!end1 || *end1)) || (has_e && (!end2 || *end2)))
+                snprintf(err, sizeof(err), "cmd=set&bat=deye|byd&ct=…&cost=…");
+            else if (!bat_cost_fix(bat, ct, eur))
+                snprintf(err, sizeof(err), "abgelehnt: Akku noch ohne Preis, Wert unplausibel oder Korrektur l\xc3\xa4uft");
+            else
+                snprintf(okmsg, sizeof(okmsg), "wird innerhalb 10 s \xc3\xbc" "bernommen");
         } else {
-            snprintf(err, sizeof(err), "cmd=reset");
+            snprintf(err, sizeof(err), "cmd=reset oder cmd=set&bat=deye|byd&ct=…&cost=…");
         }
     } else {
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "unknown /api/em route");

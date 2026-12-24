@@ -764,6 +764,23 @@ static void normal_binding(bool retarget, uint8_t *bus, uint8_t *slave)
     *bus = (uint8_t)b; *slave = sl;
 }
 
+/* 2026-12-24: a charge from the grid never STARTS above what the grid
+ * connection has free. Every order (and every renewal of one, every 30 min
+ * by the price rule) used to write the full wish first and leave the cut to
+ * the SLS import guard: 48.8 / 36.5 / 38.4 A on a 35 A breaker for some ten
+ * seconds each time. The guard's owner tells the room (modbus_tcp.c); the
+ * wish (user_power_w) is kept, the guard raises towards it as before. */
+static int (*s_charge_cap)(int user_w);
+void deye_ctrl_set_charge_cap(int (*fn)(int user_w)) { s_charge_cap = fn; }
+static int charge_start_w(int user_w)
+{
+    if (!s_charge_cap) return user_w;
+    int w = s_charge_cap(user_w);
+    if (w > user_w) w = user_w;
+    if (w < DEYE_POWER_FLOOR) w = DEYE_POWER_FLOOR;
+    return w;
+}
+
 /* Place an order. Everything about it changes in one step: the order, its
  * floor, the device a Normal belongs to, and -- for an order the writer ends
  * on its own (time limit, floor) -- why (`end_why`, 0 = someone's order). */
@@ -772,6 +789,7 @@ static uint32_t order_put_x(deye_src_t src, deye_mode_t mode, int power_w, uint8
 {
     uint8_t nb = 0xFF, ns = 0xFF;
     if (mode == DEYE_MODE_NORMAL) normal_binding(retarget, &nb, &ns);
+    int start_w = mode == DEYE_MODE_FORCE_CHARGE ? charge_start_w(power_w) : power_w;
     portENTER_CRITICAL(&s_mux);
     /* check: replace order `expect` and no other -- testing the number and
      * replacing the order are ONE step, so an order placed in between (a
@@ -784,7 +802,7 @@ static uint32_t order_put_x(deye_src_t src, deye_mode_t mode, int power_w, uint8
     deye_mode_t before = s_o.mode;
     if (end_why) { s_end_seq = s_o.seq; s_end_why = end_why; }
     s_o.mode         = mode;
-    s_o.power_w      = power_w;
+    s_o.power_w      = start_w;   /* a charge: what the connection has free */
     s_o.user_power_w = power_w;   /* user intent -- never changed by the guard */
     s_o.charge_soc   = charge_soc;
     s_o.floor_soc    = mode == DEYE_MODE_FORCE_DISCHARGE ? floor_soc : 0;
@@ -1349,11 +1367,13 @@ esp_err_t deye_ctrl_retune(int power_w)
 {
     if (power_w < DEYE_POWER_FLOOR) power_w = DEYE_POWER_FLOOR;
     if (power_w > DEYE_POWER_MAX) power_w = DEYE_POWER_MAX;
+    int cap_w = charge_start_w(power_w);
     portENTER_CRITICAL(&s_mux);
     deye_mode_t mode = s_o.mode;
     if (mode != DEYE_MODE_NORMAL) {
-        if (s_o.power_w != power_w) s_o.rev++;
-        s_o.power_w      = power_w;
+        int req = mode == DEYE_MODE_FORCE_CHARGE ? cap_w : power_w;
+        if (s_o.power_w != req) s_o.rev++;
+        s_o.power_w      = req;
         s_o.user_power_w = power_w;
     }
     portEXIT_CRITICAL(&s_mux);
@@ -1370,14 +1390,15 @@ static esp_err_t retune_charge(bool check, uint32_t seq, int power_w, int target
     if (power_w > DEYE_POWER_MAX) power_w = DEYE_POWER_MAX;
     if (target_soc < 10)  target_soc = 10;
     if (target_soc > 100) target_soc = 100;
+    int cap_w = charge_start_w(power_w);
     portENTER_CRITICAL(&s_mux);
     /* check: the number is tested in the same critical section that changes
      * the set-points -- another charge order placed since the caller looked
      * never receives its predecessor's values (A3). */
     bool charging = s_o.mode == DEYE_MODE_FORCE_CHARGE && (!check || s_o.seq == seq);
     if (charging) {
-        if (s_o.power_w != power_w || s_o.charge_soc != (uint8_t)target_soc) s_o.rev++;
-        s_o.power_w      = power_w;
+        if (s_o.power_w != cap_w || s_o.charge_soc != (uint8_t)target_soc) s_o.rev++;
+        s_o.power_w      = cap_w;
         s_o.user_power_w = power_w;
         s_o.charge_soc   = (uint8_t)target_soc;
     }
@@ -1442,7 +1463,6 @@ void deye_ctrl_power_snapshot(deye_power_snap_t *out)
 
 esp_err_t deye_ctrl_set_throttled(uint32_t seq, uint32_t rev, int power_w)
 {
-    if (power_w < DEYE_POWER_MIN) power_w = DEYE_POWER_MIN;
     if (power_w > DEYE_POWER_MAX) power_w = DEYE_POWER_MAX;
     /* Only a discharge has a sell power to throttle, and only the one -- and
      * the version of its set-points -- the correction was computed for (F08).
@@ -1452,7 +1472,13 @@ esp_err_t deye_ctrl_set_throttled(uint32_t seq, uint32_t rev, int power_w)
      * same critical section that changes the power, and cut to the user's
      * wish of THIS moment: a correction never raises past what is wanted. */
     portENTER_CRITICAL(&s_mux);
-    bool same = s_o.mode == DEYE_MODE_FORCE_DISCHARGE && s_o.seq == seq && s_o.rev == rev;
+    /* 2026-12-24: a charge from the grid has a power to throttle too (the
+     * SLS import guard) -- written as the charge values (power, current),
+     * like a retune, the user's wish kept. Its floor is the charge floor. */
+    bool chg  = s_o.mode == DEYE_MODE_FORCE_CHARGE;
+    bool same = (s_o.mode == DEYE_MODE_FORCE_DISCHARGE || chg) && s_o.seq == seq && s_o.rev == rev;
+    int  floor_w = chg ? DEYE_POWER_FLOOR : DEYE_POWER_MIN;
+    if (power_w < floor_w) power_w = floor_w;
     if (same) {
         if (power_w > s_o.user_power_w) power_w = s_o.user_power_w;
         if (s_o.power_w != power_w) s_o.rev++;

@@ -728,6 +728,14 @@ int         modbus_tcp_get_device_live(mb_dev_live_t *out, int max);
 /* True while a forced discharge runs with the SLS export guard switched on
  * but without a grid reading it may steer by: the limit is not watched. */
 bool modbus_tcp_sls_blind(void);
+/* SLS import guard (forced charge from the grid): no fresh grid reading to
+ * steer by / the Deye's charge is at its floor and the worst phase is still
+ * over the limit (the BYD or the house alone draw too much). */
+bool modbus_tcp_sls_import_blind(void);
+bool modbus_tcp_sls_import_at_floor(void);
+/* Keep `w` watts of the grid connection free for a minute (a load that is
+ * about to start): the import guard throttles the Deye's charge by it. */
+void modbus_tcp_sls_import_reserve(int w);
 
 /* ---------------- comparing grid meters side by side --------------------
  * Before another meter is made the one that steers, both can be watched next

@@ -29,6 +29,7 @@ const PCOL = ["var(--s3)", "var(--s4)", "var(--s5)", "var(--s6)", "var(--s1)", "
 const SOC_COL = "var(--s3)", REN_COL = "var(--mut)";
 /* Gemessen = Tinte: hebt sich von allen Feldfarben ab. In der kumulierten
  * Ansicht gibt es keine Felder: dort Ist orange, Prognose blau. */
+const DWD_COL = "var(--s6)";   /* zweite Prognose, immer gestrichelt */
 const MEAS_COL = "var(--fg)", IST_COL = "var(--s2)", PROG_COL = "var(--s1)";   /* Netzmix ist Kontext: neutral, nicht gruen wie ein PV-Feld */
 const WD = ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"];
 const PHONE = !!(window.matchMedia && matchMedia("(max-width:640px)").matches);
@@ -238,10 +239,10 @@ function pathOf(c, vals) {
   }
   return d;
 }
-function line(c, vals, col) {
+function line(c, vals, col, dash) {
   const d = pathOf(c, vals);
   if (d) svgEl("path", { d: d, fill: "none", stroke: col, "stroke-width": 2, "stroke-linejoin": "round",
-                         "stroke-linecap": "round" }, c.g);
+                         "stroke-linecap": dash ? "butt" : "round", "stroke-dasharray": dash || null }, c.g);
 }
 /* Saeulen ab der Nulllinie, 2 px Luft dazwischen, wo die Breite es hergibt */
 function bars(c, vals, colOf, opOf) {
@@ -302,6 +303,7 @@ function timeTicks(d0) {
   };
 }
 const lk = (col) => '<span class="lk" style="background:' + col + '"></span>';
+const DWD_KEY = '<span class="cv-key"><i style="background:repeating-linear-gradient(90deg,' + DWD_COL + ' 0 5px,transparent 5px 8px)"></i>';
 const sk = (col) => '<span class="sk" style="background:' + col + '"></span>';
 
 /* ---------- Daten ---------- */
@@ -432,6 +434,68 @@ function renderStatus() {
                                          + (b.blocked && b.no_revert ? ' · <span class="pos">ohne Rückfallzeit</span>' : "")
                                          + (b.err ? " · " + esc(b.err) : ""));
 }
+
+/* ---------- Kacheln im Reiter Live-Werte ----------
+ * Nur Anzeige: Plan, beide Akkus mit Leistung und Richtung, PV-Prognose. Die
+ * Leistungen kommen jede Sekunde vom Zaehler-Modul (emLiveTiles), Plan und
+ * Prognose aus dem langsamen Takt (cycle). */
+let LV = null, LVM = null;
+function flowTxt(w) {
+  if (!ok(w)) return "Leistung unbekannt";
+  if (Math.abs(w) < 50) return "Ruhe";
+  return "<b>" + (w > 0 ? "entlädt" : "lädt") + "</b> mit " + num(Math.abs(w) / 1000, 2) + " kW";
+}
+function lockTxt(l) { return l && l.on ? "Entladen gesperrt" + (l.until ? " bis " + hm(l.until) : "") : ""; }
+function renderLiveTiles() {
+  const pl = D.plan, now = nowS(), bc = LV && LV.bc && LV.bc.on ? LV.bc : null;
+  const ct = (k) => bc && bc[k] && bc[k].ok && ok(bc[k].ct) ? bc[k].ct : null;
+  const lines = (a) => a.filter(Boolean).join("<br>");
+
+  /* Plan: was jetzt gilt und wann er das naechste Mal laedt */
+  const a = pl && pl.now && ok(pl.now.act) ? ACT[pl.now.act] : null;
+  const st = pl && pl.step || STEP, nc = pl && pl.next_charge;
+  let next = "";
+  if (pl && !pl.err && pl.mode) {
+    if (nc && nc[0] > now) next = "nächstes Laden aus dem Netz: " + (midnight(nc[0]) === midnight(now) ? "heute " : dayTxt(nc[0]) + " ") + hm(nc[0]) + "–" + hm(nc[1]);
+    else if (pl.act && pl.act.indexOf(2) < 0) next = "kein Laden aus dem Netz geplant";
+    const h = pl.act ? pl.act.findIndex((x, i) => x === 1 && pl.t0 + i * st > now) : -1;
+    if (h >= 0) next += (next ? " · " : "") + "nächstes Halten: " + dayTxt(pl.t0 + h * st) + " " + hm(pl.t0 + h * st);
+  }
+  if (ERR.plan) tile("lvNow", "–", '<span class="pos">Plan nicht verfügbar: ' + esc(ERR.plan) + "</span>");
+  else if (pl && pl.err) tile("lvNow", "–", '<span class="pos">' + esc(pl.err) + "</span>");
+  else if (pl && !pl.mode) tile("lvNow", "aus", "Der Energie-Manager ist aus, der Deye regelt selbst");
+  else if (a) tile("lvNow", '<span class="em-dot" style="background:' + a.col + '"></span>' + a.name
+                   + (pl.mode === 1 ? ' <span class="hint">(nur geplant, wird nicht gesteuert)</span>' : ""), lines([esc(pl.now.why || ""), next]));
+
+  /* Deye: Messung, solange der Wechselrichter antwortet */
+  const live = LV && LV.valid && LV.online && (LV.blocks & 1), run = pl && pl.run || {};
+  const f = pl && pl.deye_force || {};
+  tile("lvDeye", batIcon(live ? LV.bat.soc : null, ct("deye")), lines([
+    live ? flowTxt(LV.bat.p) : "Wechselrichter antwortet nicht",
+    f.mode ? (f.mode === 1 ? "Zwangsladen" : "Zwangsentladen") + " bis " + hm(f.until)
+           : run.deye && run.deye.by ? "Netzladen " + (run.deye.by === 1 ? "nach Plan" : "nach Preisschwelle") : "",
+    lockTxt(pl && pl.lock && pl.lock.deye)]));
+
+  /* BYD: Leistung vom Wechselrichter, an dem er haengt */
+  const g = (LVM || []).find(x => x.bat_has), b = pl && pl.byd, gOk = g && g.conn;
+  const soc = gOk && g.soc_ok ? g.soc : b && b.ok && b.soc_valid !== 0 ? b.soc : null;
+  tile("lvByd", batIcon(soc, ct("byd")), lines([
+    gOk && g.bat_ok ? flowTxt(g.w) : soc === null ? "nicht erreichbar" : "Leistung unbekannt",
+    b && b.force ? (b.force === 1 ? "Zwangsladen" : "Zwangsentladen") + " bis " + hm(b.force_until) : "",
+    pl && pl.byd_plan && pl.byd_plan.on && pl.byd_plan.hold ? "aufgespart für teure Stunden" : "",
+    lockTxt(pl && pl.lock && pl.lock.byd)]));
+
+  const fc = D.fc, ps = fc && fc.planes || [], ds = fc && fc.dwd && fc.dwd.planes || [];
+  const sum = (l, k) => l.length ? l.reduce((s, q) => s + (ok(q[k]) ? +q[k] : NaN), 0) : NaN;
+  if (ps.length) {
+    const me = ps.filter(q => ok(q.meas_kwh_today));
+    tile("lvPv", num(sum(ps, "kwh_today"), 1) + " kWh", lines([
+      "gemessen " + num(sum(me, "meas_kwh_today"), 1) + " kWh",
+      ok(sum(ds, "kwh_today")) ? "DWD " + num(sum(ds, "kwh_today"), 1) + " kWh" : "",
+      "morgen " + num(sum(ps, "kwh_tomorrow"), 1) + " kWh" + (ok(sum(ds, "kwh_tomorrow")) ? ", DWD " + num(sum(ds, "kwh_tomorrow"), 1) + " kWh" : "")]));
+  } else tile("lvPv", "–", ERR.fc ? esc(ERR.fc) : fc ? esc(fc.err || "keine PV-Felder eingerichtet") : "lädt …");
+}
+window.emLiveTiles = function (live, meters) { LV = live; LVM = meters; renderLiveTiles(); };
 
 /* ---------- Akkus sperren (Deye, BYD) ---------- */
 const LOCK_DUR = [[0, "unbefristet"], [60, "1 Stunde"], [120, "2 Stunden"], [240, "4 Stunden"],
@@ -975,9 +1039,10 @@ function measKw(fc, t) {
 }
 function drawPv() {
   const box = $("emPvChart"), fc = D.fc, now = nowS();
-  const planes = (fc && fc.planes) || [];
+  const planes = (fc && fc.planes) || [], dwd = fc && fc.dwd;
   $("emPvLegend").innerHTML = planes.map((q, j) => '<span class="cv-key"><i class="sq" style="background:' + PCOL[j % 6] + '"></i>'
     + esc(q.name) + "</span>").join("") + '<span class="cv-key"><i style="background:' + REN_COL + '"></i>Netz: Anteil erneuerbar</span>'
+    + (dwd ? DWD_KEY + "Prognose DWD (Summe)</span>" : "")
     + '<span class="cv-key"><i style="background:' + MEAS_COL + '"></i>gemessen (Summe)</span>'
     + '<span class="cv-key"><i class="dash"></i>jetzt</span>';
   if (!fc) { box.innerHTML = '<div class="cv-empty">' + (ERR.fc ? "Prognose nicht verfügbar: " + esc(ERR.fc) : "lädt …") + "</div>"; }
@@ -985,23 +1050,24 @@ function drawPv() {
   else {
     const win = emWindow(now), d0 = win.d0, n = win.n, T = (i) => d0 + i * STEP;
     const ser = planes.map(q => { const a = []; for (let i = 0; i < n; i++) a.push(at(q.kw, fc.t0, fc.step, T(i))); return a; });
-    const ren = [], meas = [];
+    const ren = [], meas = [], dw = [];
     let mx = 1;
     for (let i = 0; i < n; i++) {
       const m = mixAt(T(i));
       ren.push(m ? m.ren : null);
       meas.push(measKw(fc, T(i)));
+      dw.push(dwd ? at(dwd.total, dwd.t0, fc.step, T(i)) : null);
       let s = 0;
       ser.forEach(a => { if (ok(a[i])) s += a[i]; });
-      mx = Math.max(mx, s, ok(meas[i]) ? meas[i] : 0);
+      mx = Math.max(mx, s, ok(meas[i]) ? meas[i] : 0, ok(dw[i]) ? dw[i] : 0);
     }
     chart(box, {
       n: n, now: win.now, aligned: true, xt: emXt(d0, n),
       panels: [
         { title: "PV-Leistung [kW]", h: 170, hn: 130, min: 0, max: mx,
-          draw: (c) => { stack(c, ser, planes.map((q, j) => PCOL[j % 6])); line(c, meas, MEAS_COL); },
+          draw: (c) => { stack(c, ser, planes.map((q, j) => PCOL[j % 6])); line(c, dw, DWD_COL, "5 3"); line(c, meas, MEAS_COL); },
           dots: (i) => { let s = 0; return ser.map((a, j) => { if (!ok(a[i])) return { v: null }; s += a[i]; return { v: s, col: PCOL[j % 6] }; })
-                           .concat([{ v: meas[i], col: MEAS_COL }]); } },
+                           .concat([{ v: dw[i], col: DWD_COL }, { v: meas[i], col: MEAS_COL }]); } },
         { title: "Netz: Anteil erneuerbar [%]", h: 64, hn: 54, min: 0, max: 100, step: 50,
           draw: (c) => area(c, ren, REN_COL), dots: (i) => [{ v: ren[i], col: REN_COL }] },
       ],
@@ -1014,30 +1080,38 @@ function drawPv() {
           h += "<br>" + sk(PCOL[j % 6]) + "<b>" + num(a[i], 2) + " kW</b> " + '<span class="m">' + esc(planes[j].name)
              + (me ? " · gemessen " + num(me.kwh / (STEP / 3600 * me.cov / 100), 2) + " kW" : "") + "</span>";
         });
-        if (any && ser.length > 1) h += '<br><b>' + num(s, 2) + ' kW</b> <span class="m">Summe Prognose</span>';
+        if (any && ser.length > 1) h += '<br><b>' + num(s, 2) + ' kW</b> <span class="m">Summe Open-Meteo</span>';
+        if (ok(dw[i])) h += "<br>" + lk(DWD_COL) + "<b>" + num(dw[i], 2) + ' kW</b> <span class="m">Summe DWD</span>';
         if (ok(meas[i])) h += "<br>" + lk(MEAS_COL) + "<b>" + num(meas[i], 2) + ' kW</b> <span class="m">gemessen</span>';
         const m = mixAt(T(i));
         if (m) h += "<br>" + lk(REN_COL) + "<b>" + num(m.ren) + ' %</b> <span class="m">erneuerbar · Sonne '
                   + num(m.solar) + " % · Wind " + num(m.wind) + " %</span>";
-        return any || m ? h : null;
+        return any || m || ok(dw[i]) ? h : null;
       },
     });
   }
   /* Tabelle je Feld */
-  let h = "", t = [0, 0, 0];
+  let h = "", t = [0, 0, 0], w = [0, 0];
+  /* NaN statt einer Teilsumme, sobald ein Feld unbekannt ist */
+  const dq = (j, k) => { const q = dwd && dwd.planes && dwd.planes[j]; return q && ok(q[k]) ? +q[k] : NaN; };
   planes.forEach((q, j) => {
     h += '<tr><td><span class="em-dot" style="background:' + PCOL[j % 6] + ';width:10px;height:10px;margin-right:6px;"></span>'
-      + esc(q.name) + "</td><td>" + num(q.kwh_today, 1) + "</td><td>" + num(q.meas_kwh_today, 1) + "</td><td>"
-      + num(q.kwh_tomorrow, 1) + "</td><td>" + num(q.cal, 2) + "</td></tr>";
+      + esc(q.name) + "</td><td>" + num(q.kwh_today, 1) + "</td><td>" + num(dq(j, "kwh_today"), 1) + "</td><td>" + num(q.meas_kwh_today, 1) + "</td><td>"
+      + num(q.kwh_tomorrow, 1) + "</td><td>" + num(dq(j, "kwh_tomorrow"), 1) + "</td><td>" + num(q.cal, 2) + "</td></tr>";
     ["kwh_today", "meas_kwh_today", "kwh_tomorrow"].forEach((k, m) => { if (ok(q[k])) t[m] += +q[k]; });
+    w[0] += dq(j, "kwh_today"); w[1] += dq(j, "kwh_tomorrow");
   });
   if (planes.length > 1)
-    h += '<tr class="sum"><td>Summe</td><td>' + num(t[0], 1) + "</td><td>" + num(t[1], 1) + "</td><td>" + num(t[2], 1) + "</td><td></td></tr>";
-  $("emPvBody").innerHTML = h || '<tr><td colspan="5" class="hint">–</td></tr>';
+    h += '<tr class="sum"><td>Summe</td><td>' + num(t[0], 1) + "</td><td>" + num(w[0], 1) + "</td><td>" + num(t[1], 1) + "</td><td>" + num(t[2], 1)
+      + "</td><td>" + num(w[1], 1) + "</td><td></td></tr>";
+  $("emPvBody").innerHTML = h || '<tr><td colspan="7" class="hint">–</td></tr>';
   $("emPvSum").textContent = planes.length ? "heute " + num(t[0], 1) + " kWh · morgen " + num(t[2], 1) + " kWh" : "";
   $("emPvInfo").innerHTML = fc ? ("Open-Meteo" + (fc.fetched ? ", geholt " + hm(fc.fetched) : "")
     + " · Korrekturfaktor = gemessen/vorhergesagt, gelernt je Feld"
-    + (fc.err ? ' – <span class="pos">' + esc(fc.err) + "</span>" : "")) : "";
+    + (fc.err ? ' – <span class="pos">' + esc(fc.err) + "</span>" : "")
+    + (dwd ? "<br>DWD MOSMIX" + (dwd.station ? ", Station " + esc(dwd.station) + (ok(dwd.dist_km) ? " (" + num(dwd.dist_km, 0) + " km)" : "") : "")
+             + (dwd.fetched ? ", geholt " + hm(dwd.fetched) : "") + " · nur zum Vergleich, der Plan rechnet mit Open-Meteo"
+             + (dwd.err ? ' – <span class="pos">' + esc(dwd.err) + "</span>" : "") : "")) : "";
 }
 
 /* ---------- PV-Tagesenergie kumuliert ----------
@@ -1047,30 +1121,36 @@ function drawPv() {
 function drawPvE() {
   const box = $("emPvEChart"), fc = D.fc, now = nowS();
   const cp = (D.cfg && D.cfg.planes) || [];
-  const planes = (fc && fc.planes) || [];
+  const planes = (fc && fc.planes) || [], dwd = fc && fc.dwd;
   const use = planes.map((q, j) => !cp[j] || cp[j].meter !== -1);
   const names = planes.filter((q, j) => use[j]).map(q => q.name).join("+");
   const nUse = use.filter(Boolean).length;
   $("emPvELegend").innerHTML = '<span class="cv-key"><i class="sq" style="background:' + IST_COL + '"></i>Ist kumuliert</span>'
-    + '<span class="cv-key"><i style="background:' + PROG_COL + '"></i>Prognose kumuliert</span>'
+    + '<span class="cv-key"><i style="background:' + PROG_COL + '"></i>Open-Meteo kumuliert</span>'
+    + (dwd ? DWD_KEY + "DWD kumuliert</span>" : "")
     + '<span class="cv-key"><i class="dash"></i>jetzt</span>';
   if (!fc) { box.innerHTML = '<div class="cv-empty">' + (ERR.fc ? "Prognose nicht verfügbar: " + esc(ERR.fc) : "lädt …") + "</div>"; return; }
   if (!names) { box.innerHTML = '<div class="cv-empty">Kein PV-Feld mit Messung – siehe Einstellungen.</div>'; return; }
   const win = emWindow(now), d0 = win.d0, n = win.n, T = (i) => d0 + i * STEP;
-  const ist = [], prog = [];
-  let day = null, ci = 0, cp0 = 0, mx = 0.5, istNow = null, progNow = null, progDay = {}, cov = 0, slots = 0;
+  const ist = [], prog = [], dw = [];
+  let day = null, ci = 0, cp0 = 0, mx = 0.5, dw0 = 0, dwNow = null, istNow = null, progNow = null, progDay = {}, cov = 0, slots = 0;
   for (let i = 0; i < n; i++) {
     const t = T(i), dd = midnight(t);
-    if (dd !== day) { day = dd; ci = 0; cp0 = 0; }
-    let pk = null;
+    if (dd !== day) { day = dd; ci = 0; cp0 = 0; dw0 = 0; }
+    let pk = null, dk = dwd ? 0 : NaN;
     planes.forEach((q, j) => {
       if (!use[j]) return;
+      const dq = dwd && dwd.planes && dwd.planes[j], dv = dq ? at(dq.kw, dwd.t0, fc.step, t) : null;
+      dk += ok(dv) ? dv : NaN;
       const v = at(q.kw, fc.t0, fc.step, t);
       if (ok(v)) pk = (pk || 0) + v;
     });
     if (ok(pk)) cp0 += pk * STEP / 3600;
     prog.push(ok(pk) || cp0 > 0 ? cp0 : null);
     progDay[dd] = cp0;
+    /* fehlt eine Stunde, ist die Tagessumme ab dort unbekannt (NaN bleibt) */
+    dw0 += dk * STEP / 3600;
+    dw.push(ok(dw0) ? dw0 : null);
     /* Ist nur bis zur laufenden Viertelstunde, und nur am gemessenen Tag */
     const measured = ok(fc.meas_t0) && dd === fc.meas_t0 && t <= now;
     if (measured) {
@@ -1083,33 +1163,39 @@ function drawPvE() {
       cov += c / nUse; slots++;
       ist.push(ci);
       istNow = ci;
-      if (t + STEP > now) progNow = cp0 - (ok(pk) ? pk * (t + STEP - now) / 3600 : 0);
+      if (t + STEP > now) {
+        progNow = cp0 - (ok(pk) ? pk * (t + STEP - now) / 3600 : 0);
+        dwNow = dw0 - dk * (t + STEP - now) / 3600;
+      }
     } else ist.push(null);
-    mx = Math.max(mx, cp0, ok(ist[i]) ? ist[i] : 0);
+    mx = Math.max(mx, cp0, ok(ist[i]) ? ist[i] : 0, ok(dw[i]) ? dw[i] : 0);
   }
   const covPct = slots ? cov / slots : 0;
   chart(box, {
     n: n, now: win.now, aligned: true, xt: emXt(d0, n),
     panels: [
       { title: box.clientWidth < 500 ? "Tagesenergie [kWh]" : "Tagesenergie kumuliert (" + esc(names) + ") [kWh]", h: 190, hn: 150, min: 0, max: mx * 1.05,
-        draw: (c) => { area(c, ist, IST_COL); line(c, prog, PROG_COL); },
-        dots: (i) => [{ v: ist[i], col: IST_COL }, { v: prog[i], col: PROG_COL }] },
+        draw: (c) => { area(c, ist, IST_COL); line(c, prog, PROG_COL); line(c, dw, DWD_COL, "5 3"); },
+        dots: (i) => [{ v: ist[i], col: IST_COL }, { v: prog[i], col: PROG_COL }, { v: dw[i], col: DWD_COL }] },
     ],
     tip: (i) => {
       if (!ok(ist[i]) && !ok(prog[i])) return null;
       let h = "bis " + dayTxt(T(i)) + " " + hm(T(i) + STEP);
       if (ok(ist[i])) h += "<br>" + sk(IST_COL) + "<b>" + num(ist[i], 2) + ' kWh</b> <span class="m">Ist</span>';
-      if (ok(prog[i])) h += "<br>" + lk(PROG_COL) + "<b>" + num(prog[i], 2) + ' kWh</b> <span class="m">Prognose</span>';
+      if (ok(prog[i])) h += "<br>" + lk(PROG_COL) + "<b>" + num(prog[i], 2) + ' kWh</b> <span class="m">Open-Meteo</span>';
+      if (ok(dw[i])) h += "<br>" + lk(DWD_COL) + "<b>" + num(dw[i], 2) + ' kWh</b> <span class="m">DWD</span>';
       if (ok(ist[i]) && ok(prog[i]) && prog[i] > 0.05)
-        h += '<br><span class="m">Ist/Prognose ' + num(ist[i] / prog[i] * 100) + " %</span>";
+        h += '<br><span class="m">Ist/Open-Meteo ' + num(ist[i] / prog[i] * 100) + " %</span>";
       return h;
     },
   });
   const today = midnight(now), pd = progDay[today];
   $("emPvESum").textContent = ok(istNow) ? "Ist " + num(istNow, 1) + " kWh · Prognose bis jetzt " + num(progNow, 1) + " kWh" : "";
   $("emPvEInfo").innerHTML = (ok(istNow)
-      ? "Bis jetzt: Ist <b>" + num(istNow, 2) + " kWh</b>, Prognose <b>" + num(progNow, 2) + " kWh</b>"
-        + (progNow > 0.05 ? " (" + num(istNow / progNow * 100) + " %)" : "") + " · "
+      ? "Bis jetzt: Ist <b>" + num(istNow, 2) + " kWh</b>, Open-Meteo <b>" + num(progNow, 2) + " kWh</b>"
+        + (progNow > 0.05 ? " (" + num(istNow / progNow * 100) + " %)" : "")
+        + (ok(dwNow) ? ", DWD <b>" + num(dwNow, 2) + " kWh</b>" + (dwNow > 0.05 ? " (" + num(istNow / dwNow * 100) + " %)" : "")
+                     : dwd ? ", DWD heute unvollständig" : "") + " · "
       : "")
     + (ok(pd) ? "Prognose ganzer Tag " + num(pd, 1) + " kWh" : "")
     + (ok(istNow) && covPct < 97
@@ -1385,10 +1471,10 @@ const FNAME = { lat: "Breite", lon: "Länge", deye_kwh: "Deye-Akku", byd_kwh: "B
 
 function meterOpts(sel) {
   const opts = [[-1, "—"]];
-  (D.meters || []).forEach((g, k) => opts.push([ok(g.idx) ? +g.idx : k, g.name || g.mfr || ("Gerät " + k)]));
+  (D.meters || []).forEach((g, k) => opts.push([g.id, g.name || g.mfr || ("Gerät " + k)]));
   opts.push([METER_DEYE, "Deye (eigene PV-Strings)"]);
-  if (ok(sel) && !opts.some(o => o[0] === +sel)) opts.splice(1, 0, [+sel, "Gerät #" + sel]);
-  return opts.map(o => '<option value="' + o[0] + '"' + (+sel === o[0] ? " selected" : "") + ">" + esc(o[1]) + "</option>").join("");
+  if (!opts.some(o => String(o[0]) === String(sel))) opts.splice(1, 0, [sel, D.meters ? "fehlt in der Geräteliste" : "…"]);
+  return opts.map(o => '<option value="' + o[0] + '"' + (String(sel) === String(o[0]) ? " selected" : "") + ">" + esc(o[1]) + "</option>").join("");
 }
 function planeHtml(p, k) {
   return '<div class="em-plane" data-k="' + k + '">'
@@ -1417,7 +1503,7 @@ function autoMeter(p) {
   if (!p.fresh || p.meterTouched || !D.meters) return;
   const nm = String(p.name || "").trim().toLowerCase();
   const k = D.meters.findIndex(g => nm && String(g.name || "").trim().toLowerCase() === nm);
-  p.meter = k >= 0 ? (ok(D.meters[k].idx) ? +D.meters[k].idx : k) : -1;
+  p.meter = k >= 0 ? D.meters[k].id : -1;
 }
 $("emPlanes").addEventListener("input", (ev) => {
   const box = ev.target.closest(".em-plane"), f = ev.target.dataset.f;
@@ -1470,7 +1556,8 @@ function fillForm() {
   $("emEpex").checked = c.epex !== 0;
   $("emBydGrid").checked = !!c.byd_grid;
   maxPlanes = ok(c.max) ? +c.max : 6;
-  planes = (c.planes || []).map(p => ({ name: p.name, kwp: p.kwp, tilt: p.tilt, az: p.az, meter: ok(p.meter) ? +p.meter : -1 }));
+  planes = (c.planes || []).map(p => ({ name: p.name, kwp: p.kwp, tilt: p.tilt, az: p.az, ac: p.ac,
+    meter: p.mid || (ok(p.meter) ? +p.meter : -1) }));
   renderPlanes();
   renderTok();
   /* Noch nichts eingerichtet: am Rechner gleich die Einstellungen zeigen */
@@ -1551,7 +1638,7 @@ function formBody() {
     }
     return { name: name, kwp: numOf(q("kwp"), name + ": kWp"), tilt: numOf(q("tilt"), name + ": Neigung"),
              az: numOf(q("az"), name + ": Ausrichtung"), ac: numOf(q("ac"), name + ": AC-Grenze"),
-             meter: +q("meter").value };
+             ...(/^[0-9a-f]{8}$/.test(q("meter").value) ? { mid: q("meter").value } : { meter: +q("meter").value }) };
   });
   if (b.planes.length > maxPlanes) throw new Error("höchstens " + maxPlanes + " Felder");
   return b;
@@ -1759,6 +1846,13 @@ async function grab(key, url) {
   catch (e) { ERR[key] = e.name === "TimeoutError" || e.name === "AbortError" ? "Zeitüberschreitung" : (e.message || "keine Verbindung"); }
 }
 let lastSlow = 0;
+/* Reiter Live-Werte: nur Plan (alle 15 s) und Prognose (jede Minute) */
+let lastFc = 0;
+async function cycleLive() {
+  await grab("plan", "/api/em/plan");
+  if (Date.now() - lastFc >= 60000) { lastFc = Date.now(); await grab("fc", "/api/em/forecast"); }
+  renderLiveTiles();
+}
 async function cycle(slow) {
   if (!D.cfg) { await grab("cfg", "/api/em/cfg"); fillForm(); }
   await grab("plan", "/api/em/plan");
@@ -1773,7 +1867,7 @@ async function cycle(slow) {
     await grab("hist", "/api/em/hist?from=" + midnight(nowS(), 0));
     await grab("sav", "/api/em/savings");
   }
-  /* Geraeteliste fuer die Auswahl "Messung" -- einmal je Seitenaufruf */
+  /* Geraeteliste fuer die Auswahl "Messung" -- beim Aufklappen und nach Aenderungen neu */
   if (!D.meters) {
     try { const d = await get("/api/meter"); D.meters = d.meters || []; } catch (e) { /* naechster Durchlauf */ }
     if (D.meters && !$("emPlanes").contains(document.activeElement)) {
@@ -1964,14 +2058,14 @@ function redraw(force) {
   });
 }
 
-let vis = false, timer = null, busy = false, again = false;
+let vis = false, lite = false, timer = null, busy = false, again = false;
 async function loop() {
   if (!vis) return;
   if (busy) { again = true; return; }
   busy = true;
   again = false;
   clearTimeout(timer);
-  try { if (!document.hidden) await cycle(false); } finally { busy = false; }
+  try { if (!document.hidden) await (lite ? cycleLive() : cycle(false)); } finally { busy = false; }
   if (vis) timer = setTimeout(loop, again ? 0 : 15000);
 }
 /* Sofort einen Durchlauf; slow = Preise/Prognose/Lastprofil mitnehmen */
@@ -1982,15 +2076,19 @@ function kick(slow) {
   clearTimeout(timer);
   loop();
 }
-window.emTabVisible = function (visible) {
-  if (visible && !vis) { vis = true; loop(); }
-  if (!visible && vis) { vis = false; clearTimeout(timer); timer = null; }
+/* full = Energie oder Einstellungen, live = Live-Werte (kleine Abfrage) */
+window.emTabVisible = function (full, live) {
+  const was = vis, wasLite = lite;
+  vis = full || !!live;
+  lite = !full;
+  if (vis && (!was || wasLite !== lite)) { clearTimeout(timer); loop(); }
+  if (!vis) { clearTimeout(timer); timer = null; }
 };
 document.addEventListener("visibilitychange", () => { if (!document.hidden && vis) kick(false); });
 
 ["emFoldPlan", "emFoldPv", "emFoldPvE", "emFoldLoad"].forEach(id => $(id).addEventListener("toggle", () => redraw(true)));
 $("emFoldFr").addEventListener("toggle", () => { if ($("emFoldFr").open) kick(false); });
-$("emFoldCfg").addEventListener("toggle", () => { if ($("emFoldCfg").open && !D.meters) kick(false); });
+$("emFoldCfg").addEventListener("toggle", () => { if ($("emFoldCfg").open) { D.meters = null; kick(false); } });
 let rz = null;
 window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => redraw(false), 200); });
 

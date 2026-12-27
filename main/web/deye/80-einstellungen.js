@@ -107,18 +107,18 @@
       poll: num("gcDPoll"), tmo: num("gcDTmo"), en: $("gcDEn").checked ? 1 : 0,
       inv: $("gcDInv").checked ? 1 : 0, ctrl: nowCtrl ? 1 : 0 };
     $("gcDevStale").textContent = "";
-    if (await post("dev", body, "gcDevMsg")) { closeDev(); load(); } else await staleDev();
+    if (await post("dev", body, "gcDevMsg")) { closeDev(); load(); D.meters = null; } else await staleDev();
   }
   async function delDev() {
     const x = C.dev[editIdx];
     if (!x) return;
     let q = "Gerät „" + (x.name || x.ip) + "“ löschen?";
     if (x.ctrl) q += "\n\nAuf dieses Gerät regelt der Deye gerade.";
-    q += "\n\nPV-Felder des Energiemanagers, die an diesem Gerät messen, verlieren ihre Messung; " +
-         "die der nachfolgenden Geräte werden mit umgestellt.";
+    q += "\n\nPV-Felder des Energiemanagers, die an diesem Gerät messen, verlieren ihre Messung, " +
+         "bis es wieder in der Liste steht.";
     if (!confirm(q)) return;
     $("gcDevStale").textContent = "";
-    if (await post("dev", { ...devId(editIdx), del: 1 }, "gcDevMsg")) { closeDev(); load(); } else await staleDev();
+    if (await post("dev", { ...devId(editIdx), del: 1 }, "gcDevMsg")) { closeDev(); load(); D.meters = null; } else await staleDev();
   }
 
   /* ---------- Modbus RTU ---------- */

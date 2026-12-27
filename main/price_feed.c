@@ -109,6 +109,8 @@ typedef struct {
     int32_t     span[PF_MAX_ENT];   /* they go onto the slot grid           */
     float       va[PF_MAX_ENT], vb[PF_MAX_ENT];
     double      num[PF_MAX_ENT];
+    em_series_t sm[4];              /* SMARD: sun, wind on, wind off, load (GW) */
+    em_series_t smsh[4];            /* ... and the shares computed from them (%) */
 } pf_big_t;
 
 /* The getters run in the HTTP server task: copy under a spinlock. */
@@ -116,7 +118,11 @@ static portMUX_TYPE  s_mux = portMUX_INITIALIZER_UNLOCKED;
 static pf_big_t     *s_big;
 
 /* Task-only state. Static, not on the stack: the caller has ~6 kB. */
-static pf_job_t      s_tib, s_ec, s_mixj, s_genj, s_epexj;
+static pf_job_t      s_tib, s_ec, s_mixj, s_genj, s_epexj, s_smj;
+static int           s_sm_stage;        /* SMARD: 0 = index, then 4 files per week */
+static int64_t       s_sm_week[2];      /* ... the weeks to fetch (ms, as SMARD names them) */
+static int           s_sm_weeks;
+static int64_t       s_sm_ok;           /* last time SMARD's numbers were published */
 static int           s_gen_stage;       /* next fetch: type = stage / 2, day-ahead (even) or intraday (odd) */
 static bool          s_gen_on = true;   /* host tests of the price/mix sequence turn it off */
 static int64_t       s_ec_last;         /* last request to Energy-Charts       */
@@ -975,6 +981,9 @@ static void mix_fetch(int64_t now)
     }
     if (bad) {
         job_fail(j, status, bad);
+        /* SMARD stands in (smard_fetch): the mix shown is good, the failure
+         * is told in the list of sources, not over the numbers. */
+        if (s_sm_ok && now - s_sm_ok < 6 * 3600) return;
         portENTER_CRITICAL(&s_mux);
         memcpy(s_big->mix.err, j->err, sizeof(s_big->mix.err));   /* same size, terminated */
         portEXIT_CRITICAL(&s_mux);
@@ -983,6 +992,7 @@ static void mix_fetch(int64_t now)
     job_ok(j, now, t0, has_tomorrow(&s_big->wmix.ren, t0));
     s_big->wmix.fetched = now;
     s_big->wmix.err[0]  = '\0';
+    snprintf(s_big->wmix.src, sizeof(s_big->wmix.src), "energy-charts");
     portENTER_CRITICAL(&s_mux);
     s_big->mix = s_big->wmix;
     portEXIT_CRITICAL(&s_mux);
@@ -1054,6 +1064,164 @@ static void gen_fetch(int64_t now)
     }
 }
 
+/* ------------------------------------------------------------ SMARD
+ * The Bundesnetzagentur's market data, the stand-in while Energy-Charts is
+ * down (2026-12-24/25: its API answered 503 for more than a day). Free, no
+ * key. Per quantity one file a week (Monday 00:00 local, named by its unix
+ * milliseconds), 672 quarter hours of [ms, MWh], null where nothing is known
+ * yet; the forecasts reach to the end of tomorrow. One index tells the
+ * weeks, then sun, wind on land, wind at sea and the load, for the week of
+ * now and -- on a Sunday afternoon -- the one that starts tomorrow.
+ * The shares are computed here: sun and wind over the forecast load. SMARD
+ * forecasts neither biomass nor hydro, so "renewable" comes out some points
+ * under Energy-Charts' number. */
+#define SMARD_INDEX_URL "https://www.smard.de/app/chart_data/%d/DE/index_quarterhour.json"
+#define SMARD_FILE_URL  "https://www.smard.de/app/chart_data/%d/DE/%d_DE_quarterhour_%lld.json"
+#define PF_SMARD_AFTER  2                  /* failures of an Energy-Charts job before SMARD steps in */
+#define PF_REFRESH_SMARD (3 * 3600)
+static const int SMARD_ID[4] = { 125, 123, 3791, 411 };   /* forecast: PV, wind onshore, offshore, load */
+
+static bool smard_needed(void)
+{
+    return s_mixj.fails >= PF_SMARD_AFTER || (s_gen_on && s_genj.fails >= PF_SMARD_AFTER);
+}
+
+static int64_t smard_due(int64_t now)
+{
+    if (now < PF_CLOCK_OK) return INT64_MAX;
+    if (s_smj.fails) return s_smj.last_try + backoff_s(&s_smj);
+    if (s_sm_stage > 0) return now;                    /* a round in progress goes on */
+    return s_smj.last_ok ? s_smj.last_ok + PF_REFRESH_SMARD : now;
+}
+
+/* One "[ms,value]" pair. false: malformed. A null value: *v = NAN. */
+static bool smard_pair(const char *p, size_t len, int64_t *t, double *v)
+{
+    const char *e = p + len;
+    char *end;
+    if (len < 5 || *p != '[') return false;
+    p = skip_ws(p + 1, e);
+    long long ms = strtoll(p, &end, 10);
+    if (end == p || end >= e) return false;
+    p = skip_ws(end, e);
+    if (p >= e || *p != ',') return false;
+    p = skip_ws(p + 1, e);
+    if (e - p >= 4 && memcmp(p, "null", 4) == 0) { *v = NAN; p += 4; }
+    else {
+        *v = strtod(p, &end);
+        if (end == p || end > e) return false;
+        p = end;
+    }
+    p = skip_ws(p, e);
+    if (p >= e || *p != ']') return false;
+    *t = (int64_t)(ms / 1000);
+    return true;
+}
+
+static void smard_publish(int64_t now, int64_t t0)
+{
+    em_series_t *sm = s_big->sm, *sh = s_big->smsh;
+    uint16_t n = slots(t0, local_at(t0, 1, 0));
+    for (int k = 0; k < 3; k++)
+        for (int i = EM_MAX_SLOTS - 1; i >= n; i--)
+            if (isfinite(sm[k].v[i])) { n = (uint16_t)(i + 1); break; }
+    for (int k = 0; k < 4; k++) { series_cut(&sm[k], n); series_clear(&sh[k], t0); }
+    for (int i = 0; i < n; i++) {
+        float load = sm[3].v[i], sun = sm[0].v[i], on = sm[1].v[i], off = sm[2].v[i];
+        if (!isfinite(load) || load <= 0.0f) continue;
+        float part[4] = { NAN, sun, on, off };
+        if (isfinite(sun) && isfinite(on)) part[0] = sun + on + (isfinite(off) ? off : 0.0f);
+        for (int k = 0; k < 4; k++) {
+            if (!isfinite(part[k])) continue;
+            float pct = part[k] / load * 100.0f;
+            sh[k].v[i] = pct > 100.0f ? 100.0f : pct < 0.0f ? 0.0f : pct;
+        }
+    }
+    for (int k = 0; k < 4; k++) series_cut(&sh[k], n);
+    /* the work copy too: a later publish of Energy-Charts' shares takes the
+     * generation along (mix = wmix) and must not blank these */
+    s_big->wmix.solar_gw = sm[0]; s_big->wmix.wind_on_gw = sm[1]; s_big->wmix.wind_off_gw = sm[2];
+    portENTER_CRITICAL(&s_mux);
+    s_big->mix.ren = sh[0]; s_big->mix.solar = sh[1]; s_big->mix.wind_on = sh[2]; s_big->mix.wind_off = sh[3];
+    s_big->mix.solar_gw = sm[0]; s_big->mix.wind_on_gw = sm[1]; s_big->mix.wind_off_gw = sm[2];
+    s_big->mix.fetched = s_big->mix.gen_fetched = now;
+    s_big->mix.err[0] = '\0';
+    snprintf(s_big->mix.src, sizeof(s_big->mix.src), "smard");
+    portEXIT_CRITICAL(&s_mux);
+    s_sm_ok = now;
+}
+
+static void smard_fetch(int64_t now)
+{
+    pf_job_t *j  = &s_smj;
+    int64_t   t0 = local_midnight(now);
+    char      url[160], why[80];
+    int       idx = s_sm_stage - 1, w = idx / 4, k = idx % 4;
+    if (s_sm_stage == 0) snprintf(url, sizeof(url), SMARD_INDEX_URL, SMARD_ID[0]);
+    else snprintf(url, sizeof(url), SMARD_FILE_URL, SMARD_ID[k], SMARD_ID[k], (long long)s_sm_week[w]);
+    size_t len = 0;
+    int    status = 0;
+    esp_err_t rc = https_get(&(https_req_t){ .url = url, .timeout_ms = 20000 },
+                             s_buf, PF_BUF_CAP, &len, &status);
+    j->last_try = now;
+
+    const char *bad = NULL;
+    const char *e = s_buf + len;
+    bool ok = true;
+    size_t vl;
+    const char *v;
+    if (rc != ESP_OK) {
+        /* the week that starts tomorrow may not exist yet for every quantity */
+        if (s_sm_stage > 0 && w == 1 && status == 404) goto next;
+        bad = http_err("SMARD", rc, status, why, sizeof(why));
+    } else if (s_sm_stage == 0) {
+        const char *p = find_key(s_buf, e, "timestamps");
+        int64_t cur = 0, nxt = 0;
+        if (!p || *p != '[') ok = false;
+        while (ok && (v = arr_next(&p, e, &vl, &ok)) != NULL) {
+            long long ms = strtoll(v, NULL, 10);
+            if (ms <= now * 1000LL) cur = ms;
+            else if (!nxt) nxt = ms;
+        }
+        if (!ok || !cur) bad = "SMARD: unerwartete Antwort (Wochenliste)";
+        else {
+            s_sm_week[0] = cur; s_sm_week[1] = nxt;
+            /* next week's file only when tomorrow lies in it */
+            s_sm_weeks = (nxt && nxt / 1000 < local_at(t0, 2, 0)) ? 2 : 1;
+            for (int i = 0; i < 4; i++) series_clear(&s_big->sm[i], t0);
+        }
+    } else {
+        const char *p = find_key(s_buf, e, "series");
+        int got = 0;
+        if (!p || *p != '[') ok = false;
+        while (ok && (v = arr_next(&p, e, &vl, &ok)) != NULL) {
+            int64_t t; double mwh;
+            if (!smard_pair(v, vl, &t, &mwh)) { ok = false; break; }
+            if (!isfinite(mwh)) continue;
+            series_put(&s_big->sm[k], t, EM_SLOT_S, (float)(mwh * 4.0 / 1000.0));   /* MWh per 15 min -> GW */
+            got++;
+        }
+        if (!ok) bad = "SMARD: unerwartete Antwort";
+        (void)got;
+    }
+    if (bad) {
+        job_fail(j, status, bad);
+        return;
+    }
+next:
+    j->fails = 0;
+    if (++s_sm_stage <= 4 * s_sm_weeks) return;        /* the next file at the next tick */
+    s_sm_stage = 0;
+    if (!any_finite(&s_big->sm[0], 0, slots(t0, local_at(t0, 1, 0))) ||
+        !any_finite(&s_big->sm[1], 0, slots(t0, local_at(t0, 1, 0)))) {
+        job_fail(j, 0, "SMARD: keine Prognose f\xc3\xbcr heute");
+        return;
+    }
+    smard_publish(now, t0);
+    job_ok(j, now, t0, has_tomorrow(&s_big->sm[0], t0) && has_tomorrow(&s_big->sm[1], t0));
+    ESP_LOGI(TAG, "SMARD stands in for Energy-Charts: %u slots", s_big->sm[0].n);
+}
+
 /* ------------------------------------------------------------ day roll
  * At 00:05 yesterday's "tomorrow" becomes today: move the published prices
  * so slot 0 is today's midnight again. The schedule re-fetches right after;
@@ -1114,7 +1282,7 @@ void price_feed_tick(int64_t now)
     /* EPEX switched on or off: the published prices change without a fetch. */
     if (s_epex_seen != s_cfg.epex_off && (s_big->firm.total.n || s_big->ecp.total.n || s_big->epex.n)) compose(now, tok);
 
-    enum { PF_NONE, PF_TIB, PF_EC, PF_EPEX, PF_MIX, PF_GEN } what = PF_NONE;
+    enum { PF_NONE, PF_TIB, PF_EC, PF_EPEX, PF_MIX, PF_GEN, PF_SMARD } what = PF_NONE;
     bool fpx = s_force_px, fmix = s_force_mix, fep = s_force_epex;
     bool ec_ok = !s_ec_last || now - s_ec_last >= PF_EC_SPACING;
     /* a generation round in progress continues without waiting 3 h */
@@ -1130,8 +1298,10 @@ void price_feed_tick(int64_t now)
         what = PF_MIX;
     else if (ec_ok && s_gen_on && gen_go)
         what = PF_GEN;
+    else if (smard_needed() && now >= smard_due(now))
+        what = PF_SMARD;
     if (what == PF_NONE) return;
-    if (what != PF_TIB && what != PF_EPEX) s_ec_last = now;
+    if (what != PF_TIB && what != PF_EPEX && what != PF_SMARD) s_ec_last = now;
 
     s_buf = PF_BUF_ALLOC(PF_BUF_CAP);
     if (!s_buf) {
@@ -1144,6 +1314,7 @@ void price_feed_tick(int64_t now)
     case PF_EPEX: s_force_epex = false; epex_fetch(now, tok);  break;
     case PF_MIX: s_force_mix = false; mix_fetch(now);           break;
     case PF_GEN: gen_fetch(now);                                 break;
+    case PF_SMARD: smard_fetch(now);                             break;
     default: break;
     }
     PF_BUF_FREE(s_buf);
@@ -1187,8 +1358,8 @@ void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N])
     bool tok = s_cfg.tibber_token[0] != '\0';
     portENTER_CRITICAL(&s_mux);
     j[PF_SRC_TIBBER] = s_tib; j[PF_SRC_EC_PRICE] = s_ec; j[PF_SRC_MIX] = s_mixj; j[PF_SRC_GEN] = s_genj;
-    j[PF_SRC_EPEX] = s_epexj;
-    int stage = s_gen_stage;
+    j[PF_SRC_EPEX] = s_epexj; j[PF_SRC_SMARD] = s_smj;
+    int stage = s_gen_stage, sm_stage = s_sm_stage;
     portEXIT_CRITICAL(&s_mux);
     for (int i = 0; i < PF_SRC_N; i++) {
         pf_src_t *o = &out[i];
@@ -1203,6 +1374,8 @@ void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N])
     out[PF_SRC_GEN].used      = s_gen_on;
     out[PF_SRC_GEN].stage     = (uint8_t)stage;
     out[PF_SRC_EPEX].used     = !s_cfg.epex_off;
+    out[PF_SRC_SMARD].used    = smard_needed() || j[PF_SRC_SMARD].last_try;
+    out[PF_SRC_SMARD].stage   = (uint8_t)sm_stage;
     if (now >= PF_CLOCK_OK) {
         if (tok) out[PF_SRC_TIBBER].next = price_due(&j[PF_SRC_TIBBER], now);
         if (ec_needed(tok, now)) out[PF_SRC_EC_PRICE].next = ec_due(&j[PF_SRC_EC_PRICE], now);
@@ -1211,6 +1384,7 @@ void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N])
         out[PF_SRC_GEN].next = stage > 0 ? j[PF_SRC_GEN].last_try + PF_EC_SPACING
                                            + (j[PF_SRC_GEN].fails ? backoff_s(&j[PF_SRC_GEN]) : 0)
                                          : gen_due(&j[PF_SRC_GEN], now);
+        if (smard_needed()) out[PF_SRC_SMARD].next = smard_due(now);
         for (int i = 0; i < PF_SRC_N; i++)
             if (out[i].next == INT64_MAX) out[i].next = 0;
             else if (out[i].next && out[i].next < now) out[i].next = now;   /* due: at the next turn */

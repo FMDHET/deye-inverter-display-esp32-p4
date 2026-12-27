@@ -150,7 +150,7 @@ Zu tun ist dabei nichts am Wechselrichter: **der Alarm verschwindet von selbst**
 Zwei verschiedene Fälle, die sich ähnlich anfühlen:
 
 * **Die Brücke ist aus** (Reiter „Mod RTU", Abschnitt TCP-Bridge). Dann lauscht niemand auf dem Port, und die Verbindung wird schon beim Aufbau abgelehnt. In diesem Fall bekommst du auch **keine** Fehlercodes wie `0x0A` zu sehen — dafür müsste die Brücke ja laufen.
-* **Das Verbindungslimit ist erreicht.** Die Verbindung geht kurz auf und wird sofort wieder geschlossen. Erlaubt sind zwei gleichzeitige Verbindungen; die Statuszeile zeigt es: `Clients 2/2` heißt voll.
+* **Das Verbindungslimit ist erreicht.** Die Verbindung geht kurz auf und wird sofort wieder geschlossen. Erlaubt sind vier gleichzeitige Verbindungen; die Statuszeile zeigt es: `Clients 4/4` heißt voll.
 
 **Antwort kommt, aber mit Fehlercode `0x0A`.**
 „Weg nicht verfügbar" — es ist kein Bus zuständig. Der Reihe nach prüfen: Bus angehakt? Bus eingeschaltet? Bus auf **Master** gestellt (ein Slave-Bus wird nie gebrückt)? Passt die Unit-ID? Die Statuszeile listet die tatsächlich gebrückten Busse — bleibt keiner übrig, schreibt sie „kein Bus (Master noetig)". Steht dort dagegen ein Bus und du bekommst trotzdem `0x0A`, dann passt die **Unit-ID** nicht: sie landet nur dann automatisch auf dem Bus, wenn genau ein Bus gebrückt ist.

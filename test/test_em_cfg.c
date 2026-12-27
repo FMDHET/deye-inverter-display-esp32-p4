@@ -416,7 +416,7 @@ static void test_the_one_time_reserve(void)
     CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
     em_cfg_t old;
     em_cfg_get(&old);
-    CHECK_I(sizeof(em_cfg_t), EM_CFG_SIZE_V5 + 8);
+    CHECK_I(EM_CFG_SIZE_V6, EM_CFG_SIZE_V5 + 8);
     nvs_store_set_em_cfg(&old, EM_CFG_SIZE_V5);          /* what the build before left behind */
     memset(&s_cfg, 0, sizeof(s_cfg));
     em_cfg_init();
@@ -518,56 +518,161 @@ static void test_the_one_time_reserve(void)
     CHECK_I(c.rsv_on, 1);
 }
 
-/* "Netz, Ost, West" minus "Netz": the planes follow their devices. */
-static void test_deleting_a_device_moves_every_plane_reference(void)
+/* ---- the planes remember their device ---- */
+#include "modbus_tcp.h"
+
+static uint32_t K_NETZ, K_OST, K_WEST, K_SUED, K_SM;
+static void keys(void)
+{
+    K_NETZ = mb_dev_id("192.168.1.50", 502, 1);
+    K_OST  = mb_dev_id("192.168.1.30", 502, 1);
+    K_WEST = mb_dev_id("192.168.1.30", 502, 2);     /* same address, other unit */
+    K_SUED = mb_dev_id("192.168.1.33", 0, 1);       /* 0 = the default port     */
+    K_SM   = mb_dev_id("192.168.1.33", 502, 240);
+}
+#define DEVS(ed, old, ...) em_cfg_devs_changed((const uint32_t[]){ __VA_ARGS__ }, \
+                              (int)(sizeof((uint32_t[]){ __VA_ARGS__ }) / 4), ed, old)
+
+static em_cfg_t got(void) { em_cfg_t g; em_cfg_get(&g); return g; }
+static void reboot(void)
+{
+    memset(&s_cfg, 0, sizeof(s_cfg));
+    memset(s_dev, 0, sizeof(s_dev));
+    s_ndev = -1;
+    em_cfg_init();
+}
+/* Netz, Ost, West, Süd with a plane each on Ost, West, Süd and the Deye. */
+static void house(void)
 {
     reset();
+    s_ndev = -1;
+    keys();
+    CHECK_I(DEVS(-1, NULL, K_NETZ, K_OST, K_WEST, K_SUED), 0);
     em_cfg_t c = base();
     c.nplanes = 4;
-    c.plane[0].meter = 1;                     /* Ost  -> device 1 */
-    c.plane[1].meter = 2;                     /* West -> device 2 */
-    c.plane[2] = c.plane[1]; c.plane[2].meter = EM_METER_DEYE;
-    c.plane[3] = c.plane[1]; c.plane[3].meter = 0;           /* on the one that goes */
+    c.plane[2] = c.plane[3] = c.plane[1];
+    c.plane[0].meter = 1; c.plane[1].meter = 2; c.plane[2].meter = 3; c.plane[3].meter = EM_METER_DEYE;
     char err[100] = "";
     CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
-    CHECK_I(em_cfg_set_token("tok-123", err, sizeof(err)), ESP_OK);
+}
+#define PLANES(a, b, c_, d) do { em_cfg_t gx = got(); \
+    CHECK_I(gx.plane[0].meter, a); CHECK_I(gx.plane[1].meter, b); \
+    CHECK_I(gx.plane[2].meter, c_); CHECK_I(gx.plane[3].meter, d); } while (0)
+#define TAGS(a, b, c_, d) do { em_cfg_t gx = got(); \
+    CHECK_I(gx.mtag[0], a); CHECK_I(gx.mtag[1], b); \
+    CHECK_I(gx.mtag[2], c_); CHECK_I(gx.mtag[3], d); } while (0)
 
-    int8_t old[EM_MAX_PLANES];
-    CHECK_I(em_cfg_dev_removed(0, old), 3);
-    em_cfg_t g;
-    em_cfg_get(&g);
-    CHECK_I(g.plane[0].meter, 0);             /* still Ost's inverter  */
-    CHECK_I(g.plane[1].meter, 1);             /* still West's inverter */
-    CHECK_I(g.plane[2].meter, EM_METER_DEYE);
-    CHECK_I(g.plane[3].meter, EM_METER_NONE); /* its device is gone    */
-    CHECK(strcmp(g.tibber_token, "tok-123") == 0);
-    CHECK_I(old[0], 1); CHECK_I(old[1], 2); CHECK_I(old[3], 0);
+static void test_ids_tell_devices_apart(void)
+{
+    keys();
+    CHECK(K_OST != K_WEST);
+    CHECK(K_SUED != K_SM);
+    CHECK(K_SUED == mb_dev_id("192.168.1.33", 502, 1));
+    CHECK(K_SUED != mb_dev_id("192.168.1.33", 503, 1));
+    CHECK(mb_dev_id("", 0, 0) != 0);
+}
 
-    /* It is stored, not only in RAM. */
-    memset(&s_cfg, 0, sizeof(s_cfg));
-    em_cfg_init();
-    em_cfg_get(&g);
-    CHECK_I(g.plane[0].meter, 0);
-    CHECK_I(g.plane[3].meter, EM_METER_NONE);
+static void test_planes_follow_their_device(void)
+{
+    house();
+    CHECK(got().mkey[0] == K_OST && got().mkey[2] == K_SUED && got().mkey[3] == 0);
+    TAGS(1, 2, 3, EM_METER_DEYE);
 
-    /* Deleting the LAST device touches nobody in front of it. */
-    CHECK_I(em_cfg_dev_removed(5, NULL), 0);
-    CHECK_I(em_cfg_dev_removed(-1, NULL), 0);
+    /* What went wrong in December: a meter inserted in front, another order. */
+    CHECK_I(DEVS(-1, NULL, K_NETZ, K_SM, K_OST, K_WEST, K_SUED), 0);
+    PLANES(2, 3, 4, EM_METER_DEYE);
+    TAGS(1, 2, 3, EM_METER_DEYE);                   /* factor and curve go on */
+    CHECK_I(DEVS(-1, NULL, K_SUED, K_WEST, K_OST), 0);
+    PLANES(2, 1, 0, EM_METER_DEYE);
+    reboot();                                       /* stored, not only in RAM */
+    PLANES(2, 1, 0, EM_METER_DEYE);
+    TAGS(1, 2, 3, EM_METER_DEYE);
+    /* a restored backup brought another list: found again at start */
+    CHECK_I(DEVS(-1, NULL, K_NETZ, K_OST, K_WEST, K_SUED), 0);
+    PLANES(1, 2, 3, EM_METER_DEYE);
+}
 
-    /* The device list could not be saved after all: back to what it was. */
-    CHECK_I(em_cfg_restore_meters(old), ESP_OK);
-    em_cfg_get(&g);
-    CHECK_I(g.plane[0].meter, 1);
-    CHECK_I(g.plane[1].meter, 2);
-    CHECK_I(g.plane[3].meter, 0);
+static void test_edited_deleted_and_back(void)
+{
+    house();
+    /* West gets a new address: the plane goes with it, nobody else does. */
+    uint32_t neu = mb_dev_id("192.168.1.99", 502, 2);
+    CHECK_I(DEVS(2, NULL, K_NETZ, K_OST, neu, K_SUED), 0);
+    PLANES(1, 2, 3, EM_METER_DEYE);
+    CHECK(got().mkey[1] == neu);
+    TAGS(1, 2, 3, EM_METER_DEYE);
 
-    /* A failed write changes nothing and says so. */
+    /* Ost deleted: no measurement, and not West's by accident. */
+    CHECK_I(DEVS(-1, NULL, K_NETZ, neu, K_SUED), 1);
+    PLANES(EM_METER_NONE, 1, 2, EM_METER_DEYE);
+    CHECK_I(DEVS(-1, NULL, K_NETZ, neu, K_SUED), 0);       /* counted once */
+    /* another setting saved in between does not forget it */
+    em_cfg_t c = got();
+    c.byd_reserve_pct = 20;
+    char err[100] = "";
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    CHECK(got().mkey[0] == K_OST);
+    CHECK_I(DEVS(-1, NULL, K_NETZ, neu, K_SUED, K_OST), 0);
+    PLANES(3, 1, 2, EM_METER_DEYE);
+    TAGS(1, 2, 3, EM_METER_DEYE);
+}
+
+static void test_another_device_gets_another_tag(void)
+{
+    house();
+    CHECK_I(DEVS(-1, NULL, K_SM, K_NETZ, K_OST, K_WEST, K_SUED), 0);   /* Ost at 2, tag 1 */
+    em_cfg_t c = got();
+    c.plane[0].meter = 1;                           /* Netz: at the place Ost's tag came from */
+    char err[100] = "";
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    CHECK(got().mkey[0] == K_NETZ);
+    CHECK_I(got().mtag[0], 17);
+    CHECK_I(got().mtag[1], 2);                      /* the others keep theirs */
+    c = got();
+    c.plane[0].meter = EM_METER_NONE;               /* chosen: nothing remembered */
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    CHECK_I(got().mkey[0], 0);
+    CHECK_I(got().mtag[0], EM_METER_NONE);
+    int8_t t = 1;
+    for (int i = 0; i < 20; i++) {
+        int8_t u = new_tag(1, t);
+        CHECK(u != t && u >= 0 && u < EM_METER_DEYE);
+        t = u;
+    }
+}
+
+static void test_device_list_write_failures(void)
+{
+    house();
+    em_meters_t old;
+    CHECK_I(DEVS(-1, &old, K_OST, K_WEST, K_SUED), 0);
+    PLANES(0, 1, 2, EM_METER_DEYE);
+    CHECK_I(em_cfg_devs_restore(&old), ESP_OK);     /* the list was not saved */
+    PLANES(1, 2, 3, EM_METER_DEYE);
+    CHECK_I(em_cfg_dev_find(K_OST), 1);
     fake_nvs_fail = true;
-    CHECK_I(em_cfg_dev_removed(0, NULL), -1);
+    CHECK_I(DEVS(-1, NULL, K_OST, K_WEST, K_SUED), -1);
     fake_nvs_fail = false;
-    em_cfg_get(&g);
-    CHECK_I(g.plane[0].meter, 1);
-    CHECK_I(g.plane[3].meter, 0);
+    PLANES(1, 2, 3, EM_METER_DEYE);
+    CHECK_I(em_cfg_dev_find(K_OST), 1);
+    CHECK_I(em_cfg_dev_find(0), -1);
+}
+
+/* Build 455 left indices only: named at the first start, tag = index, so the
+ * stored factors (whose signature holds the index) stay valid. */
+static void test_a_record_from_before_is_named(void)
+{
+    house();
+    em_cfg_t old = got();
+    memset((char *)&old + EM_CFG_SIZE_V6, 0, sizeof(old) - EM_CFG_SIZE_V6);
+    nvs_store_set_em_cfg(&old, EM_CFG_SIZE_V6);
+    reboot();
+    CHECK_I(got().mkey[0], 0);
+    TAGS(1, 2, 3, EM_METER_DEYE);
+    CHECK_I(DEVS(-1, NULL, K_NETZ, K_OST, K_WEST, K_SUED), 0);
+    CHECK(got().mkey[0] == K_OST && got().mkey[1] == K_WEST && got().mkey[2] == K_SUED);
+    PLANES(1, 2, 3, EM_METER_DEYE);
+    TAGS(1, 2, 3, EM_METER_DEYE);
 }
 
 int main(void)
@@ -585,6 +690,11 @@ int main(void)
     RUN(test_the_price_thresholds);
     RUN(test_the_battery_prices);
     RUN(test_the_one_time_reserve);
-    RUN(test_deleting_a_device_moves_every_plane_reference);
+    RUN(test_ids_tell_devices_apart);
+    RUN(test_planes_follow_their_device);
+    RUN(test_edited_deleted_and_back);
+    RUN(test_another_device_gets_another_tag);
+    RUN(test_device_list_write_failures);
+    RUN(test_a_record_from_before_is_named);
     return t_report("em_cfg");
 }

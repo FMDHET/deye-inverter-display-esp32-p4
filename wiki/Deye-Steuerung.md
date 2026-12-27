@@ -268,7 +268,7 @@ I modbus_tcp: SLS guard: export 19100 W OK -- restore → 20000 W
 
 ## Was der Wechselrichter selbst misst
 
-Der RTU-Master liest neben Ladezustand und Akkuleistung, die das Energiemodell braucht, im selben 2-Sekunden-Takt vier weitere Registerblöcke und legt sie fertig skaliert ab. Der Tab „Zähler & Deye" auf `http://<ip-des-geräts>/deye` zeigt sie unter **„Was der Deye daraus macht"**: oben drei Kacheln — **WR-Ausgang**, **Batterie** und **[Wirkungsgrad](#wirkungsgrad)** —, darunter der Vergleich mit dem gesendeten Zählerwert und die Werte je Phase. `GET /api/deye/live` liefert dasselbe als JSON.
+Der RTU-Master liest neben Ladezustand und Akkuleistung, die das Energiemodell braucht, im selben 2-Sekunden-Takt vier weitere Registerblöcke und legt sie fertig skaliert ab. Der Tab „Live-Werte" auf `http://<ip-des-geräts>/deye` zeigt sie unter **„Was der Deye daraus macht"**: oben drei Kacheln — **WR-Ausgang**, **Batterie** und **[Wirkungsgrad](#wirkungsgrad)** —, darunter der Vergleich mit dem gesendeten Zählerwert und die Werte je Phase. `GET /api/deye/live` liefert dasselbe als JSON.
 
 | Block | Register | Inhalt |
 | --- | --- | --- |
@@ -302,7 +302,7 @@ Damit lässt sich in einem Blick prüfen, ob eine Phasenmanipulation überhaupt 
 
 ## Wirkungsgrad
 
-Wie viel von dem, was aus dem Akku kommt, kommt am AC-Ausgang wirklich an? Und wie viel vom Netzstrom landet beim Laden tatsächlich im Akku? Das zeigt die Kachel **Wirkungsgrad** im Tab „Zähler & Deye".
+Wie viel von dem, was aus dem Akku kommt, kommt am AC-Ausgang wirklich an? Und wie viel vom Netzstrom landet beim Laden tatsächlich im Akku? Das zeigt die Kachel **Wirkungsgrad** im Tab „Live-Werte".
 
 | Zeile | Bedeutung |
 | --- | --- |
@@ -365,10 +365,10 @@ Ein Durchschnitt sagt nicht, **bei welcher Leistung** der Deye am wirtschaftlich
 
 Unten sind die Stufen fein, weil die Kurve dort steil ist, und zwischen 1 und 5 kW, wo das Haus meistens läuft, 250 W breit. Runden mit weniger als 50 W auf der AC-Seite gehen beim Entladen in den **Leerlauf**: Der Akku versorgt dann nur den Wechselrichter selbst. Daraus ergibt sich der Eigenverbrauch in Watt.
 
-Die Karte und die zum [Leistungsdurchlauf](#leistungsdurchlauf) sind beim Öffnen der Seite **eingeklappt**. Zugeklappt nennt die Kopfzeile die Bestwerte bzw. den Stand eines laufenden Durchlaufs, ein Klick auf die Überschrift klappt auf.
+Die Karte und die zum [Leistungsdurchlauf](#leistungsdurchlauf) stehen im Reiter **„Deye-Wechselrichter"**. Zugeklappt nennt die Kopfzeile die Bestwerte bzw. den Stand eines laufenden Durchlaufs, ein Klick auf die Überschrift klappt auf.
 
 > [!TIP]
-> Alle Abschnitte im Tab „Zähler & Deye" lassen sich umsortieren: am Griff oben rechts ziehen (Maus oder Finger) oder den Griff anwählen und die Pfeiltasten benutzen. Die Reihenfolge merkt sich der Browser, also getrennt für Telefon und Rechner. Am Ende des Tabs:
+> Die Abschnitte der Reiter lassen sich umsortieren: am Griff oben rechts ziehen (Maus oder Finger) oder den Griff anwählen und die Pfeiltasten benutzen. Die Reihenfolge merkt sich der Browser, also getrennt für Telefon und Rechner. Am Ende des Tabs:
 >
 > * **Als Standard speichern** legt die aktuelle Reihenfolge auf dem Gerät ab (NVS `disp`/`sec_order`, auch in der Einstellungssicherung). Sie gilt für jeden Browser, der nicht selbst sortiert hat — ein neues Telefon bekommt sie also gleich.
 > * **Standardreihenfolge** verwirft die eigene Reihenfolge dieses Browsers und folgt wieder dem Standard des Geräts.

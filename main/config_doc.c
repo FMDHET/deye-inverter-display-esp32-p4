@@ -83,6 +83,7 @@ static int dcat_str(char *doc, size_t cap, int o, const char *key, const char *v
 static const struct { const char *key, *tab; } ORDERS[CFG_DOC_N_ORDER_TABS] = {
     { "sec_order_em",      "em"      },
     { "sec_order_cfg",     "cfg"     },
+    { "sec_order_inv",     "inv"     },
     { "sec_order_regs",    "regs"    },
     { "sec_order_frm",     "frm"     },
     { "sec_order_sys",     "sys"     },

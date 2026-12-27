@@ -27,6 +27,9 @@ static SemaphoreHandle_t s_lock;
 static volatile int64_t  s_postponed_ms;    /* first postpone of the current run, 0 = none */
 static portMUX_TYPE      s_init_mux = portMUX_INITIALIZER_UNLOCKED;
 
+static volatile uint32_t s_open_ms, s_open_max;
+uint32_t https_open_ms(bool max) { return max ? s_open_max : s_open_ms; }
+
 static bool lock_ready(void)
 {
     portENTER_CRITICAL(&s_init_mux);
@@ -98,7 +101,10 @@ esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, i
     }
     esp_http_client_set_header(c, "Accept", "application/json");
 
+    int64_t t_open = esp_timer_get_time();
     e = esp_http_client_open(c, body_len);
+    s_open_ms = (uint32_t)((esp_timer_get_time() - t_open) / 1000);
+    if (s_open_ms > s_open_max) s_open_max = s_open_ms;
     if (e == ESP_OK && body_len) {
         if (esp_http_client_write(c, rq->post_json, body_len) != body_len) e = ESP_FAIL;
     }

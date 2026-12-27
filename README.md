@@ -237,7 +237,7 @@ Zwei HTTP-Server: `:80` für Seiten und Steuerung, `:81` nur für den MJPEG-Stro
 | Endpunkt | Was es tut |
 | --- | --- |
 | `GET /` | **Web-Mirror**: das echte Panelbild als MJPEG (~8 fps, Hardware-JPEG-Encoder, Qualität 80) plus Maus- und Tastatureingabe zurück in LVGL. Inklusive Copy/Paste in Textfelder. |
-| `GET /deye` | **Werkbank** mit Reitern (die Leiste oben auf der Seite ist die maßgebliche Liste, derzeit sechs): „Zähler & Deye" (Deye-Messwerte mit Wirkungsgrad, Phasenkette vom Eltako bis zum Wechselrichter, Phasenmanipulation, Gerätetabelle), „Energie" (Energiemanager), „Einstellungen" (die Geräte-Einstellungen wie am Display), „Modbus-Register" (beliebige Holding-Register lesen (FC03), einzeln schreiben (FC16), Adressbereich als CSV exportieren und importieren), „Modbus-TCP-Simulator" (Deye als Erzeuger-Zähler für den Fronius, Seriennummer einstellbar; Modbus-Bridge) und „System & Update". |
+| `GET /deye` | **Werkbank** mit Reitern (die Leiste oben auf der Seite ist die maßgebliche Liste, derzeit sieben): „Live-Werte" (Akkus, Plan und PV-Prognose, Deye-Messwerte, Phasenkette vom Eltako bis zum Wechselrichter, Gerätetabelle), „Energiemanagement" (Energiemanager), „Deye-Wechselrichter" (Wirkungsgrad nach Leistung, Leistungsdurchlauf), „Einstellungen" (die Geräte-Einstellungen wie am Display, Regelzähler mit Vergleich, Phasenmanipulation), „Modbus-Register" (beliebige Holding-Register lesen (FC03), einzeln schreiben (FC16), Adressbereich als CSV exportieren und importieren), „Modbus TCP" (Deye als Erzeuger-Zähler für den Fronius, Seriennummer einstellbar; Modbus-Bridge; Mitschnitt) und „System & Update". |
 | `GET /meter` | Umleitung auf `/deye#meter` |
 | `GET /api/live` | Energiewerte, MQTT-/NTP-Status, Zeit als JSON |
 | `GET /api/devices` | Pro-Gerät-Livewerte als JSON |
@@ -256,7 +256,7 @@ Zwei HTTP-Server: `:80` für Seiten und Steuerung, `:81` nur für den MJPEG-Stro
 | `GET /api/deye/eff/curve` | Wirkungsgrad nach Leistung (29 Stufen je Richtung, Leerlauf) und Stand des Leistungsdurchlaufs ([Wiki → Deye-Steuerung](../../wiki/Deye-Steuerung#wirkungsgrad-nach-leistung)) |
 | `POST /api/deye/eff/curve?cmd=…` | `sweep` startet den Leistungsdurchlauf, `stop` bricht ihn ab, `reset` leert die Kurve |
 | `GET` · `POST /api/em/…` | Energiemanager: Einstellungen, Preise, PV-Prognose, Lastprofil, Plan, Fronius-Speicher, Betriebsart ([Wiki → Energiemanager](../../wiki/Energiemanager)) |
-| `GET` · `POST /api/ui/order` | Standardreihenfolge der Abschnitte im Tab „Zähler & Deye" lesen bzw. setzen (`?o=live,curve,…`, leer = eingebaute) |
+| `GET` · `POST /api/ui/order` | Standardreihenfolge der Abschnitte im Tab „Live-Werte" lesen bzw. setzen (`?o=live,curve,…`, leer = eingebaute) |
 | `GET /ota` | laufende Version, Build, Slot, IDF-Version, MAC, Laufzeit, Grund des letzten Neustarts, freier Speicher |
 | `POST /ota` · `POST /ota/fs` | Firmware- bzw. Dateisystem-Image schreiben |
 | `POST /ota/reboot` · `POST /ota/rollback` | Neustart bzw. Slot-Rückrollung |

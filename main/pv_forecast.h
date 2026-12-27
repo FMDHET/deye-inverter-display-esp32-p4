@@ -69,6 +69,28 @@ typedef struct {
  * when due -- blocking. */
 void pv_forecast_tick(int64_t now);
 
+/* The second opinion, for display only: the same planes, model, factor and
+ * AC limit, fed with the German weather service's station forecast (DWD
+ * MOSMIX, hourly, through the free JSON service api.brightsky.dev). The
+ * planner and the calibration stay on Open-Meteo.
+ * MOSMIX on purpose, not DWD's ICON model: for Germany Open-Meteo's default IS
+ * ICON -- the two curves would coincide. */
+typedef struct {
+    uint8_t     n;
+    em_series_t kw[EM_MAX_PLANES];          /* kW, NAN unknown, grid of pv_fc_t */
+    em_series_t total_kw;                   /* NAN where any plane is unknown   */
+    float       kwh_today[EM_MAX_PLANES];   /* NAN unless the WHOLE day is known */
+    float       kwh_tomorrow[EM_MAX_PLANES];
+    int64_t     fetched;                    /* last good fetch, 0 = never       */
+    int64_t     next;                       /* next attempt                     */
+    char        station[32];                /* forecast station, "" = none yet  */
+    float       dist_km;
+    char        err[80];                    /* German, "" = none                */
+} pv_dwd_t;
+
+/* Copy of it; ~16 kB: static PSRAM buffer, as for pv_forecast_get(). */
+void pv_forecast_get_dwd(pv_dwd_t *out);
+
 /* Refetch at the next tick (settings changed, button on the web page).
  * Callable from any task. */
 void pv_forecast_request(void);

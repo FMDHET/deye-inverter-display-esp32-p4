@@ -18,14 +18,16 @@
 #define KEEP_PV_BYTES  4096
 #define KEEP_LP_BYTES  1024
 #define KEEP_WD_BYTES  128
+#define KEEP_DWD_BYTES 384
 
 
 typedef struct {
     uint64_t pv[KEEP_PV_BYTES / 8];      /* pv_forecast.c: pv_keep_t       */
     uint64_t lp[KEEP_LP_BYTES / 8];      /* load_profile.c: lp_keep_t      */
     /* energy_mgr.c: why the feed watchdog restarted the device (feed_wd_t).
-     * LAST, so the two areas above keep their offsets. */
+     * New areas go BEHIND the existing ones, which keep their offsets. */
     uint64_t wd[KEEP_WD_BYTES / 8];
+    uint64_t dwd[KEEP_DWD_BYTES / 8];    /* pv_forecast.c: dwd_keep_t      */
 } keep_ram_t;
 
 extern keep_ram_t g_keep_ram;

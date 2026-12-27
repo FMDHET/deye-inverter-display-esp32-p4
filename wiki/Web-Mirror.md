@@ -72,7 +72,7 @@ Unter `http://<ip-des-geräts>/deye` liegt ein Werkzeug, mit dem man direkt in d
 **Ein Register schreiben** — für Versuche mit einzelnen Adressen.
 
 > [!TIP]
-> Die laufend interessanten Messwerte muss man nicht von Hand suchen: der Tab „Zähler & Deye" zeigt sie unter „Was der Deye daraus macht" fertig aufbereitet — AC-Ausgang, Batterie und Wirkungsgrad als Kacheln, Netz, Ausgang und Last je Phase. Siehe [Deye-Steuerung](Deye-Steuerung#was-der-wechselrichter-selbst-misst).
+> Die laufend interessanten Messwerte muss man nicht von Hand suchen: der Tab „Live-Werte" zeigt sie unter „Was der Deye daraus macht" fertig aufbereitet — AC-Ausgang, Batterie und Wirkungsgrad als Kacheln, Netz, Ausgang und Last je Phase. Siehe [Deye-Steuerung](Deye-Steuerung#was-der-wechselrichter-selbst-misst).
 
 **Sichern und Zurückschreiben** — ein Adressbereich wird komplett ausgelesen und als CSV-Datei gespeichert, die man in Excel öffnen kann (Spalten `addr;value;hex;signed;name;interp`). Dieselbe Datei lässt sich wieder einspielen; geschrieben wird dabei immer die Spalte `signed`, negative Werte werden korrekt umgerechnet.
 

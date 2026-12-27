@@ -77,15 +77,15 @@ Ein Fehler, den der **Deye selbst** schickt (etwa „Register gibt es nicht"), w
 
 ## Mehrere Programme gleichzeitig
 
-Gleichzeitig offen sein dürfen **zwei** Verbindungen. Das ist fest eingebaut und nicht einstellbar. Wer darüber hinaus anklopft, wird sofort abgewiesen statt hingehalten.
+Gleichzeitig offen sein dürfen **vier** Verbindungen. Das ist fest eingebaut und nicht einstellbar. Wer darüber hinaus anklopft, wird sofort abgewiesen statt hingehalten.
 
-Warum so knapp? Jede Verbindung belegt einen Netzwerkkanal, und davon gibt es im Gerät nur 16 — die teilen sich Webserver, Web-Mirror, MQTT, VPN und die Modbus-Abfragen (siehe [Bauen und Flashen](Bauen-und-Flashen#ein-paar-einstellungen-die-erklärung-brauchen)). Zu viele Modbus-Verbindungen würden die Weboberfläche aushungern.
+Warum so knapp? Jede Verbindung belegt einen Netzwerkkanal, und davon gibt es im Gerät nur 24 — die teilen sich Webserver, Web-Mirror, MQTT, VPN und die Modbus-Abfragen (siehe [Bauen und Flashen](Bauen-und-Flashen#ein-paar-einstellungen-die-erklärung-brauchen)). Zu viele Modbus-Verbindungen würden die Weboberfläche aushungern.
 
 Die Brücke ist deshalb absichtlich so bemessen, dass sie in dieses Budget passt und man die Zahl gar nicht erst anfassen muss. Verloren geht dabei nichts: auf der Zweidrahtleitung wird ohnehin nacheinander gearbeitet, mehr gleichzeitige Verbindungen würden sich nur gegenseitig in die Warteschlange stellen.
 
 Auf der Leitung selbst wird ohnehin **nacheinander** gearbeitet: RS485 lässt nur einen sprechen. Fragen mehrere Programme gleichzeitig, stehen sie kurz an. Für Abfragen im Sekundentakt spielt das keine Rolle.
 
-Verbindungen, die fünf Minuten lang nichts sagen, werden geschlossen — sonst hielte ein abgestürztes Programm seinen Platz für immer.
+Verbindungen, die 60 Sekunden lang nichts sagen, werden geschlossen — sonst hielte ein abgestürztes Programm seinen Platz für immer. Wer seltener als einmal pro Minute abfragt, muss sich also jedes Mal neu verbinden.
 
 ## Der Deye kommt nicht zu kurz
 
@@ -123,7 +123,7 @@ modbus:
 Unten im Menü „Mod RTU":
 
 ```text
-Bridge: Port 502   Bus B   Clients 1/2   OK 8412  Fehler 3
+Bridge: Port 502   Bus B   Clients 1/4   OK 8412  Fehler 3
 ```
 
 * **Bus** — welche Leitungen wirklich gebrückt sind. Steht dort „kein Bus (Master noetig)", ist der angehakte Bus abgeschaltet oder auf Slave gestellt.

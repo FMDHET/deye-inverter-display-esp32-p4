@@ -38,6 +38,10 @@ esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, i
 bool https_pause(uint32_t wait_ms);
 void https_resume(void);
 
+/* Time from connecting to the end of the TLS handshake, ms: of the last
+ * request, or (max) the longest since boot. */
+uint32_t https_open_ms(bool max);
+
 /* Since when (uptime, ms) every request has been postponed for lack of
  * internal RAM -- 0 while the last one got to start. Build 442 ran a whole
  * day like this (2026-12-23): every fetch postponed, the prices went stale,

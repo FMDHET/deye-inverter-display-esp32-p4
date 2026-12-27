@@ -63,6 +63,24 @@ typedef struct {
                              modbus_tcp_grid_slot(). */
 } mb_dev_cfg_t;
 
+/* What makes a device THE device, wherever it stands in the list and whatever
+ * it is called: address, port and unit (two inverters behind one datalogger
+ * differ only in the unit). FNV-1a, never 0. Stored by the energy manager
+ * (em_cfg_t.mkey) -- do not change what goes into it. */
+static inline uint32_t mb_dev_id(const char *ip, uint16_t port, uint8_t slave)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 32 && ip[i]; i++) h = (h ^ (uint8_t)ip[i]) * 16777619u;
+    if (!port) port = 502;
+    const uint8_t t[4] = { '|', (uint8_t)port, (uint8_t)(port >> 8), slave };
+    for (int i = 0; i < 4; i++) h = (h ^ t[i]) * 16777619u;
+    return h ? h : 1;
+}
+static inline void mb_dev_ids(const mb_dev_cfg_t *d, int n, uint32_t *out)
+{
+    for (int i = 0; i < n; i++) out[i] = mb_dev_id(d[i].ip, d[i].port, d[i].slave);
+}
+
 /* Roles whose reading reaches the inverter rather than just the screen: the
  * grid meter feeds the Eastron emulation and the SLS guard, the Deye meter
  * feeds the same balance. They are polled first, on a higher-priority worker
@@ -626,6 +644,7 @@ bool      modbus_tcp_get_energy(int idx, mb_energy_t *out);
 typedef struct {
     char    ip[32];
     char    name[24];    /* user label (empty -> fall back to mfr/ip) */
+    uint16_t port;
     uint8_t slave;       /* Modbus slave/unit id */
     uint8_t mfr;         /* mb_mfr_t  */
     uint8_t role;        /* mb_role_t */

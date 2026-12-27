@@ -20,16 +20,28 @@
 </header>
 
 <nav class="tabs">
-  <button data-tab="meter" class="on" data-short="Z&auml;hler">Z&auml;hler &amp; Deye</button>
-  <button data-tab="em" data-short="Energie">Energie</button>
+  <button data-tab="meter" class="on" data-short="Live">Live-Werte</button>
+  <button data-tab="em" data-short="Energie">Energiemanagement</button>
+  <button data-tab="inv" data-short="Deye">Deye-Wechselrichter</button>
   <button data-tab="cfg" data-short="Einstell.">Einstellungen</button>
   <button data-tab="regs" data-short="Register">Modbus-Register</button>
-  <button data-tab="frm" data-short="Modbus TCP">Modbus-TCP-Simulator</button>
+  <button data-tab="frm" data-short="Modbus">Modbus TCP</button>
   <button data-tab="sys" data-short="System">System &amp; Update</button>
 </nav>
 
 <section class="tab" id="tab-meter">
-  <p class="lead">Was der Netz-Z&auml;hler misst &mdash; und was die SDM630-Emulation dem Deye davon erz&auml;hlt.</p>
+  <p class="lead">Was gerade passiert: Akkus, Plan und Prognose, die Messwerte des Deye und der Z&auml;hler.</p>
+<!-- Akkus und Prognose zum Ansehen; bedient werden sie im Reiter Energiemanagement (renderLiveTiles) -->
+<div class="card" data-sec="akku">
+  <h2>Akkus &amp; Prognose</h2>
+  <div class="tiles" id="lvEmTiles">
+    <div class="tile em-wide" id="lvNow"><div class="lbl">Plan</div><div class="val">&ndash;</div><div class="foot"></div></div>
+    <div class="tile em-battile" id="lvDeye"><div class="bt-head"><div class="lbl">Deye-Akku</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="tile em-battile" id="lvByd"><div class="bt-head"><div class="lbl">BYD-Akku</div><div class="val">&ndash;</div><div class="foot"></div></div></div>
+    <div class="tile" id="lvPv"><div class="lbl">PV-Prognose heute</div><div class="val">&ndash;</div><div class="foot"></div></div>
+  </div>
+</div>
+
 <div class="card" data-sec="live">
   <h2>Was der Deye daraus macht &mdash; seine eigenen Messwerte</h2>
   <div class="formrow" style="margin:0 0 12px;">
@@ -46,98 +58,6 @@
   <p class="hint" style="margin:12px 0 0;" id="lvDelta"></p>
 </div>
 
-<div class="card" data-sec="curve" id="cardCurve">
-<details class="fold" id="cvCard">
-  <summary><h2>Wirkungsgrad nach Leistung</h2><span class="hint" id="cvSum"></span></summary>
-  <p id="cvSummary">&hellip;</p>
-  <div class="cv-legend" aria-hidden="true">
-    <span class="cv-key"><i style="background:var(--s1)"></i>Entladen (Batt&rarr;AC)</span>
-    <span class="cv-key"><i style="background:var(--s2)"></i>Laden (AC&rarr;Batt)</span>
-    <span class="cv-key"><i class="ring"></i>Stufe aus dem Durchlauf</span>
-    <span class="cv-key"><i class="dash"></i>Verlustmodell</span>
-  </div>
-  <div class="cv-chart" id="cvChart" role="img" aria-label="Wirkungsgrad über der AC-Leistung"></div>
-  <details id="cvFold">
-    <summary class="hint">Tabelle je Leistungsstufe</summary>
-    <table id="cvTable">
-      <thead><tr><th>AC-Leistung</th><th>Entladen &eta;</th><th>gemessen</th><th>Laden &eta;</th><th>gemessen</th></tr></thead>
-      <tbody id="cvBody"></tbody>
-    </table>
-  </details>
-  <div class="formrow" id="cvFoot" style="margin:10px 0 0;">
-    <button type="button" id="btnCurveReset">Kurve zurücksetzen</button>
-    <span class="hint" id="cvInfo"></span>
-  </div>
-  <p class="hint expl" style="margin:10px 0 0;">
-    Jede Pollrunde, die auch in den Wirkungsgrad-Durchschnitt oben eingeht
-    (beide Seiten ruhig, Bilanz plausibel), wird nach der AC-Leistung einer
-    Stufe zugeordnet. Punkte mit weniger als 5&nbsp;min Messzeit sind blass. Das
-    Verlustmodell (fester Eigenverbrauch + linearer + quadratischer Anteil)
-    ist an die Stufen angepasst; sein Maximum liegt bei &radic;(fest/quadratisch).
-    Unter etwa 500&nbsp;W machen schon 20&nbsp;W Messfehler des Deye mehrere
-    Prozentpunkte aus &ndash; dort ist die Kurve eine Tendenz.
-  </p>
-</details>
-</div>
-
-<div class="card" data-sec="sweep" id="cardSweep">
-<details class="fold" id="swCard">
-  <summary><h2>Leistungsdurchlauf</h2><span class="hint" id="swSum"></span></summary>
-  <div class="formrow" style="margin:0;">
-    <span id="swState" class="pill">Durchlauf &hellip;</span>
-    <span class="hint" id="swInfo"></span>
-  </div>
-  <div class="prog" id="swProg" hidden><div></div></div>
-  <p class="hint" id="swCheck" style="margin:6px 0 0;"></p>
-  <p class="warn" id="swWarn" style="margin:12px 0;">
-    <b>&#9888; Achtung:</b> Der Durchlauf zwingt den Akku nacheinander auf feste
-    Lade- und Entladeleistungen &ndash; geladen wird dabei aus dem Netz, entladen
-    ins Netz. Der SLS-Schutz drosselt die Einspeisung weiter. Am besten nachts
-    laufen lassen: dann steht die PV, und der Eltako-Netzz&auml;hler kann die
-    AC-Messung des Deye gegenpr&uuml;fen. Eine Bedienung am Display oder per MQTT
-    beendet den Durchlauf sofort, ohne die neue Einstellung zu &uuml;berschreiben.
-  </p>
-  <div id="swForm">
-    <div class="formrow">
-      <label for="swDirs">Richtung</label>
-      <select id="swDirs">
-        <option value="3">Entladen und Laden</option>
-        <option value="1">nur Entladen</option>
-        <option value="2">nur Laden</option>
-      </select>
-      <label for="swFrom">von [W]</label>
-      <input type="number" id="swFrom" min="250" max="20000" step="250" value="500">
-      <label for="swTo">bis [W]</label>
-      <input type="number" id="swTo" min="250" max="20000" step="250" value="5000">
-      <label for="swStep">Schritt [W]</label>
-      <input type="number" id="swStep" min="100" max="10000" step="50" value="500">
-    </div>
-    <div class="formrow">
-      <label for="swDwell">je Stufe [s]</label>
-      <input type="number" id="swDwell" min="30" max="1800" step="10" value="30">
-      <label for="swSettle">davon Einschwingen [s]</label>
-      <input type="number" id="swSettle" min="10" max="600" step="5" value="10">
-      <label for="swSmin">SoC min [%]</label>
-      <input type="number" id="swSmin" min="5" max="90" step="1" value="20">
-      <label for="swSmax">SoC max [%]</label>
-      <input type="number" id="swSmax" min="20" max="100" step="1" value="95">
-    </div>
-    <div class="formrow" style="margin:10px 0 0;">
-      <button class="primary" id="btnSwStart" type="button">Durchlauf starten</button>
-      <button class="danger" id="btnSwStop" type="button" disabled>Abbrechen</button>
-      <span class="hint" id="swMsg"></span>
-    </div>
-  </div>
-  <div id="swTblWrap" hidden>
-    <table id="swTable" style="margin-top:12px;">
-      <thead><tr><th>#</th><th>Richtung</th><th>Soll</th><th>AC (Deye)</th><th>DC</th>
-        <th>&eta; Deye</th><th>&eta; gegengepr&uuml;ft</th><th>Netz (Eltako)</th><th>Runden</th><th>SoC</th></tr></thead>
-      <tbody id="swBody"></tbody>
-    </table>
-  </div>
-</details>
-</div>
-
 <div class="card" data-sec="state">
   <div class="formrow" style="margin:0;">
     <span id="pStale" class="pill">Zählerwert …</span>
@@ -145,18 +65,6 @@
     <span id="pSplit" class="pill">Phasenaufteilung …</span>
     <span id="pManip" class="pill">Manipulation …</span>
     <span class="hint" id="pInfo" style="margin-left:auto;"></span>
-  </div>
-  <div class="formrow" style="margin:10px 0 0;">
-    <label for="gSrc">Der Deye regelt auf</label>
-    <select id="gSrc" disabled><option>&hellip;</option></select>
-    <span class="hint" id="gSrcMsg"></span>
-  </div>
-  <div id="cmpBox" style="margin:10px 0 0;">
-    <button type="button" id="cmpBtn">Netzz&auml;hler vergleichen</button>
-    <span class="hint" id="cmpInfo"></span>
-    <div id="cmpOut" hidden style="margin-top:6px;"></div>
-    <p class="hint" style="margin:4px 0 0;">Vergleicht zeitlich passende Messpaare der letzten Minuten, rein lesend. Der Regelz&auml;hler bleibt,
-      wie er ist. Erst ab zwei aktiven Netzz&auml;hlern.</p>
   </div>
 </div>
 
@@ -191,40 +99,6 @@
   </p>
 </div>
 
-<div class="card" data-sec="manip">
-  <details id="manipFold" open>
-  <summary><h2>Phasen gezielt manipulieren</h2></summary>
-  <p class="warn">
-    <b>&#9888; Achtung:</b> Diese Werte gehen direkt in den Regelkreis des
-    Wechselrichters. Der Deye <i>glaubt</i> was hier steht und regelt darauf —
-    ein falscher Wert kann echte Einspeisung oder echten Bezug in beliebiger Höhe
-    erzeugen. Die Einstellung bleibt über einen Neustart hinweg aktiv.
-    Nur mit Blick auf den echten Zähler benutzen.
-  </p>
-  <div class="formrow">
-    <span class="sw"><input type="checkbox" id="mEn"> <label for="mEn" style="font-size:13px;color:var(--fg);">Manipulation aktiv</label></span>
-    <span style="flex:1;"></span>
-    <label for="sp">Netz-Sollwert [W]</label>
-    <input type="number" id="sp" step="10" min="-30000" max="30000">
-  </div>
-  <div class="xscroll">
-  <table>
-    <thead><tr>
-      <th style="width:64px;">Phase</th><th style="width:200px;text-align:left;">Modus</th>
-      <th style="width:150px;">Wert</th><th style="text-align:left;">Wirkung</th>
-    </tr></thead>
-    <tbody id="manipBody"></tbody>
-  </table>
-  </div>
-  <div class="formrow" style="margin:14px 0 0;">
-    <button class="primary" id="btnSave">Übernehmen</button>
-    <button class="danger" id="btnOff">Sofort abschalten</button>
-    <button id="btnReset">Alle Phasen auf „aus“</button>
-    <span class="hint" id="saveMsg"></span>
-  </div>
-</details>
-</div>
-
 <div class="card" data-sec="dev">
   <h2>Modbus-TCP Zähler / Geräte</h2>
   <div class="xscroll">
@@ -247,40 +121,6 @@
     braucht echte Phasenwerte &ndash; fehlen sie, teilt sie die Summe zu
     gleichen Teilen auf.
   </p>
-</div>
-
-<div class="card" data-sec="trace" id="cardTrace">
-<details class="fold" id="trFold">
-  <summary><h2>Modbus-Mitschnitt</h2><span class="hint" id="trSum"></span></summary>
-  <div class="formrow" style="margin:0 0 6px;">
-    <label for="trLevel">Ausgabe über MQTT</label>
-    <select id="trLevel">
-      <option value="off">aus</option>
-      <option value="errors">nur Auffälliges (Fehler, langsame Antworten, Verbindungen)</option>
-      <option value="all">jede Anfrage</option>
-    </select>
-    <span class="hint" id="trMsg"></span>
-  </div>
-  <div class="formrow" id="trDevs" style="margin:0 0 10px;"></div>
-  <div class="xscroll">
-  <table class="cpt" id="trTbl">
-    <thead><tr>
-      <th style="text-align:left;">Gerät</th><th>Anfragen</th><th>Timeouts</th><th>Exceptions</th>
-      <th>langsam (&ge;&nbsp;0,5&nbsp;s)</th><th>Antwort &Oslash; [ms]</th><th>max [ms]</th>
-      <th>längste Lücke [s]</th><th>Verbindungen neu / gescheitert</th>
-    </tr></thead>
-    <tbody id="trBody"></tbody>
-  </table>
-  </div>
-  <p class="hint expl" style="margin:10px 0 0;">
-    Gezählt wird seit dem Start, auch wenn die MQTT-Ausgabe aus ist. Über MQTT geht
-    jede Anfrage als eigene Nachricht auf <code>&lt;Basis&gt;/mbtrace/dev&lt;N&gt;</code>
-    (Sendezeit, Antwortzeit, Ergebnis, Abstand zur vorigen Anfrage), jede Minute eine
-    Zusammenfassung auf <code>&hellip;/mbtrace/stats/dev&lt;N&gt;</code> und die Belegung der
-    Netzwerk-Sockets auf <code>&hellip;/mbtrace/sockets</code>. N ist der Platz in der Geräteliste.
-    Die Einstellung bleibt über einen Neustart erhalten. <span id="trSock"></span>
-  </p>
-</details>
 </div>
 
 <div class="card" data-sec="lvphase" id="cardLvPhase">
@@ -578,8 +418,10 @@
   <div class="cv-chart" id="emPvChart" role="img" aria-label="PV-Prognose je Feld, gestapelt, darunter der Anteil erneuerbarer Energie im Netz"></div>
   <div class="xscroll" style="margin-top:10px;">
   <table id="emPvTbl">
-    <thead><tr><th>Feld</th><th><span class="d">heute Prognose</span><span class="m">heute</span> [kWh]</th>
-      <th><span class="d">heute gemessen</span><span class="m">gem.</span> [kWh]</th><th>morgen [kWh]</th>
+    <thead><tr><th>Feld</th><th><span class="d">heute Open-Meteo</span><span class="m">heute O-M</span> [kWh]</th>
+      <th><span class="d">heute DWD</span><span class="m">DWD</span> [kWh]</th>
+      <th><span class="d">heute gemessen</span><span class="m">gem.</span> [kWh]</th><th><span class="d">morgen Open-Meteo</span><span class="m">morgen O-M</span> [kWh]</th>
+      <th><span class="d">morgen DWD</span><span class="m">DWD</span> [kWh]</th>
       <th><span class="d">Korrekturfaktor</span><span class="m">Faktor</span></th></tr></thead>
     <tbody id="emPvBody"></tbody>
   </table>
@@ -666,6 +508,108 @@
   </div>
 </details>
 </div>
+<div class="secbar">
+  <span class="hint sec-msg"></span>
+  <button type="button" data-act="save" title="Diese Reihenfolge auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst sortiert hat">Als Standard speichern</button>
+  <button type="button" data-act="reset" title="Zur auf dem Gerät gespeicherten Standardreihenfolge zurück">Standardreihenfolge</button>
+  <button type="button" data-act="factory" title="Die eingebaute Reihenfolge">Werksreihenfolge</button>
+</div>
+</section>
+
+<section class="tab" id="tab-inv" hidden>
+  <p class="lead">Wie wirtschaftlich der Deye bei welcher Leistung arbeitet, und der Durchlauf, der die Werte daf&uuml;r misst.</p>
+<div class="card mtr" data-sec="curve" id="cardCurve">
+<details class="fold" id="cvCard" open>
+  <summary><h2>Wirkungsgrad nach Leistung</h2><span class="hint" id="cvSum"></span></summary>
+  <p id="cvSummary">&hellip;</p>
+  <div class="cv-legend" aria-hidden="true">
+    <span class="cv-key"><i style="background:var(--s1)"></i>Entladen (Batt&rarr;AC)</span>
+    <span class="cv-key"><i style="background:var(--s2)"></i>Laden (AC&rarr;Batt)</span>
+    <span class="cv-key"><i class="ring"></i>Stufe aus dem Durchlauf</span>
+    <span class="cv-key"><i class="dash"></i>Verlustmodell</span>
+  </div>
+  <div class="cv-chart" id="cvChart" role="img" aria-label="Wirkungsgrad über der AC-Leistung"></div>
+  <details id="cvFold">
+    <summary class="hint">Tabelle je Leistungsstufe</summary>
+    <table id="cvTable">
+      <thead><tr><th>AC-Leistung</th><th>Entladen &eta;</th><th>gemessen</th><th>Laden &eta;</th><th>gemessen</th></tr></thead>
+      <tbody id="cvBody"></tbody>
+    </table>
+  </details>
+  <div class="formrow" id="cvFoot" style="margin:10px 0 0;">
+    <button type="button" id="btnCurveReset">Kurve zurücksetzen</button>
+    <span class="hint" id="cvInfo"></span>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">
+    Jede Pollrunde, die auch in den Wirkungsgrad-Durchschnitt (Reiter Live-Werte) eingeht
+    (beide Seiten ruhig, Bilanz plausibel), wird nach der AC-Leistung einer
+    Stufe zugeordnet. Punkte mit weniger als 5&nbsp;min Messzeit sind blass. Das
+    Verlustmodell (fester Eigenverbrauch + linearer + quadratischer Anteil)
+    ist an die Stufen angepasst; sein Maximum liegt bei &radic;(fest/quadratisch).
+    Unter etwa 500&nbsp;W machen schon 20&nbsp;W Messfehler des Deye mehrere
+    Prozentpunkte aus &ndash; dort ist die Kurve eine Tendenz.
+  </p>
+</details>
+</div>
+
+<div class="card mtr" data-sec="sweep" id="cardSweep">
+<details class="fold" id="swCard" open>
+  <summary><h2>Leistungsdurchlauf</h2><span class="hint" id="swSum"></span></summary>
+  <div class="formrow" style="margin:0;">
+    <span id="swState" class="pill">Durchlauf &hellip;</span>
+    <span class="hint" id="swInfo"></span>
+  </div>
+  <div class="prog" id="swProg" hidden><div></div></div>
+  <p class="hint" id="swCheck" style="margin:6px 0 0;"></p>
+  <p class="warn" id="swWarn" style="margin:12px 0;">
+    <b>&#9888; Achtung:</b> Der Durchlauf zwingt den Akku nacheinander auf feste
+    Lade- und Entladeleistungen &ndash; geladen wird dabei aus dem Netz, entladen
+    ins Netz. Der SLS-Schutz drosselt die Einspeisung weiter. Am besten nachts
+    laufen lassen: dann steht die PV, und der Eltako-Netzz&auml;hler kann die
+    AC-Messung des Deye gegenpr&uuml;fen. Eine Bedienung am Display oder per MQTT
+    beendet den Durchlauf sofort, ohne die neue Einstellung zu &uuml;berschreiben.
+  </p>
+  <div id="swForm">
+    <div class="formrow">
+      <label for="swDirs">Richtung</label>
+      <select id="swDirs">
+        <option value="3">Entladen und Laden</option>
+        <option value="1">nur Entladen</option>
+        <option value="2">nur Laden</option>
+      </select>
+      <label for="swFrom">von [W]</label>
+      <input type="number" id="swFrom" min="250" max="20000" step="250" value="500">
+      <label for="swTo">bis [W]</label>
+      <input type="number" id="swTo" min="250" max="20000" step="250" value="5000">
+      <label for="swStep">Schritt [W]</label>
+      <input type="number" id="swStep" min="100" max="10000" step="50" value="500">
+    </div>
+    <div class="formrow">
+      <label for="swDwell">je Stufe [s]</label>
+      <input type="number" id="swDwell" min="30" max="1800" step="10" value="30">
+      <label for="swSettle">davon Einschwingen [s]</label>
+      <input type="number" id="swSettle" min="10" max="600" step="5" value="10">
+      <label for="swSmin">SoC min [%]</label>
+      <input type="number" id="swSmin" min="5" max="90" step="1" value="20">
+      <label for="swSmax">SoC max [%]</label>
+      <input type="number" id="swSmax" min="20" max="100" step="1" value="95">
+    </div>
+    <div class="formrow" style="margin:10px 0 0;">
+      <button class="primary" id="btnSwStart" type="button">Durchlauf starten</button>
+      <button class="danger" id="btnSwStop" type="button" disabled>Abbrechen</button>
+      <span class="hint" id="swMsg"></span>
+    </div>
+  </div>
+  <div id="swTblWrap" hidden>
+    <table id="swTable" style="margin-top:12px;">
+      <thead><tr><th>#</th><th>Richtung</th><th>Soll</th><th>AC (Deye)</th><th>DC</th>
+        <th>&eta; Deye</th><th>&eta; gegengepr&uuml;ft</th><th>Netz (Eltako)</th><th>Runden</th><th>SoC</th></tr></thead>
+      <tbody id="swBody"></tbody>
+    </table>
+  </div>
+</details>
+</div>
+
 <div class="secbar">
   <span class="hint sec-msg"></span>
   <button type="button" data-act="save" title="Diese Reihenfolge auf dem Gerät speichern – sie gilt dann für jeden Browser, der nicht selbst sortiert hat">Als Standard speichern</button>
@@ -773,11 +717,11 @@
   <div class="em-grid">
     <label>Ladeleistung BYD aus dem Netz [W]<input type="number" id="emBydGridW" min="100" max="10000" step="100"></label>
   </div>
-  <p class="hint nomob" style="margin:0;">Der BYD ist die Reserve: Er bekommt die billigsten Viertelstunden zuerst, bis zur oberen Ladegrenze (Reiter &bdquo;Energie&ldquo;),
+  <p class="hint nomob" style="margin:0;">Der BYD ist die Reserve: Er bekommt die billigsten Viertelstunden zuerst, bis zur oberen Ladegrenze (Reiter &bdquo;Energiemanagement&ldquo;),
     der Deye plant unabh&auml;ngig davon. Nie &uuml;ber dem H&ouml;chstpreis (0 = keine Grenze); scheint in den 24&nbsp;h genug Sonne, l&auml;dt er nicht aus dem Netz.
     Braucht &bdquo;BYD-Entladung sperren erlaubt&ldquo; und die Automatik.</p>
   <p class="hint nomob" style="margin:0;">Das &bdquo;g&uuml;nstige Fenster&ldquo; ist die L&auml;nge des Signals f&uuml;r Home Assistant (z.&nbsp;B. Wallbox oder Sp&uuml;lmaschine).
-    Betriebsart, Sperren und Zwangsbetrieb stehen im Reiter &bdquo;Energie&ldquo;.</p>
+    Betriebsart, Sperren und Zwangsbetrieb stehen im Reiter &bdquo;Energiemanagement&ldquo;.</p>
 </div>
 
 <div class="secbar">
@@ -797,6 +741,56 @@
 <h2 class="gc-head">Ger&auml;t</h2>
 <p class="lead">Dieselben Einstellungen wie am Display unter &bdquo;Einstellungen&ldquo;. Jede Karte speichert f&uuml;r sich und wirkt sofort.</p>
 <div id="gcWrap">
+
+<div class="card mtr"><details class="fold" id="gcFoldSrc" open>
+  <summary><h2>Netzz&auml;hler f&uuml;r die Regelung</h2><span class="hint" id="gSrcSum"></span></summary>
+  <div class="formrow" style="margin:10px 0 0;">
+    <label for="gSrc">Der Deye regelt auf</label>
+    <select id="gSrc" disabled><option>&hellip;</option></select>
+    <span class="hint" id="gSrcMsg"></span>
+  </div>
+  <div id="cmpBox" style="margin:10px 0 0;">
+    <button type="button" id="cmpBtn">Netzz&auml;hler vergleichen</button>
+    <span class="hint" id="cmpInfo"></span>
+    <div id="cmpOut" hidden style="margin-top:6px;"></div>
+    <p class="hint" style="margin:4px 0 0;">Vergleicht zeitlich passende Messpaare der letzten Minuten, rein lesend. Der Regelz&auml;hler bleibt,
+      wie er ist. Erst ab zwei aktiven Netzz&auml;hlern.</p>
+  </div>
+</details></div>
+
+<div class="card mtr">
+  <details class="fold" id="manipFold">
+  <summary><h2>Phasen gezielt manipulieren</h2><span class="hint" id="manipSum"></span></summary>
+  <p class="warn">
+    <b>&#9888; Achtung:</b> Diese Werte gehen direkt in den Regelkreis des
+    Wechselrichters. Der Deye <i>glaubt</i> was hier steht und regelt darauf —
+    ein falscher Wert kann echte Einspeisung oder echten Bezug in beliebiger Höhe
+    erzeugen. Die Einstellung bleibt über einen Neustart hinweg aktiv.
+    Nur mit Blick auf den echten Zähler benutzen.
+  </p>
+  <div class="formrow">
+    <span class="sw"><input type="checkbox" id="mEn"> <label for="mEn" style="font-size:13px;color:var(--fg);">Manipulation aktiv</label></span>
+    <span style="flex:1;"></span>
+    <label for="sp">Netz-Sollwert [W]</label>
+    <input type="number" id="sp" step="10" min="-30000" max="30000">
+  </div>
+  <div class="xscroll">
+  <table>
+    <thead><tr>
+      <th style="width:64px;">Phase</th><th style="width:200px;text-align:left;">Modus</th>
+      <th style="width:150px;">Wert</th><th style="text-align:left;">Wirkung</th>
+    </tr></thead>
+    <tbody id="manipBody"></tbody>
+  </table>
+  </div>
+  <div class="formrow" style="margin:14px 0 0;">
+    <button class="primary" id="btnSave">Übernehmen</button>
+    <button class="danger" id="btnOff">Sofort abschalten</button>
+    <button id="btnReset">Alle Phasen auf „aus“</button>
+    <span class="hint" id="saveMsg"></span>
+  </div>
+</details>
+</div>
 
 <div class="card"><details class="fold" id="gcFoldDev" open>
   <summary><h2>Modbus-TCP-Ger&auml;te</h2><span class="hint" id="gcDevSum"></span></summary>
@@ -1018,12 +1012,14 @@
 
 <section class="tab" id="tab-frm" hidden>
   <p class="lead">Das Display als Modbus-TCP-Server im LAN: als Fronius-Z&auml;hler f&uuml;r den Deye
-     und als Br&uuml;cke, &uuml;ber die man den Deye per Modbus TCP abfragt. Beide teilen sich einen Port.</p>
+     und als Br&uuml;cke, &uuml;ber die man den Deye per Modbus TCP abfragt. Beide teilen sich einen Port.
+     Der Mitschnitt zeigt, wie zuverl&auml;ssig die abgefragten Z&auml;hler und Ger&auml;te antworten.</p>
 
   <div class="formrow" style="margin:0 0 12px;">
     <span class="seg" role="tablist" aria-label="Unterkarte" id="mbSub">
       <button type="button" data-sub="frm" role="tab">Fronius-Simulator</button>
       <button type="button" data-sub="gw" role="tab">Deye-Bridge</button>
+      <button type="button" data-sub="trace" role="tab">Mitschnitt</button>
     </span>
   </div>
 
@@ -1136,6 +1132,40 @@
     </ol>
   </details>
   </div>
+
+<div class="card mtr" data-sec="trace" data-sub="trace" hidden id="cardTrace">
+<details class="fold" id="trFold" open>
+  <summary><h2>Modbus-Mitschnitt</h2><span class="hint" id="trSum"></span></summary>
+  <div class="formrow" style="margin:0 0 6px;">
+    <label for="trLevel">Ausgabe über MQTT</label>
+    <select id="trLevel">
+      <option value="off">aus</option>
+      <option value="errors">nur Auffälliges (Fehler, langsame Antworten, Verbindungen)</option>
+      <option value="all">jede Anfrage</option>
+    </select>
+    <span class="hint" id="trMsg"></span>
+  </div>
+  <div class="formrow" id="trDevs" style="margin:0 0 10px;"></div>
+  <div class="xscroll">
+  <table class="cpt" id="trTbl">
+    <thead><tr>
+      <th style="text-align:left;">Gerät</th><th>Anfragen</th><th>Timeouts</th><th>Exceptions</th>
+      <th>langsam (&ge;&nbsp;0,5&nbsp;s)</th><th>Antwort &Oslash; [ms]</th><th>max [ms]</th>
+      <th>längste Lücke [s]</th><th>Verbindungen neu / gescheitert</th>
+    </tr></thead>
+    <tbody id="trBody"></tbody>
+  </table>
+  </div>
+  <p class="hint expl" style="margin:10px 0 0;">
+    Gezählt wird seit dem Start, auch wenn die MQTT-Ausgabe aus ist. Über MQTT geht
+    jede Anfrage als eigene Nachricht auf <code>&lt;Basis&gt;/mbtrace/dev&lt;N&gt;</code>
+    (Sendezeit, Antwortzeit, Ergebnis, Abstand zur vorigen Anfrage), jede Minute eine
+    Zusammenfassung auf <code>&hellip;/mbtrace/stats/dev&lt;N&gt;</code> und die Belegung der
+    Netzwerk-Sockets auf <code>&hellip;/mbtrace/sockets</code>. N ist der Platz in der Geräteliste.
+    Die Einstellung bleibt über einen Neustart erhalten. <span id="trSock"></span>
+  </p>
+</details>
+</div>
 
 <div class="secbar">
   <span class="hint sec-msg"></span>

@@ -22,7 +22,9 @@ _Static_assert(EM_CFG_SIZE_V4 == EM_CFG_SIZE_V3 + 20, "em_cfg_t v4 layout");
 _Static_assert(offsetof(em_cfg_t, inv_eur) == EM_CFG_SIZE_V4, "em_cfg_t v5 fields start where v4 ended");
 _Static_assert(EM_CFG_SIZE_V5 == EM_CFG_SIZE_V4 + 12, "em_cfg_t v5 layout");
 _Static_assert(offsetof(em_cfg_t, rsv_until) == EM_CFG_SIZE_V5, "em_cfg_t v6 fields start where v5 ended");
-_Static_assert(sizeof(em_cfg_t) == EM_CFG_SIZE_V5 + 8, "em_cfg_t layout");
+_Static_assert(EM_CFG_SIZE_V6 == EM_CFG_SIZE_V5 + 8, "em_cfg_t v6 layout");
+_Static_assert(offsetof(em_cfg_t, mkey) == EM_CFG_SIZE_V6, "em_cfg_t v7 fields start where v6 ended");
+_Static_assert(sizeof(em_cfg_t) == EM_CFG_SIZE_V6 + EM_MAX_PLANES * 5 + 2, "em_cfg_t layout");
 
 static em_cfg_t     s_cfg = { .ver = EM_CFG_VER, .charge_kw = EM_DEF_CHARGE_KW,
                               .min_spread_ct = EM_DEF_MIN_SPREAD, .cycle_cost_ct = EM_DEF_CYCLE_COST,
@@ -56,8 +58,70 @@ static void defaults(em_cfg_t *c)
         c->thr_w[EM_THR_DEYE] = (uint16_t)(kw * 1000.0f + 0.5f);
         c->thr_w[EM_THR_BYD]  = EM_DEF_BYD_GRID_W;
     }
+    if (!c->v7) {                 /* a record from build 455 or older */
+        for (int i = 0; i < EM_MAX_PLANES; i++) {
+            c->mkey[i] = 0;       /* named at the next em_cfg_devs_changed() */
+            c->mtag[i] = i < c->nplanes ? c->plane[i].meter : 0;
+        }
+    }
 }
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* The Modbus-TCP list as last announced, guarded by s_mux. */
+static uint32_t s_dev[EM_MAX_DEVS];
+static int      s_ndev = -1;                 /* -1 = not announced yet */
+
+static int find_key(const uint32_t *key, int n, uint32_t k)
+{
+    for (int i = 0; k && i < n; i++) if (key[i] == k) return i;
+    return -1;
+}
+
+static void snapshot(em_meters_t *o)
+{
+    portENTER_CRITICAL(&s_mux);
+    for (int i = 0; i < EM_MAX_PLANES; i++) {
+        o->meter[i] = s_cfg.plane[i].meter;
+        o->mkey[i]  = s_cfg.mkey[i];
+    }
+    memcpy(o->dev, s_dev, sizeof(o->dev));
+    o->ndev = s_ndev;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+/* A tag for a measurement that is not the one `old` named: the index, moved
+ * on by 16 when that is what the old one was made from. Stays below
+ * EM_METER_DEYE. */
+static int8_t new_tag(int8_t meter, int8_t old)
+{
+    if (meter < 0 || meter == EM_METER_DEYE) return meter;
+    return (old >= 0 && (old & 15) == meter) ? (int8_t)(meter + 16 * (((old >> 4) + 1) % 5)) : meter;
+}
+
+/* Settings about to be stored: give every plane the key of its device, and a
+ * new tag where it is measured by another one than before. A caller that
+ * changed only plane.meter is understood too (the key it still carries is the
+ * old device's). */
+static void bind(em_cfg_t *c)
+{
+    em_meters_t o;
+    int8_t  tag[EM_MAX_PLANES];
+    uint8_t np;
+    snapshot(&o);
+    portENTER_CRITICAL(&s_mux);
+    memcpy(tag, s_cfg.mtag, sizeof(tag));
+    np = s_cfg.nplanes;
+    portEXIT_CRITICAL(&s_mux);
+    for (int i = 0; i < c->nplanes; i++) {
+        int8_t m = c->plane[i].meter;
+        bool had = i < np;
+        if (had && c->mkey[i] == o.mkey[i] && m != o.meter[i]) c->mkey[i] = 0;
+        if (m == EM_METER_DEYE) c->mkey[i] = 0;
+        else if (m >= 0 && !c->mkey[i] && m < o.ndev) c->mkey[i] = o.dev[m];
+        bool same = had && (c->mkey[i] && o.mkey[i] ? c->mkey[i] == o.mkey[i] : m == o.meter[i]);
+        c->mtag[i] = same ? tag[i] : new_tag(m, had ? tag[i] : EM_METER_NONE);
+    }
+}
 
 static esp_err_t refuse(char *err, size_t len, const char *why)
 {
@@ -149,6 +213,9 @@ static esp_err_t check(em_cfg_t *c, char *err, size_t len)
         c->rsv_until = 0;                /* no deadline without a reserve */
     }
     memset(c->_rsv4, 0, sizeof(c->_rsv4));
+    for (int i = c->nplanes; i < EM_MAX_PLANES; i++) { c->mkey[i] = 0; c->mtag[i] = 0; }
+    c->v7    = 1;
+    c->_rsv5 = 0;
     c->v3 = 1;
     memset(c->_rsv3, 0, sizeof(c->_rsv3));
     c->epex_off = c->epex_off ? 1 : 0;
@@ -230,6 +297,7 @@ esp_err_t em_cfg_set(const em_cfg_t *in, char *err, size_t len)
     defaults(&c);
     esp_err_t e = check(&c, err, len);
     if (e != ESP_OK) return e;
+    bind(&c);
     portENTER_CRITICAL(&s_mux);
     memcpy(c.tibber_token, s_cfg.tibber_token, sizeof(c.tibber_token));   /* kept */
     portEXIT_CRITICAL(&s_mux);
@@ -253,6 +321,7 @@ esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t 
     if (e == ESP_OK && tok && !token_ok(tok))
         e = refuse(err, len, "Tibber-Token: nur Buchstaben, Ziffern, - _ . (höchstens 95 Zeichen)");
     if (e == ESP_OK) {
+        bind(c);
         if (tok) {
             memset(c->tibber_token, 0, sizeof(c->tibber_token));
             memcpy(c->tibber_token, tok, strlen(tok));
@@ -270,25 +339,69 @@ esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t 
     return e;
 }
 
-int em_cfg_dev_removed(int removed, int8_t old[EM_MAX_PLANES])
+int em_cfg_devs_changed(const uint32_t *key, int n, int edited, em_meters_t *old)
 {
+    if (!key || n < 0) n = 0;
+    if (n > EM_MAX_DEVS) n = EM_MAX_DEVS;
+    em_meters_t o;
+    snapshot(&o);
+    if (old) *old = o;
+
     em_cfg_t c;
     em_cfg_get(&c);
-    if (old) for (int i = 0; i < EM_MAX_PLANES; i++) old[i] = c.plane[i].meter;
-    int n = em_planes_dev_removed(c.plane, c.nplanes, removed);
-    if (n == 0) return 0;
-    if (store(&c, NULL, 0) != ESP_OK) return -1;
-    ESP_LOGW(TAG, "device %d removed: meter of %d PV plane(s) re-pointed", removed, n);
-    return n;
+    int  lost = 0;
+    bool chg  = false;
+    for (int i = 0; i < c.nplanes; i++) {
+        int8_t   m = c.plane[i].meter;
+        uint32_t k = c.mkey[i];
+        if (m == EM_METER_DEYE) continue;
+        /* Not named yet: its place was meant for the list before this one. */
+        if (m >= 0 && !k) k = o.ndev >= 0 ? (m < o.ndev ? o.dev[m] : 0) : (m < n ? key[m] : 0);
+        if (!k) continue;                    /* not measured, or a place without a device */
+        if (m >= 0 && m == edited && edited < n) k = key[edited];
+        int to = (m >= 0 && m < n && key[m] == k) ? m : find_key(key, n, k);
+        if (to < 0) { to = EM_METER_NONE; if (m >= 0) lost++; }
+        if (to != m || k != c.mkey[i]) {
+            if (to != m) ESP_LOGW(TAG, "PV plane %d: device now at %d (was %d)", i, to, m);
+            c.plane[i].meter = (int8_t)to;
+            c.mkey[i]        = k;            /* the tag stays: same measurement */
+            chg = true;
+        }
+    }
+    if (chg && store(&c, NULL, 0) != ESP_OK) return -1;
+    portENTER_CRITICAL(&s_mux);
+    memset(s_dev, 0, sizeof(s_dev));
+    if (n) memcpy(s_dev, key, (size_t)n * sizeof(*key));
+    s_ndev = n;
+    portEXIT_CRITICAL(&s_mux);
+    return lost;
 }
 
-esp_err_t em_cfg_restore_meters(const int8_t old[EM_MAX_PLANES])
+esp_err_t em_cfg_devs_restore(const em_meters_t *old)
 {
     if (!old) return ESP_ERR_INVALID_ARG;
     em_cfg_t c;
     em_cfg_get(&c);
-    for (int i = 0; i < EM_MAX_PLANES; i++) c.plane[i].meter = old[i];
-    return store(&c, NULL, 0);
+    bool chg = false;
+    for (int i = 0; i < c.nplanes; i++) {
+        if (c.plane[i].meter == old->meter[i] && c.mkey[i] == old->mkey[i]) continue;
+        c.plane[i].meter = old->meter[i];
+        c.mkey[i]        = old->mkey[i];
+        chg = true;
+    }
+    portENTER_CRITICAL(&s_mux);
+    memcpy(s_dev, old->dev, sizeof(s_dev));
+    s_ndev = old->ndev;
+    portEXIT_CRITICAL(&s_mux);
+    return chg ? store(&c, NULL, 0) : ESP_OK;
+}
+
+int em_cfg_dev_find(uint32_t key)
+{
+    portENTER_CRITICAL(&s_mux);
+    int i = find_key(s_dev, s_ndev, key);
+    portEXIT_CRITICAL(&s_mux);
+    return i;
 }
 
 esp_err_t em_cfg_rsv_check(const em_cfg_t *c, int64_t now, char *err, size_t len)

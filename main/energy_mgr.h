@@ -103,6 +103,7 @@ typedef struct {
     /* The plan's horizon and work */
     int64_t  fc_from;         /* first slot with a forecast price, 0 = none    */
     int64_t  plan_end;        /* end of the planned horizon, 0 = none          */
+    uint32_t plan_ms;         /* computing time of the last plan               */
     uint32_t plan_steps;      /* simulated quarter hours (em_planner.h)        */
     bool     plan_cut;        /* the work budget ended the search              */
 

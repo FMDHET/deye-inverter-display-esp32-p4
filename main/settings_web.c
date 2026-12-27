@@ -315,19 +315,19 @@ static const char *post_dev(const cJSON *b)
         }
     }
 
-    /* A deleted device moves the ones behind it up by one. The PV planes of
-     * the energy manager name their meter by that position, so they are
-     * re-pointed in the same step (em_cfg.h) -- first the planes, then the
-     * list, and back again if the list cannot be saved. */
-    int    removed = -1, planes = 0;
-    int8_t old_meter[EM_MAX_PLANES];
+    /* The PV planes of the energy manager remember their device (em_cfg.h):
+     * they look up its new place BEFORE the list is saved, and go back if it
+     * cannot be saved. */
+    int         edited = -1, lost = 0;
+    em_meters_t old;
+    uint32_t    id[MB_MAX_DEVICES];
+    _Static_assert(MB_MAX_DEVICES == EM_MAX_DEVS, "em_cfg.h device count");
 
     if (jint(b, "del", 0)) {
         if (idx < 0 || idx >= n) err = "Gerät gibt es nicht";
         else {
             for (int i = idx; i < n - 1; i++) d[i] = d[i + 1];
             n--;
-            removed = idx;
         }
     } else {
         if (idx >= n) err = "Gerät gibt es nicht";
@@ -372,20 +372,21 @@ static const char *post_dev(const cJSON *b)
                 int ctrl = jint(b, "ctrl", was_act);
                 c.ctrl = (c.role == MB_ROLE_GRID && ctrl) ? 1 : 0;
                 if (c.ctrl) for (int i = 0; i < n; i++) d[i].ctrl = 0;
-                if (idx >= 0) d[idx] = c; else d[n++] = c;
+                if (idx >= 0) { d[idx] = c; edited = idx; } else d[n++] = c;
             }
         }
     }
-    if (!err && removed >= 0) {
-        planes = em_cfg_dev_removed(removed, old_meter);
-        if (planes < 0) err = "PV-Felder konnten nicht umgestellt werden, nichts gelöscht";
+    if (!err) {
+        mb_dev_ids(d, n, id);
+        lost = em_cfg_devs_changed(id, n, edited, &old);
+        if (lost < 0) err = "PV-Felder konnten nicht umgestellt werden, nichts geändert";
     }
     if (!err && modbus_tcp_set_devices(d, n) != ESP_OK) {
         err = "Speichern fehlgeschlagen";
-        if (planes > 0) em_cfg_restore_meters(old_meter);
+        em_cfg_devs_restore(&old);
     }
-    if (!err) ESP_LOGW(TAG, "device list changed via web (%d devices, %d PV plane refs moved)",
-                       n, planes);
+    if (!err) ESP_LOGW(TAG, "device list changed via web (%d devices, %d PV planes lost theirs)",
+                       n, lost);
     free(d);
     return err;
 }

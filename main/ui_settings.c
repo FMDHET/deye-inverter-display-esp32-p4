@@ -1037,7 +1037,16 @@ static void dev_save_cb(lv_event_t *e)
         return;
     }
 
-    esp_err_t sr = modbus_tcp_set_devices(nl, nn);
+    /* The PV planes follow their device, also when its address was edited. */
+    uint32_t    id[MB_MAX_DEVICES];
+    em_meters_t om;
+    mb_dev_ids(nl, nn, id);
+    int edited = (s_mb_edit_idx >= 0 && s_mb_edit_idx < s_mb_devn) ? s_mb_edit_idx : -1;
+    esp_err_t sr = em_cfg_devs_changed(id, nn, edited, &om) < 0 ? ESP_FAIL : ESP_OK;
+    if (sr == ESP_OK) {
+        sr = modbus_tcp_set_devices(nl, nn);
+        if (sr != ESP_OK) em_cfg_devs_restore(&om);
+    }
     dev_dialog_close();
     mb_rebuild_list();                 /* shows what is stored, saved or not */
     if (sr != ESP_OK) {
@@ -1076,13 +1085,15 @@ static void dev_del_cb(lv_event_t *e)
     memcpy(nl, s_mb_devs, sizeof(nl));
     for (int i = idx; i < s_mb_devn - 1; i++) nl[i] = nl[i + 1];
 
-    /* The devices behind the deleted one move up; the PV planes that name
-     * their meter by position move with them -- planes first, then the list,
-     * and back again if the list cannot be saved (em_cfg.h). */
-    int8_t old_meter[EM_MAX_PLANES];
-    int planes = em_cfg_dev_removed(idx, old_meter);
+    /* The devices behind the deleted one move up; the PV planes follow theirs
+     * -- planes first, then the list, and back again if the list cannot be
+     * saved (em_cfg.h). */
+    uint32_t    id[MB_MAX_DEVICES];
+    em_meters_t om;
+    mb_dev_ids(nl, s_mb_devn - 1, id);
+    int planes = em_cfg_devs_changed(id, s_mb_devn - 1, -1, &om);
     esp_err_t r = planes < 0 ? ESP_FAIL : modbus_tcp_set_devices(nl, s_mb_devn - 1);
-    if (r != ESP_OK && planes > 0) em_cfg_restore_meters(old_meter);
+    if (r != ESP_OK && planes >= 0) em_cfg_devs_restore(&om);
 
     dev_dialog_close();
     mb_rebuild_list();
@@ -1091,8 +1102,8 @@ static void dev_del_cb(lv_event_t *e)
         mb_note(LV_SYMBOL_WARNING "  L\xc3\xb6schen fehlgeschlagen \xe2\x80\x94 die Ger\xc3\xa4teliste "
                 "ist unver\xc3\xa4ndert.", true);
     } else if (planes > 0) {
-        mb_note(LV_SYMBOL_OK "  Gel\xc3\xb6scht. PV-Felder des Energiemanagers wurden auf die "
-                "neue Reihenfolge umgestellt \xe2\x80\x94 bitte dort pr\xc3\xbc""fen.", false);
+        mb_note(LV_SYMBOL_OK "  Gel\xc3\xb6scht. Ein PV-Feld des Energiemanagers hat damit "
+                "keine Messung mehr.", false);
     } else {
         mb_note(LV_SYMBOL_OK "  Gel\xc3\xb6scht.", false);
     }

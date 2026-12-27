@@ -1216,6 +1216,7 @@ static void reconfigure_apply(void)
         strncpy(s_live[i].ip, s_devs[i].ip, sizeof(s_live[i].ip) - 1);
         strncpy(s_live[i].name, s_devs[i].name, sizeof(s_live[i].name) - 1);
         s_live[i].slave = s_devs[i].slave;
+        s_live[i].port  = s_devs[i].port;
         s_live[i].mfr   = s_devs[i].mfr;
         s_live[i].role  = s_devs[i].role;
         s_live[i].invert = s_devs[i].invert != 0;

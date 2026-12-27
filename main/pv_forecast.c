@@ -57,7 +57,7 @@ typedef struct {
     uint8_t  n;                   /* planes stored                             */
     uint8_t  _rsv;
     struct {
-        uint32_t sig;             /* plane_sig() of kwp/tilt/azimuth/meter     */
+        uint32_t sig;             /* plane_sig() of kwp/tilt/azimuth/mtag      */
         float    cal;
     } p[EM_MAX_PLANES];
 } pv_cal_rec_t;
@@ -83,6 +83,7 @@ static uint8_t       s_backoff;
 static volatile bool s_req;
 static char          s_err[80];
 static bool          s_err_pre;                /* s_err is a missing precondition */
+static bool          s_dw_dirty;               /* DWD series: weather changed     */
 
 /* Today's integration. Group sums are kept at the index of the group's first
  * plane (its "leader"): planes on the same meter share one measurement, so
@@ -105,7 +106,7 @@ typedef struct {
     uint32_t magic;
     uint32_t size;                                   /* sizeof, a layout check */
     int64_t  day_t0;
-    int8_t   meter[EM_MAX_PLANES];
+    int8_t   meter[EM_MAX_PLANES];                   /* em_cfg_t.mtag */
     uint8_t  _rsv[2];
     float    kwh[EM_MAX_PLANES][PV_MEAS_SLOTS];
     uint16_t sec[EM_MAX_PLANES][PV_MEAS_SLOTS];      /* seconds covered, <= 900 */
@@ -392,13 +393,13 @@ static void compute_raw(int i)
 
 /* FNV-1a over the fields that make a factor meaningless when they change.
  * The name is left out on purpose: renaming "Süd" to "Dach" keeps it. */
-static uint32_t plane_sig(const em_plane_t *p)
+static uint32_t plane_sig(const em_plane_t *p, int8_t mtag)
 {
     uint8_t b[4 + 2 + 2 + 1];
     memcpy(b, &p->kwp, 4);
     memcpy(b + 4, &p->tilt, 2);
     memcpy(b + 6, &p->azimuth, 2);
-    memcpy(b + 8, &p->meter, 1);
+    memcpy(b + 8, &mtag, 1);      /* the device, not its place in the list (em_cfg.h) */
     uint32_t h = 2166136261u;
     for (size_t i = 0; i < sizeof(b); i++) { h ^= b[i]; h *= 16777619u; }
     return h ? h : 1;        /* 0 means "no plane" */
@@ -449,7 +450,7 @@ static void keep_clear_plane(int j)
 {
     memset(s_keep.kwh[j], 0, sizeof(s_keep.kwh[j]));
     memset(s_keep.sec[j], 0, sizeof(s_keep.sec[j]));
-    s_keep.meter[j] = j < s_cfg.nplanes ? s_cfg.plane[j].meter : EM_METER_NONE;
+    s_keep.meter[j] = j < s_cfg.nplanes ? s_cfg.mtag[j] : EM_METER_NONE;
 }
 
 /* A new day (or the first tick after boot): take over what a software
@@ -467,7 +468,7 @@ static void keep_open_day(int64_t day_t0)
     } else {
         int kept = 0;
         for (int j = 0; j < EM_MAX_PLANES; j++) {
-            int8_t m = j < s_cfg.nplanes ? s_cfg.plane[j].meter : EM_METER_NONE;
+            int8_t m = j < s_cfg.nplanes ? s_cfg.mtag[j] : EM_METER_NONE;
             if (s_keep.meter[j] != m) { keep_clear_plane(j); continue; }
             double e = 0.0;
             for (int k = 0; k < PV_MEAS_SLOTS; k++) e += s_keep.kwh[j][k];
@@ -494,7 +495,7 @@ static void sync_planes(void)
 {
     bool changed = s_nsig != s_cfg.nplanes;
     for (int i = 0; i < s_cfg.nplanes; i++) {
-        uint32_t sig = plane_sig(&s_cfg.plane[i]);
+        uint32_t sig = plane_sig(&s_cfg.plane[i], s_cfg.mtag[i]);
         if (i < s_nsig && sig == s_sig[i]) continue;
         if (i < s_nsig) ESP_LOGI(TAG, "Feld %d geändert: Kalibrierung zurück auf 1,0", i);
         s_sig[i] = sig;
@@ -579,7 +580,7 @@ static void integrate(int64_t now)
     if (slot >= PV_MEAS_SLOTS) slot = -1;
     /* a plane whose meter changed starts its curve over */
     for (int j = 0; j < s_cfg.nplanes; j++)
-        if (s_keep.meter[j] != s_cfg.plane[j].meter) keep_clear_plane(j);
+        if (s_keep.meter[j] != s_cfg.mtag[j]) keep_clear_plane(j);
 
     bool need_tcp = false, need_deye = false;
     for (int i = 0; i < s_cfg.nplanes; i++) {
@@ -773,9 +774,9 @@ static bool fetch_all(int64_t t0, int n)
     return ok;
 }
 
-/* Fetch when due. Nothing at all without a location or a plane: there is
+/* Fetch when due; true when a request was made. Nothing at all without a location or a plane: there is
  * nothing to ask for, and the page says why. */
-static void maybe_fetch(int64_t now, int64_t t0, int n)
+static bool maybe_fetch(int64_t now, int64_t t0, int n)
 {
     const char *pre = NULL;
     if (s_cfg.lat == 0.0f && s_cfg.lon == 0.0f) pre = "Standort nicht eingestellt";
@@ -783,11 +784,11 @@ static void maybe_fetch(int64_t now, int64_t t0, int n)
     if (pre) {
         snprintf(s_err, sizeof(s_err), "%s", pre);
         s_err_pre = true;
-        return;
+        return false;
     }
     /* The hint goes as soon as its cause does, not only with the next fetch. */
     if (s_err_pre) { s_err[0] = '\0'; s_err_pre = false; }
-    if (!s_req && now < s_next_fetch) return;
+    if (!s_req && now < s_next_fetch) return false;
     s_req    = false;       /* a request arriving during the fetch stays set */
     s_err[0] = '\0';
     if (fetch_all(t0, n)) {
@@ -798,6 +799,8 @@ static void maybe_fetch(int64_t now, int64_t t0, int n)
         s_next_fetch = now + BACKOFF_S[s_backoff];
         if (s_backoff < BACKOFF_N - 1) s_backoff++;
     }
+    s_dw_dirty = true;      /* the DWD series uses this weather's snow depth */
+    return true;
 }
 
 /* ----------------------------- publish --------------------------------- */
@@ -861,6 +864,302 @@ static void publish_err_only(void)
     portEXIT_CRITICAL(&s_mux);
 }
 
+/* ----------------------- second source: DWD MOSMIX ---------------------- */
+
+/* Hourly station forecast through Bright Sky. Hour h = [s_dw_t0 + 3600 h,
+ * +3600). MOSMIX has global radiation only; the split into beam and diffuse is
+ * estimated (Erbs), snow depth is taken from Open-Meteo.
+ *
+ * The service drops forecast hours once they are over and answers with the
+ * station's MEASUREMENT instead. Drawn as "forecast", that would flatter the
+ * DWD, so only hours that have not begun to pass are asked for, only forecast
+ * sources are accepted, and what was forecast for the hours gone by is kept
+ * here -- across a software restart too (keep_ram.h). */
+#define DWD_HOURS       (PV_FC_DAYS * 24 + 1)      /* + the long DST day */
+#define DWD_KEEP_HOURS  25
+#define DWD_BUF_CAP     (96 * 1024)                /* ~60 kB for 145 hours */
+#define DWD_KEEP_MAGIC  0x44574431u                /* "DWD1" */
+typedef struct { float ghi, tair, wind; } dwd_h_t; /* W/m^2 mean, C, m/s; NAN unknown */
+typedef struct {
+    uint32_t magic, size;
+    int64_t  day_t0;
+    float    lat, lon;
+    dwd_h_t  h[DWD_KEEP_HOURS];
+    uint32_t crc;
+} dwd_keep_t;
+_Static_assert(sizeof(dwd_keep_t) <= sizeof(g_keep_ram.dwd), "dwd_keep_t fits its keep area");
+#define s_dw_keep (*(dwd_keep_t *)(void *)g_keep_ram.dwd)
+
+static EXT_RAM_BSS_ATTR dwd_h_t     s_dw[DWD_HOURS];
+static EXT_RAM_BSS_ATTR em_series_t s_dw_raw[EM_MAX_PLANES];   /* uncalibrated, no AC limit */
+static EXT_RAM_BSS_ATTR pv_dwd_t    s_dw_pub, s_dw_new;        /* s_dw_pub under s_mux */
+static int64_t       s_dw_t0;                 /* 0 = nothing set up yet  */
+static float         s_dw_lat, s_dw_lon;
+static uint32_t      s_dw_sig[EM_MAX_PLANES]; /* geometry s_dw_raw is for */
+static int64_t       s_dw_fetched, s_dw_next;
+static uint8_t       s_dw_backoff;
+static volatile bool s_dw_req;
+static char          s_dw_err[80];
+static char          s_dw_station[32];
+static float         s_dw_dist;
+
+static uint32_t dwd_crc(void)
+{
+    const uint8_t *b = (const uint8_t *)&s_dw_keep;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < offsetof(dwd_keep_t, crc); i++) { h ^= b[i]; h *= 16777619u; }
+    return h;
+}
+
+static void dwd_keep_save(void)
+{
+    memset(&s_dw_keep, 0, sizeof(s_dw_keep));
+    s_dw_keep.magic  = DWD_KEEP_MAGIC;
+    s_dw_keep.size   = sizeof(dwd_keep_t);
+    s_dw_keep.day_t0 = s_dw_t0;
+    s_dw_keep.lat    = s_dw_lat;
+    s_dw_keep.lon    = s_dw_lon;
+    memcpy(s_dw_keep.h, s_dw, sizeof(s_dw_keep.h));
+    s_dw_keep.crc    = dwd_crc();
+}
+
+/* Bring the hours onto today's grid: a new day shifts them, another location
+ * drops them, the first call takes over what a restart left. */
+static void dwd_align(int64_t t0)
+{
+    bool moved = s_dw_lat != s_cfg.lat || s_dw_lon != s_cfg.lon;
+    if (s_dw_t0 == t0 && !moved) return;
+    int64_t sh = (s_dw_t0 && !moved) ? (t0 - s_dw_t0) / 3600 : DWD_HOURS;
+    for (int h = 0; h < DWD_HOURS; h++) {
+        int64_t from = h + sh;
+        s_dw[h] = from >= 0 && from < DWD_HOURS && sh >= 0 ? s_dw[from] : (dwd_h_t){ NAN, NAN, NAN };
+    }
+    if (!s_dw_t0 && s_dw_keep.magic == DWD_KEEP_MAGIC && s_dw_keep.size == sizeof(dwd_keep_t) &&
+        s_dw_keep.crc == dwd_crc() && s_dw_keep.day_t0 == t0 &&
+        s_dw_keep.lat == s_cfg.lat && s_dw_keep.lon == s_cfg.lon)
+        memcpy(s_dw, s_dw_keep.h, sizeof(s_dw_keep.h));
+    if (moved && s_dw_t0) {                   /* another place: ask again now */
+        s_dw_fetched = s_dw_next = 0;
+        s_dw_backoff = 0;
+        s_dw_station[0] = '\0';
+    }
+    s_dw_t0    = t0;
+    s_dw_lat   = s_cfg.lat;
+    s_dw_lon   = s_cfg.lon;
+    s_dw_dirty = true;
+    dwd_keep_save();
+}
+
+/* Weather of quarter hour k. The hour's mean radiation is spread over its
+ * quarters by the height of the sun (the hour's energy stays the same): flat,
+ * the first and last hour of the day would shine from below the horizon. */
+static pv_wx_t dwd_wx(int k)
+{
+    pv_wx_t  w  = { NAN, NAN, NAN, NAN, NAN, 0.0f };
+    int      h  = k / 4;
+    int64_t  hs = s_dw_t0 + (int64_t)h * 3600;
+    float    cz[4], az, sum = 0.0f;
+    if (h >= DWD_HOURS) return w;
+    for (int q = 0; q < 4; q++) {
+        sun_pos(hs + q * EM_SLOT_S + EM_SLOT_S / 2, s_dw_lat, s_dw_lon, &cz[q], &az);
+        cz[q] = fmaxf(0.0f, cz[q]);
+        sum  += cz[q];
+    }
+    if (sum <= 0.0f) {                        /* night: known without a forecast */
+        w.ghi = w.dhi = w.dni = 0.0f;
+        return w;
+    }
+    const dwd_h_t *d = &s_dw[h];
+    if (!isfinite(d->ghi)) return w;
+    float c = cz[k % 4];
+    w.tair = d->tair;
+    w.wind = d->wind;
+    w.ghi  = d->ghi * 4.0f * c / sum;
+    int   doy;
+    float hr;
+    utc_doy(hs, &doy, &hr);
+    float e0 = 1367.0f * (1.0f + 0.033f * cosf(2.0f * (float)M_PI * (float)doy / 365.0f));
+    float kt = c > 0.0f ? fminf(1.0f, w.ghi / (e0 * c)) : 0.0f;      /* clearness */
+    float kd = kt <= 0.22f ? 1.0f - 0.09f * kt
+             : kt <= 0.80f ? 0.9511f + kt * (-0.1604f + kt * (4.388f + kt * (-16.638f + kt * 12.336f)))
+             : 0.165f;
+    if (c < 0.087f) kd = 1.0f;                /* sun below 5 deg: no beam to speak of */
+    w.dhi = kd * w.ghi;
+    w.dni = c > 0.0f ? (w.ghi - w.dhi) / c : 0.0f;
+    if (s_wx_n) {
+        int64_t i = (s_dw_t0 - s_wx_t0) / EM_SLOT_S + k;
+        if (i >= 0 && i < s_wx_n) w.snow_cm = s_wx[i].snow_cm;
+    }
+    return w;
+}
+
+/* The planes' series, when the weather or a plane changed. */
+static void dwd_compute(int n)
+{
+    bool all = s_dw_dirty, any = false;
+    for (int i = 0; i < s_cfg.nplanes; i++) any |= all || s_dw_sig[i] != s_sig[i];
+    if (!any) return;
+    for (int k = 0; k < EM_MAX_SLOTS; k++) {
+        pv_wx_t w = dwd_wx(k);
+        for (int i = 0; i < s_cfg.nplanes; i++) {
+            if (!all && s_dw_sig[i] == s_sig[i]) continue;
+            s_dw_raw[i].v[k] = k < n ? PV_FORECAST_PLANE_KW(&s_cfg.plane[i], &w,
+                                           s_dw_t0 + (int64_t)k * EM_SLOT_S + EM_SLOT_S / 2,
+                                           s_dw_lat, s_dw_lon)
+                                     : NAN;
+        }
+    }
+    for (int i = 0; i < s_cfg.nplanes; i++) s_dw_sig[i] = s_sig[i];
+    s_dw_dirty = false;
+}
+
+/* Parse a Bright Sky answer into the hours that end after `now`. Returns the
+ * hours with radiation taken over, -1 when the answer is not usable.
+ *   timestamp  end of the hour ("solar: during previous 60 minutes")
+ *   solar      kWh/m^2 -> W/m^2 mean of the hour
+ *   wind_speed km/h (its default units) */
+static int dwd_parse(const char *buf, size_t len, int64_t now)
+{
+    cJSON *root = cJSON_ParseWithLength(buf, len);
+    const cJSON *wa = cJSON_GetObjectItemCaseSensitive(root, "weather");
+    const cJSON *sa = cJSON_GetObjectItemCaseSensitive(root, "sources");
+    if (!cJSON_IsArray(wa) || !cJSON_IsArray(sa)) { cJSON_Delete(root); return -1; }
+
+    const cJSON *used = NULL, *x;
+    int got = 0;
+    cJSON_ArrayForEach(x, wa) {
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(x, "source_id");
+        const cJSON *ts = cJSON_GetObjectItemCaseSensitive(x, "timestamp");
+        const cJSON *so = cJSON_GetObjectItemCaseSensitive(x, "solar");
+        int64_t te;
+        if (!cJSON_IsNumber(id) || !cJSON_IsNumber(so) || so->valuedouble < 0.0 ||
+            !cJSON_IsString(ts) || !parse_utc(ts->valuestring, &te)) continue;
+        const cJSON *src = NULL, *q;
+        cJSON_ArrayForEach(q, sa) {
+            const cJSON *qi = cJSON_GetObjectItemCaseSensitive(q, "id");
+            const cJSON *qt = cJSON_GetObjectItemCaseSensitive(q, "observation_type");
+            if (cJSON_IsNumber(qi) && qi->valuedouble == id->valuedouble &&
+                cJSON_IsString(qt) && strcmp(qt->valuestring, "forecast") == 0) src = q;
+        }
+        int64_t st = te - 3600;
+        if (!src || te <= now || st < s_dw_t0 || (st - s_dw_t0) % 3600) continue;
+        int64_t h = (st - s_dw_t0) / 3600;
+        if (h >= DWD_HOURS) continue;
+        const cJSON *tp = cJSON_GetObjectItemCaseSensitive(x, "temperature");
+        const cJSON *ws = cJSON_GetObjectItemCaseSensitive(x, "wind_speed");
+        s_dw[h].ghi  = (float)(so->valuedouble * 1000.0);
+        s_dw[h].tair = cJSON_IsNumber(tp) ? (float)tp->valuedouble : NAN;
+        s_dw[h].wind = cJSON_IsNumber(ws) ? (float)(ws->valuedouble / 3.6) : NAN;
+        if (!used) used = src;
+        got++;
+    }
+    if (used) {
+        const cJSON *nm = cJSON_GetObjectItemCaseSensitive(used, "station_name");
+        const cJSON *di = cJSON_GetObjectItemCaseSensitive(used, "distance");
+        utf8_copy(s_dw_station, sizeof(s_dw_station), cJSON_IsString(nm) ? nm->valuestring : "?");
+        s_dw_dist = cJSON_IsNumber(di) ? (float)(di->valuedouble / 1000.0) : NAN;
+    }
+    cJSON_Delete(root);
+    return got;
+}
+
+static bool dwd_fetch(int64_t now, int n)
+{
+    char *buf = heap_caps_malloc(DWD_BUF_CAP, MALLOC_CAP_SPIRAM);
+    if (!buf) {
+        snprintf(s_dw_err, sizeof(s_dw_err), "Kein Speicher für die DWD-Prognose");
+        return false;
+    }
+    char from[20], to[20];
+    fmt_utc(now - now % 3600 + 3600, from);       /* the hour we are in ends there */
+    fmt_utc(s_dw_t0 + (int64_t)n * EM_SLOT_S, to);
+    static EXT_RAM_BSS_ATTR char url[160];
+    /* two decimals (~1 km): the stations are kilometres apart anyway */
+    snprintf(url, sizeof(url), "https://api.brightsky.dev/weather?lat=%.2f&lon=%.2f&date=%sZ&last_date=%sZ&tz=UTC",
+             (double)s_dw_lat, (double)s_dw_lon, from, to);
+    size_t    len = 0;
+    int       st  = 0;
+    esp_err_t e   = https_get(&(https_req_t){ .url = url }, buf, DWD_BUF_CAP, &len, &st);
+    int       got = e == ESP_OK ? dwd_parse(buf, len, now) : 0;
+    heap_caps_free(buf);
+    if (e == ESP_ERR_NO_MEM)            snprintf(s_dw_err, sizeof(s_dw_err), "DWD verschoben, Speicher gerade knapp");
+    else if (st == 404)                 snprintf(s_dw_err, sizeof(s_dw_err), "DWD: keine Station im Umkreis von 50 km");
+    else if (e == ESP_ERR_INVALID_SIZE) snprintf(s_dw_err, sizeof(s_dw_err), "DWD: Antwort zu groß");
+    else if (e != ESP_OK && st == 0)    snprintf(s_dw_err, sizeof(s_dw_err), "DWD (Bright Sky) nicht erreichbar");
+    else if (e != ESP_OK)               snprintf(s_dw_err, sizeof(s_dw_err), "DWD (Bright Sky): HTTP %d", st);
+    else if (got < 0)                   snprintf(s_dw_err, sizeof(s_dw_err), "DWD: Antwort unlesbar");
+    else if (got == 0)                  snprintf(s_dw_err, sizeof(s_dw_err), "DWD: keine Strahlungsprognose für den Standort");
+    if (e != ESP_OK || got <= 0) {
+        ESP_LOGW(TAG, "%s", s_dw_err);
+        return false;
+    }
+    ESP_LOGI(TAG, "DWD MOSMIX %s: %d Stunden", s_dw_station, got);
+    s_dw_dirty = true;
+    dwd_keep_save();
+    return true;
+}
+
+static void dwd_publish(int64_t t0, int64_t t1, int64_t t2, int n)
+{
+    int       n1 = (int)((t1 - t0) / EM_SLOT_S), n2 = (int)((t2 - t0) / EM_SLOT_S);
+    pv_dwd_t *o  = &s_dw_new;
+    memset(o, 0, sizeof(*o));
+    o->n       = s_cfg.nplanes;
+    o->fetched = s_dw_fetched;
+    o->next    = s_dw_next;
+    o->dist_km = s_dw_dist;
+    memcpy(o->station, s_dw_station, sizeof(o->station));
+    memcpy(o->err, s_dw_err, sizeof(o->err));
+    o->total_kw.t0 = t0;
+    o->total_kw.n  = (uint16_t)n;
+    for (int k = 0; k < EM_MAX_SLOTS; k++) o->total_kw.v[k] = k < n && s_cfg.nplanes ? 0.0f : NAN;
+    for (int i = 0; i < s_cfg.nplanes; i++) {
+        float d[2] = { 0.0f, 0.0f };
+        o->kw[i].t0 = t0;
+        o->kw[i].n  = (uint16_t)n;
+        for (int k = 0; k < EM_MAX_SLOTS; k++) {
+            float v = k < n ? s_dw_raw[i].v[k] : NAN;
+            /* limit, factor, limit: exactly as raw_at() and publish() do it */
+            if (isfinite(v)) v = fminf(fminf(v, ac_kw(i)) * s_cal[i], ac_kw(i));
+            o->kw[i].v[k]     = v;
+            o->total_kw.v[k] += v;                       /* NAN sticks */
+            if (k < n2) d[k >= n1] += v * (EM_SLOT_S / 3600.0f);
+        }
+        o->kwh_today[i]    = d[0];
+        o->kwh_tomorrow[i] = d[1];
+    }
+    portENTER_CRITICAL(&s_mux);
+    memcpy(&s_dw_pub, o, sizeof(s_dw_pub));
+    portEXIT_CRITICAL(&s_mux);
+}
+
+/* One round: `may_fetch` false when Open-Meteo was asked in this tick -- two
+ * requests in a row would block the task twice as long. */
+static void dwd_tick(int64_t now, int64_t t0, int64_t t1, int64_t t2, int n, bool may_fetch)
+{
+    if ((s_cfg.lat == 0.0f && s_cfg.lon == 0.0f) || s_cfg.nplanes == 0) {
+        portENTER_CRITICAL(&s_mux);
+        memset(&s_dw_pub, 0, sizeof(s_dw_pub));
+        portEXIT_CRITICAL(&s_mux);
+        return;
+    }
+    dwd_align(t0);
+    if (may_fetch && (s_dw_req || now >= s_dw_next)) {
+        s_dw_req    = false;
+        s_dw_err[0] = '\0';
+        if (dwd_fetch(now, n)) {
+            s_dw_fetched = now;
+            s_dw_next    = now + PV_FC_PERIOD_S;
+            s_dw_backoff = 0;
+        } else {
+            s_dw_next = now + BACKOFF_S[s_dw_backoff];
+            if (s_dw_backoff < BACKOFF_N - 1) s_dw_backoff++;
+        }
+    }
+    dwd_compute(n);
+    dwd_publish(t0, t1, t2, n);
+}
+
 /* ------------------------------ public --------------------------------- */
 
 void pv_forecast_tick(int64_t now)
@@ -896,14 +1195,15 @@ void pv_forecast_tick(int64_t now)
     int     n  = (int)((te - t0) / EM_SLOT_S);
     if (n > EM_MAX_SLOTS) n = EM_MAX_SLOTS;  /* a week with the long DST day: 580 -> 576,
                                               * losing the last day's last (night) hour */
-    maybe_fetch(now, t0, n);
+    bool asked = maybe_fetch(now, t0, n);
     if (s_wx_n)
         for (int i = 0; i < s_cfg.nplanes; i++)
             if (!raw_ok(i)) compute_raw(i);
     publish(t0, t1, t2, n);
+    dwd_tick(now, t0, t1, t2, n, !asked);
 }
 
-void pv_forecast_request(void) { s_req = true; }
+void pv_forecast_request(void) { s_req = true; s_dw_req = true; }
 
 bool pv_forecast_sun_elev(int64_t t, float *elev_deg)
 {
@@ -922,5 +1222,12 @@ void pv_forecast_get(pv_fc_t *out)
 {
     portENTER_CRITICAL(&s_mux);
     memcpy(out, &s_pub, sizeof(*out));
+    portEXIT_CRITICAL(&s_mux);
+}
+
+void pv_forecast_get_dwd(pv_dwd_t *out)
+{
+    portENTER_CRITICAL(&s_mux);
+    memcpy(out, &s_dw_pub, sizeof(*out));
     portEXIT_CRITICAL(&s_mux);
 }

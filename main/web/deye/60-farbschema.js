@@ -504,7 +504,7 @@
  * Unterkarte offen ist, merkt sich der Browser. */
 (function () {
   var KEY = "deyeMbSub", sub = "frm", tabOn = false;
-  try { var s = localStorage.getItem(KEY); if (s === "frm" || s === "gw") sub = s; } catch (e) {}
+  try { var s = localStorage.getItem(KEY); if (s === "frm" || s === "gw" || s === "trace") sub = s; } catch (e) {}
   var btns = document.querySelectorAll("#mbSub button");
   function apply() {
     btns.forEach(function (b) {
@@ -516,6 +516,7 @@
     });
     if (window.frmSubVisible) window.frmSubVisible(tabOn && sub === "frm");
     if (window.gwSubVisible)  window.gwSubVisible(tabOn && sub === "gw");
+    if (tabOn && window.meterView) window.meterView(sub === "trace" ? "trace" : null);
   }
   btns.forEach(function (b) {
     b.addEventListener("click", function () {
@@ -531,17 +532,18 @@
 /* ---------------- Tabs ----------------
  * Die Zaehlerseite pollt im Sekundentakt; der :80-Server hat nur vier Sockets.
  * Deshalb meldet der Tabwechsel dem Zaehler-Modul, ob es sichtbar ist, und das
- * Polling laeuft nur im aktiven Tab (siehe meterTabVisible). */
+ * Polling laeuft nur im aktiven Tab (siehe meterView). */
 (function () {
   var buttons = document.querySelectorAll("nav.tabs button");
   function show(name, push) {
     buttons.forEach(function (b) { b.classList.toggle("on", b.dataset.tab === name); });
-    ["meter", "em", "cfg", "regs", "frm", "sys"].forEach(function (t) {
+    ["meter", "em", "inv", "cfg", "regs", "frm", "sys"].forEach(function (t) {
       document.getElementById("tab-" + t).hidden = (t !== name);
     });
-    if (window.meterTabVisible) window.meterTabVisible(name === "meter");
+    /* Mitschnitt: die Unterkarten des Modbus-TCP-Reiters melden sich selbst */
+    if (window.meterView) window.meterView(name === "meter" || name === "cfg" || name === "inv" ? name : null);
     /* Die Einstellungen gehoeren zum Energie-Modul: es laedt sie auch dort */
-    if (window.emTabVisible) window.emTabVisible(name === "em" || name === "cfg");
+    if (window.emTabVisible) window.emTabVisible(name === "em" || name === "cfg", name === "meter");
     if (window.frmTabVisible) window.frmTabVisible(name === "frm");
     if (name === "sys" && window.sysLoadInfo) window.sysLoadInfo();
     if (push && location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
@@ -557,10 +559,3 @@
     if (document.getElementById("tab-" + n)) show(n, false);
   });
 })();
-
-/* Telefon: die Manipulation ist Bedienung, nicht Anzeige -- eingeklappt
- * starten, die Pille "Manipulation aus/aktiv" oben sagt den Zustand. */
-if (window.matchMedia && matchMedia("(max-width:640px)").matches) {
-  const f = document.getElementById("manipFold");
-  if (f) f.open = false;
-}

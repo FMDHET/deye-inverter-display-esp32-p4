@@ -66,7 +66,8 @@ function buildManipRows() {
  * bei jedem Poll unter dem Finger zu. */
 let srcSig = "", srcBusy = false;
 function renderSrc(meters) {
-  const sel = $("gSrc"), grid = meters.filter(g => g.grid);
+  const sel = $("gSrc"), grid = meters.filter(g => g.grid), act = grid.find(g => g.act);
+  $("gSrcSum").textContent = act ? act.name || act.mfr : "";
   const sig = grid.map(g => g.idx + ":" + g.act + ":" + g.conn + ":" + (g.name || g.mfr)).join("|");
   if (srcBusy || sig === srcSig || document.activeElement === sel) return;
   srcSig = sig;
@@ -81,7 +82,7 @@ function renderSrc(meters) {
     (g.conn ? "" : " – keine Verbindung") + "</option>").join("");
   sel.disabled = grid.length < 2;
   $("gSrcMsg").textContent = grid.length < 2
-    ? "Zweiten Zähler am Display unter Einstellungen → Mod TCP mit der Rolle „Netz-Zähler“ anlegen (Fronius Smart Meter: IP des Symo, Unit 240)."
+    ? "Zweiten Zähler unter „Modbus-TCP-Geräte“ mit der Rolle „Netz-Zähler“ anlegen (Fronius Smart Meter: IP des Symo, Unit 240)."
     : "";
 }
 async function switchSrc() {
@@ -106,7 +107,7 @@ async function switchSrc() {
 }
 
 /* ---------- Modbus-Mitschnitt (mb_trace) ---------- */
-let trSig = "", trBusy = false, trN = 0;
+let trSig = "", trBusy = false;
 function renderTrace(d) {
   const lvl = $("trLevel");
   if (!trBusy && document.activeElement !== lvl) lvl.value = d.level;
@@ -273,6 +274,7 @@ function render(d, live) {
   const mp = $("pManip");
   mp.textContent = m.en ? "Manipulation AKTIV" : "Manipulation aus";
   mp.className   = "pill " + (m.en ? "hot" : "");
+  $("manipSum").textContent = m.en ? "AKTIV" : "aus";
 
   renderSrc(d.meters);
 
@@ -560,16 +562,24 @@ function renderLive(l, served, why) {
  * Safaris -- dann eben ohne. */
 function sig(ms) { try { return AbortSignal.timeout(ms); } catch (e) { return undefined; } }
 
+/* Was abgefragt wird, richtet sich nach dem sichtbaren Reiter -- die Karten
+ * dieses Moduls liegen in mehreren: "meter" = Live-Werte, "cfg" = Regelzaehler
+ * und Manipulation, "inv" = Wirkungsgrad, "trace" = Modbus-Mitschnitt. */
+let view = null;
 async function poll() {
+  const v = view, onLive = v === "meter";
+  /* Die Wirkungsgradkurve entscheidet selbst, ob sie dran ist. */
+  if (v === "inv") { if (window.effCurvePoll) await window.effCurvePoll(); return; }
+
   /* Live-Werte zuerst: die Geraetetabelle in render() zeigt den Deye mit an. */
   let live = null, liveWhy = "";
-  try {
+  if (onLive) try {
     const rl = await fetch("/api/deye/live", { cache: "no-store", signal: sig(4000) });
     if (rl.ok) live = await rl.json();
     else liveWhy = rl.status === 404 ? "404" : ("HTTP " + rl.status);
   } catch (e) { liveWhy = "net"; }
 
-  let served = null;
+  let served = null, meters = null;
   try {
     const r = await fetch("/api/meter", { cache: "no-store", signal: sig(4000) });
     const d = await r.json();
@@ -577,14 +587,14 @@ async function poll() {
     d.gridPh = d.meters.find(g => g.phases && g.act) || null;
     render(d, live);
     served = d.served.total;
-    if (trN++ % 3 === 0) pollTrace();          /* jede dritte Runde reicht */
+    meters = d.meters;
   } catch (e) {
     $("pInfo").textContent = "keine Verbindung zum Gerät";
   }
+  if (v === "trace") await pollTrace();
+  if (!onLive) return;
   renderLive(live, served, liveWhy);
-  /* Die Wirkungsgradkurve haengt sich hier an, statt eigene Anfragen neben
-   * diese zu stellen -- sie entscheidet selbst, ob sie dran ist. */
-  if (window.effCurvePoll) await window.effCurvePoll();
+  if (window.emLiveTiles) window.emLiveTiles(live, meters);
 }
 
 /* ---------- Senden ---------- */
@@ -668,12 +678,21 @@ let polling = false, pollTimer = null, inFlight = false;
 async function pollLoop() {
   if (!polling || inFlight) return;
   inFlight = true;
+  clearTimeout(pollTimer);
+  const v = view;
   try { if (!document.hidden) await poll(); } finally { inFlight = false; }
-  if (polling) pollTimer = setTimeout(pollLoop, 1000);
+  if (polling && view !== v) pollLoop();     /* Reiter inzwischen gewechselt */
+  else if (polling) pollTimer = setTimeout(pollLoop, view === "meter" ? 1000 : 3000);
 }
-window.meterTabVisible = function (visible) {
-  if (visible && !polling) { polling = true; pollLoop(); }
-  if (!visible && polling) { polling = false; clearTimeout(pollTimer); pollTimer = null; }
+/* v: "meter", "cfg", "inv", "trace" oder null (nichts davon sichtbar) */
+window.meterView = function (v) {
+  const changed = v !== view;
+  view = v;
+  polling = !!v;
+  if (!changed) return;
+  clearTimeout(pollTimer);
+  pollTimer = null;
+  if (v) pollLoop();       /* laeuft noch eine Runde, zieht die sofort nach */
 };
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && polling) { clearTimeout(pollTimer); pollLoop(); }

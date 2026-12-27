@@ -78,8 +78,8 @@ typedef struct {
 /* The tabs of /deye whose card order has its own NVS key ("so_<tab>"). The
  * meter tab is the older "sec_order"; these go out as "sec_order_<tab>" next
  * to it. A tab that is not listed here is not in the backup. */
-#define CFG_DOC_ORDER_TABS { "em", "cfg", "regs", "frm", "sys", "emtiles" }
-#define CFG_DOC_N_ORDER_TABS 6
+#define CFG_DOC_ORDER_TABS { "em", "cfg", "inv", "regs", "frm", "sys", "emtiles" }
+#define CFG_DOC_N_ORDER_TABS 7
 
 /* Restore a document. The WHOLE file is checked first -- device, format, every
  * scalar, every blob, and every blob's precheck -- and nothing is written

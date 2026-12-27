@@ -33,7 +33,12 @@ static float test_plane_kw(const em_plane_t *p, const struct pv_wx *w, int64_t t
 /* ----------------------------- fakes ---------------------------------- */
 
 static em_cfg_t f_cfg;
-void em_cfg_get(em_cfg_t *out) { *out = f_cfg; }
+static bool f_tags;      /* the test sets mtag itself (a device that moved) */
+void em_cfg_get(em_cfg_t *out)
+{
+    if (!f_tags) for (int i = 0; i < EM_MAX_PLANES; i++) f_cfg.mtag[i] = f_cfg.plane[i].meter;
+    *out = f_cfg;
+}
 
 static mb_dev_live_t  f_dev[MB_MAX_DEVICES];
 static int            f_ndev;
@@ -90,8 +95,43 @@ static size_t f_series(size_t o, const char *name, int64_t from, int64_t to, flo
     return o + (size_t)snprintf(f_body + o, sizeof(f_body) - o, "]");
 }
 
+/* Bright Sky (DWD): hourly rows from the URL's window, one radiation value.
+ * Counted apart, so the Open-Meteo checks see only their own requests. */
+static int         f_dw_calls, f_dw_status;
+static esp_err_t   f_dw_err;
+static double      f_dw_solar;           /* kWh/m^2 per hour */
+static const char *f_dw_type;            /* observation_type of the source */
+static char        f_dw_url[200];
+static char        f_dw_body[DWD_BUF_CAP];
+
+static esp_err_t dwd_get(const char *url, char *buf, size_t cap, size_t *len, int *status)
+{
+    int64_t from, to;
+    f_dw_calls++;
+    snprintf(f_dw_url, sizeof(f_dw_url), "%s", url);
+    *status = f_dw_status;
+    if (f_dw_err != ESP_OK) { buf[0] = '\0'; *len = 0; return f_dw_err; }
+    CHECK(parse_utc(param(url, "&date="), &from));
+    CHECK(parse_utc(param(url, "last_date="), &to));
+    size_t o = (size_t)snprintf(f_dw_body, sizeof(f_dw_body), "{\"weather\":[");
+    for (int64_t t = from; t <= to; t += 3600) {
+        char ts[20];
+        fmt_utc(t, ts);
+        o += (size_t)snprintf(f_dw_body + o, sizeof(f_dw_body) - o,
+             "%s{\"timestamp\":\"%s:00+00:00\",\"source_id\":7,\"solar\":%.3f,\"temperature\":8.5,\"wind_speed\":36.0}",
+             t == from ? "" : ",", ts, f_dw_solar);
+    }
+    o += (size_t)snprintf(f_dw_body + o, sizeof(f_dw_body) - o, "],\"sources\":[{\"id\":7,\"observation_type\":\"%s\","
+                          "\"station_name\":\"TESTORT\",\"distance\":7897}]}", f_dw_type);
+    CHECK(o < cap);
+    memcpy(buf, f_dw_body, o + 1);
+    *len = o;
+    return ESP_OK;
+}
+
 esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, int *status)
 {
+    if (strstr(rq->url, "brightsky")) return dwd_get(rq->url, buf, cap, len, status);
     snprintf(f_url[f_calls % EM_MAX_PLANES], PV_URL_CAP, "%s", rq->url);
     f_calls++;
     *status = f_http_status;
@@ -181,11 +221,22 @@ static void restart(void)
     s_day_t0 = s_last_tick = 0;
     reset_day_acc();
     memset(&s_pub, 0, sizeof(s_pub));
+    memset(s_dw, 0, sizeof(s_dw));
+    memset(s_dw_raw, 0, sizeof(s_dw_raw));
+    memset(s_dw_sig, 0, sizeof(s_dw_sig));
+    memset(&s_dw_pub, 0, sizeof(s_dw_pub));
+    s_dw_t0 = s_dw_fetched = s_dw_next = 0;
+    s_dw_lat = s_dw_lon = 0.0f;
+    s_dw_dirty = s_dw_req = false;
+    s_dw_backoff = 0;
+    s_dw_err[0] = s_dw_station[0] = '\0';
 }
 
 static void reset(void)
 {
     restart();
+    memset(&s_dw_keep, 0, sizeof(s_dw_keep));
+    f_dw_calls = 0; f_dw_status = 200; f_dw_err = ESP_OK; f_dw_solar = 0.5; f_dw_type = "forecast";
     memset(&s_keep, 0, sizeof(s_keep));      /* power cut: the kept PSRAM is gone too */
     fake_nvs_reset_em();
     fake_nvs_fail = false;
@@ -490,7 +541,7 @@ static void store_cal(float cal)
     static pv_cal_rec_t r;
     memset(&r, 0, sizeof(r));
     r.ver = PV_CAL_VER; r.n = 1;
-    r.p[0].sig = plane_sig(&f_cfg.plane[0]);
+    r.p[0].sig = plane_sig(&f_cfg.plane[0], f_cfg.plane[0].meter);
     r.p[0].cal = cal;
     CHECK_I(nvs_store_set_pv_cal(&r, sizeof(r)), ESP_OK);
 }
@@ -662,7 +713,7 @@ static void test_geometry_change_resets_and_restart_keeps(void)
     reset();
     static pv_cal_rec_t r;
     memset(&r, 0, sizeof(r));
-    r.ver = PV_CAL_VER + 1; r.n = 1; r.p[0].sig = plane_sig(&f_cfg.plane[0]); r.p[0].cal = 0.5f;
+    r.ver = PV_CAL_VER + 1; r.n = 1; r.p[0].sig = plane_sig(&f_cfg.plane[0], f_cfg.plane[0].meter); r.p[0].cal = 0.5f;
     nvs_store_set_pv_cal(&r, sizeof(r));
     tick(t);
     CHECK_F(g_fc.p[0].cal, 1.0, 0);
@@ -932,6 +983,96 @@ static void test_battery_discharge_never_reaches_the_calibration(void)
     CHECK_F(g_fc.p[0].cal, 0.96, 1e-3);
 }
 
+static pv_dwd_t g_dw;
+static void dtick(int64_t t) { tick(t); pv_forecast_get_dwd(&g_dw); }
+
+/* DWD MOSMIX next to Open-Meteo: same planes, own weather, nothing else moved. */
+static void test_dwd_second_forecast(void)
+{
+    reset();
+    int64_t d = loc(2026, 6, 15, 0, 0), t = d + 5 * 60;
+    dtick(t);
+    CHECK_I(f_calls, 1);
+    CHECK_I(f_dw_calls, 0);                     /* never two requests in one tick */
+    CHECK(isnan(g_dw.kwh_today[0]));            /* nothing yet: unknown, not 0 */
+    dtick(t + 10);
+    CHECK_I(f_calls, 1);
+    CHECK_I(f_dw_calls, 1);
+    CHECK(strstr(f_dw_url, "lat=48.80&lon=9.20&date=2026-06-14T23:00Z&last_date=2026-06-20T22:00Z") != NULL);
+    CHECK(strcmp(g_dw.station, "TESTORT") == 0);
+    CHECK_F(g_dw.dist_km, 7.897, 1e-3);
+    CHECK_I(g_dw.total_kw.t0, g_fc.total_kw.t0);
+    /* 0.5 kWh/m^2 per hour, 2 h in the plane's window: the hour's energy is
+     * kept however it is spread over the quarters. */
+    CHECK_F(g_dw.kwh_today[0], 0.5 * KWH5, 0.01);
+    CHECK_F(g_dw.kwh_tomorrow[0], 0.5 * KWH5, 0.01);
+    CHECK_F(g_fc.p[0].kwh_today, KWH5, 0.01);   /* Open-Meteo untouched */
+    CHECK_F(s_dw[12].wind, 10.0, 1e-3);         /* 36 km/h */
+    CHECK_F(s_dw[12].ghi, 500.0, 1e-2);
+    CHECK_F(dwd_wx(2 * 4).ghi, 0.0, 0);         /* night stays dark whatever the row says */
+    /* the split adds up to the global radiation again */
+    pv_wx_t w = dwd_wx(12 * 4 + 1);
+    float cz, az;
+    sun_pos(d + 12 * 3600 + 900 + 450, 48.8f, 9.2f, &cz, &az);
+    CHECK_F(w.dhi + w.dni * cz, w.ghi, 0.01);
+    CHECK(w.dhi > 0.0f && w.dhi < w.ghi);
+
+    /* hourly; 13:30: hours gone by keep what was forecast for them */
+    dtick(t + 3620);                            /* Open-Meteo's turn */
+    CHECK_I(f_dw_calls, 1);
+    dtick(t + 3630);
+    CHECK_I(f_dw_calls, 2);
+    f_dw_solar = 0.2;
+    dtick(d + 13 * 3600 + 1800);
+    dtick(d + 13 * 3600 + 1810);
+    CHECK_F(s_dw[12].ghi, 500.0, 1e-2);         /* 12..13: past */
+    CHECK_F(s_dw[13].ghi, 200.0, 1e-2);         /* the running hour: new */
+
+    /* ... across a software restart, though the service has them no more */
+    restart();
+    f_dw_err = ESP_FAIL; f_dw_status = 503;
+    dtick(d + 13 * 3600 + 1900);
+    dtick(d + 13 * 3600 + 1910);
+    CHECK_F(s_dw[12].ghi, 500.0, 1e-2);
+    CHECK(strstr(g_dw.err, "HTTP 503") != NULL);
+    CHECK(g_fc.err[0] == '\0');                 /* the DWD's trouble is not Open-Meteo's */
+    int c = f_dw_calls;
+    dtick(d + 13 * 3600 + 1910 + 299); CHECK_I(f_dw_calls, c);
+    dtick(d + 13 * 3600 + 1910 + 300); CHECK_I(f_dw_calls, c + 1);
+
+    /* another place: the old hours are worthless */
+    f_cfg.lat = 53.5f;
+    dtick(d + 13 * 3600 + 2300);
+    CHECK(isnan(s_dw[12].ghi));
+    CHECK(isnan(g_dw.kwh_today[0]));
+    CHECK_I(f_allocs, f_frees);
+}
+
+static void test_dwd_measurements_are_no_forecast(void)
+{
+    reset();
+    f_dw_type = "current";                      /* the station's own readings */
+    int64_t t = loc(2026, 6, 15, 9, 0);
+    dtick(t);
+    dtick(t + 10);
+    CHECK_I(f_dw_calls, 1);
+    CHECK(isnan(g_dw.total_kw.v[50]));
+    CHECK(strstr(g_dw.err, "keine Strahlungsprognose") != NULL);
+
+    /* started at 9: the morning is missing -- no day sum, but tomorrow's */
+    reset();
+    dtick(t);
+    dtick(t + 10);
+    CHECK(isnan(g_dw.total_kw.v[8 * 4]));
+    CHECK(isfinite(g_dw.total_kw.v[9 * 4]));
+    CHECK(isnan(g_dw.kwh_today[0]));
+    CHECK_F(g_dw.kwh_tomorrow[0], 0.5 * KWH5, 0.01);
+    /* a new day shifts the hours: yesterday's tomorrow is today */
+    f_dw_err = ESP_FAIL; f_dw_status = 0;
+    dtick(next_midnight(s_dw_t0) + 60);
+    CHECK_F(g_dw.kwh_today[0], 0.5 * KWH5, 0.01);
+}
+
 /* The sun for the device aggregation (modbus_tcp: asleep or missing?). */
 static void test_sun_elevation(void)
 {
@@ -1097,6 +1238,27 @@ static void test_measured_survives_restart(void)
     tick(d + 13 * 3600 + 60);
     CHECK(isnan(g_fc.p[0].meas_kwh[48]));
 
+    /* the same device at another place in the list (em_cfg.h: the index moves,
+     * the tag stays): curve and factor go on */
+    reset();
+    run_span(d, d + 13 * 3600, 1.0f);
+    slot48 = g_fc.p[0].meas_kwh[48];
+    CHECK(!isnan(slot48));
+    s_cal[0] = 1.3f;
+    f_tags = true;                                             /* mtag stays at 0 */
+    f_cfg.plane[0].meter = 1;
+    f_dev[1] = f_dev[0];
+    if (f_ndev < 2) f_ndev = 2;
+    tick(d + 13 * 3600 + 60);
+    CHECK_F(g_fc.p[0].meas_kwh[48], slot48, 1e-6);
+    CHECK_F(s_cal[0], 1.3, 1e-6);
+    /* ... and another device at the same place starts over */
+    f_cfg.mtag[0] = 17;
+    tick(d + 13 * 3600 + 120);
+    CHECK(isnan(g_fc.p[0].meas_kwh[48]));
+    CHECK_F(s_cal[0], 1.0, 1e-6);
+    f_tags = false;
+
     /* a changed geometry keeps it: same panels, same energy */
     reset();
     run_span(d, d + 13 * 3600, 1.0f);
@@ -1133,6 +1295,8 @@ int main(void)
     RUN(test_a_gap_is_not_integrated);
     RUN(test_a_deye_without_its_pv_block_is_a_gap);
     RUN(test_battery_discharge_never_reaches_the_calibration);
+    RUN(test_dwd_second_forecast);
+    RUN(test_dwd_measurements_are_no_forecast);
     RUN(test_sun_elevation);
     RUN(test_ac_limit);
     RUN(test_measured_slots);

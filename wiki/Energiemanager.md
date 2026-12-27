@@ -2,7 +2,7 @@
 
 Der Energiemanager plant den Deye-Akku nach dem **dynamischen Strompreis** (Tibber), der **PV-Prognose** und dem **gelernten Hausverbrauch**. Er lädt in billigen Viertelstunden aus dem Netz, hält die Energie für teure Spitzen zurück und sperrt dabei auf Wunsch die Entladung des BYD am Fronius, damit der nicht in den Deye speist.
 
-Bedient wird er im Tab **„Energie“** auf `http://<ip-des-geräts>/deye`, per REST-API unter `/api/em/…` und per MQTT mit Home-Assistant-Discovery.
+Bedient wird er im Tab **„Energiemanagement“** auf `http://<ip-des-geräts>/deye`, per REST-API unter `/api/em/…` und per MQTT mit Home-Assistant-Discovery.
 
 > [!IMPORTANT]
 > Ab Werk steht der Energiemanager auf **„Aus“**. „Nur planen“ zeigt, was er tun würde, ohne einzugreifen. Erst **„Automatik“** steuert den Deye — und den BYD nur, wenn „BYD-Entladung sperren erlaubt“ eingeschaltet ist.
@@ -26,6 +26,7 @@ Preise, Prognose und Lastprofil laufen in jeder Betriebsart: Die Seite zeigt sie
 | Preis**prognose** für die Tage danach | [EPEX Predictor](https://epexpredictor.batzill.com/docs) (`/prices?region=DE`), sechs Tage ab heute 00:00; bis `knownUntil` die echten Day-Ahead-Preise, danach Vorhersage. Endpreis wie bei Energy-Charts. Schließt an die Tibber-Preise an, überschreibt sie nie. Abschaltbar | alle 3 h, neuer Tag um 00:05 |
 | Strommix (Anteil Erneuerbare, Sonne, Wind an Land/auf See) | Energy-Charts `ren_share_forecast` | alle 3 h |
 | Wetter für die PV-Prognose | Open-Meteo, je Viertelstunde: Globalstrahlung, Diffusstrahlung, Direktnormalstrahlung, Temperatur, Wind; stündlich Schneehöhe. Eine Abfrage für alle Felder, sechs Tage (ab dem dritten von Open-Meteo aus Stundenwerten interpoliert) | stündlich |
+| Zweite PV-Prognose, nur zum Vergleich | Deutscher Wetterdienst, Stationsprognose MOSMIX, über [Bright Sky](https://brightsky.dev/) (`api.brightsky.dev`, ohne Schlüssel): stündlich Globalstrahlung, Temperatur, Wind der nächstgelegenen Station | stündlich |
 | Hausverbrauch | eigener Messwert, je Viertelstunde in den Langzeitspeicher; Profil = Durchschnitt der letzten ~6 Wochen | laufend |
 
 **Rangfolge der Preise, je Viertelstunde:** Tibber vor Energy-Charts vor EPEX Predictor. Energy-Charts wird geholt, wenn Tibber fehlt oder ausfällt, und ab 13:00 auch dann, wenn Tibber die Preise für morgen noch nicht hat — die Auktionsergebnisse können dort früher stehen. Ein Tibber-Preis wird nie durch einen anderen ersetzt.
@@ -38,7 +39,7 @@ Energy-Charts begrenzt die Abfragen streng (HTTP 429). Die Firmware fragt dort d
 
 Jeder HTTPS-Abruf braucht für den TLS-Handshake rund 45 kB freien internen Speicher. Der freie Speicher schwankt im Betrieb um 10–15 kB (gemessen 38–52 kB). Deshalb wartet ein Abruf bis zu 30 s auf einen günstigen Moment. Klappt es in der Zeit nicht, zeigt die Seite „verschoben, Speicher gerade knapp“ statt „keine Verbindung“, und der Abruf wird später wiederholt.
 
-**Der Tibber-Token** wird im Tab „Energie“ eingetragen. Er liegt im NVS, ist in der Einstellungssicherung enthalten (wie die WLAN-Passwörter) und wird über keine Schnittstelle wieder ausgegeben — die Seite zeigt nur „gesetzt“.
+**Der Tibber-Token** wird im Tab „Energiemanagement“ eingetragen. Er liegt im NVS, ist in der Einstellungssicherung enthalten (wie die WLAN-Passwörter) und wird über keine Schnittstelle wieder ausgegeben — die Seite zeigt nur „gesetzt“.
 
 ## PV-Prognose und Kalibrierung
 
@@ -62,7 +63,16 @@ P = min(kWp × POA/1000 × η_Huld × 0,92 × Schneefaktor × Korrekturfaktor, A
 
 Weil das Wetter für alle Ausrichtungen dasselbe ist, genügt **eine** Abfrage für alle Felder, und eine geänderte Ausrichtung wird sofort aus dem gespeicherten Wetter neu gerechnet. Die Host-Tests prüfen die Firmware gegen eine Python-Fassung des Modells (auf 0,5 % genau); „Prognose testen“ im Browser rechnet dasselbe Modell. Anders als in Home Assistant kommen Temperatur und Wind nur von Open-Meteo, nicht von der eigenen Wetterstation.
 
-Der **Korrekturfaktor** lernt sich selbst: Jeden Tag vergleicht die Firmware die gemessene mit der vorhergesagten Energie je Messung (Felder an derselben Messung zählen gemeinsam) und zieht den Faktor um 20 % der Abweichung nach, begrenzt auf 0,3…1,5. Gezählt wird ein Tag nur, wenn die Messung mindestens 70 % der vorhergesagten Energie abgedeckt hat. Darin stecken dann Verschattung und Verschmutzung. Die AC-Grenze gilt schon vor dem Vergleich: In Stunden, in denen der Wechselrichter abregelt, liefert er genau die Grenze, die Prognose sagt genau die Grenze. Der Faktor lernt dann nicht, das Feld bringe zu wenig. Ein Faktor über 1 hebt die Prognose nie über die Grenze. Ändert sich die Geometrie eines Felds oder sein Messgerät, beginnt sein Faktor wieder bei 1,0. Das Messgerät eines Felds ist ein Platz in der Modbus-TCP-Geräteliste. Wird dort ein Gerät gelöscht, stellen Display und Web die Felder mit um: ein Feld am gelöschten Gerät steht danach auf „keine Messung", Felder an nachgerückten Geräten folgen ihrem Gerät und lernen neu ([Einstellungen](Einstellungen#mod-tcp--geräte-im-netzwerk)). Vorher konnte ein Feld nach dem Löschen unbemerkt am falschen Wechselrichter weiterlernen.
+Der **Korrekturfaktor** lernt sich selbst: Jeden Tag vergleicht die Firmware die gemessene mit der vorhergesagten Energie je Messung (Felder an derselben Messung zählen gemeinsam) und zieht den Faktor um 20 % der Abweichung nach, begrenzt auf 0,3…1,5. Gezählt wird ein Tag nur, wenn die Messung mindestens 70 % der vorhergesagten Energie abgedeckt hat. Darin stecken dann Verschattung und Verschmutzung. Die AC-Grenze gilt schon vor dem Vergleich: In Stunden, in denen der Wechselrichter abregelt, liefert er genau die Grenze, die Prognose sagt genau die Grenze. Der Faktor lernt dann nicht, das Feld bringe zu wenig. Ein Faktor über 1 hebt die Prognose nie über die Grenze. Ändert sich die Geometrie eines Felds oder sein Messgerät, beginnt sein Faktor wieder bei 1,0. Ein Feld merkt sich sein Messgerät an IP-Adresse, Port und Slave-ID, nicht am Platz in der Geräteliste: Rückt das Gerät dort an eine andere Stelle, laufen Faktor und Tageskurve weiter. Fehlt es in der Liste, ruht die Messung, bis es wieder da ist ([Einstellungen](Einstellungen#mod-tcp--geräte-im-netzwerk)).
+
+### Open-Meteo und DWD nebeneinander
+
+Beide PV-Diagramme zeigen neben Open-Meteo eine zweite, gestrichelte Prognose aus den Daten des Deutschen Wetterdienstes und dazu den Messwert. Beide Prognosen rechnen mit demselben PV-Modell, demselben Korrekturfaktor und derselben AC-Grenze. **Der Plan und das Lernen des Korrekturfaktors verwenden weiterhin nur Open-Meteo.** Weil der Faktor an Open-Meteo gelernt ist, hat Open-Meteo im Vergleich einen kleinen Heimvorteil.
+
+- Verwendet wird die Stationsprognose MOSMIX, nicht das Wettermodell ICON: Open-Meteo rechnet für Deutschland in der Standardeinstellung selbst mit ICON, die Kurven wären fast deckungsgleich.
+- MOSMIX liefert nur Stundenwerte der Globalstrahlung. Die Firmware verteilt sie nach dem Sonnenstand auf die Viertelstunden und schätzt den Diffusanteil (Erbs). Die Schneehöhe kommt von Open-Meteo.
+- Für vergangene Stunden liefert der Dienst Messwerte statt der Prognose. Die Firmware übernimmt deshalb nur Prognosewerte und merkt sich die des laufenden Tages, auch über einen Neustart hinweg. Fehlt der Vormittag (erster Start, Stromausfall), bleibt die DWD-Tagessumme für heute leer.
+- Übertragen wird der Standort, auf zwei Nachkommastellen gerundet (etwa 1 km).
 
 „Prognose testen“ in den Einstellungen rechnet die Vorschau direkt im Browser, noch ohne Kalibrierung.
 
@@ -188,7 +198,7 @@ Der Hausverbrauch wird je Viertelstunde gemessen (Mittel über die Viertelstunde
 
 ## Akkus sperren (Deye und BYD)
 
-In der Statuskarte des Tabs „Energie“ stehen beide Akkus untereinander unter **„Akkus sperren“**: Zustand, Dauer (bis aufgehoben oder 1, 2, 4, 8, 12 Stunden), „Sperren“ und „Freigeben“. Gesperrt gibt ein Akku nichts ab, lädt aber weiter aus PV-Überschuss, etwa damit beim Laden des Autos kein Hausakku ins Auto wandert.
+In der Statuskarte des Tabs „Energiemanagement“ stehen beide Akkus untereinander unter **„Akkus sperren“**: Zustand, Dauer (bis aufgehoben oder 1, 2, 4, 8, 12 Stunden), „Sperren“ und „Freigeben“. Gesperrt gibt ein Akku nichts ab, lädt aber weiter aus PV-Überschuss, etwa damit beim Laden des Autos kein Hausakku ins Auto wandert.
 
 | | Deye | BYD |
 | --- | --- | --- |
@@ -227,7 +237,7 @@ In der Karte „Fronius / BYD“ stehen neben **Reserve (MinRsvPct)**, **Entlade
 
 ## Zwangsbetrieb (Deye und BYD)
 
-In der Statuskarte des Tabs „Energie“ steht unter **„Zwangsbetrieb“** je Akku eine Zeile: Richtung (Laden/Entladen), Leistung, Dauer (1–720 min), Ziel-Ladestand, „Starten“ und „Beenden“, darunter der Zustand. Geladen wird auch aus dem Netz. Der Zwangsbetrieb endet nach der Dauer oder beim Ziel-Ladestand, was zuerst kommt, und mit jedem Neustart des Displays. Der Energiemanager hält sich so lange heraus.
+In der Statuskarte des Tabs „Energiemanagement“ steht unter **„Zwangsbetrieb“** je Akku eine Zeile: Richtung (Laden/Entladen), Leistung, Dauer (1–720 min), Ziel-Ladestand, „Starten“ und „Beenden“, darunter der Zustand. Geladen wird auch aus dem Netz. Der Zwangsbetrieb endet nach der Dauer oder beim Ziel-Ladestand, was zuerst kommt, und mit jedem Neustart des Displays. Der Energiemanager hält sich so lange heraus.
 
 **Deye:**
 
@@ -273,7 +283,7 @@ Gespeichert im NVS (Namensraum `em`, Schlüssel `cfg`) und in der Einstellungssi
 
 | Methode | Adresse | Inhalt |
 | --- | --- | --- |
-| `GET` | `/api/em/cfg` | Einstellungen, PV-Felder als `planes[]{name,kwp,tilt,az,meter,ac}` (`ac` in kW, 0 = keine Grenze); Token nur als `"tok":0/1`; dazu `epex` (0/1), `fc_margin` (ct), `max_chg` (ct, 0 = keine Grenze), `byd_grid` (0/1), `byd_grid_w` (W) |
+| `GET` | `/api/em/cfg` | Einstellungen, PV-Felder als `planes[]{name,kwp,tilt,az,meter,ac,mid}` (`ac` in kW, 0 = keine Grenze; `mid` = Kennung des Messgeräts wie `id` in `/api/meter`, hat beim `POST` Vorrang vor dem Listenplatz `meter`; `mid` mit `meter` −1 = Gerät fehlt in der Liste); Token nur als `"tok":0/1`; dazu `epex` (0/1), `fc_margin` (ct), `max_chg` (ct, 0 = keine Grenze), `byd_grid` (0/1), `byd_grid_w` (W) |
 | `POST` | `/api/em/cfg` | JSON mit denselben Feldern; `"token"` fehlt = behalten, `""` = löschen. Alle Felder einschließlich Token werden zuerst geprüft und dann gemeinsam gespeichert; bei einer Ablehnung ändert sich nichts |
 | `GET` | `/api/em/prices` | `src` (`tibber`, `energy-charts`, `epex`), `fetched`, `err`, `tomorrow`, `t0`, `step`, `known` (Slots ab `t0` mit echten Preisen, danach Prognose), `fc_fetched`, `total[]`, `energy[]` (ct/kWh), `mix{t0,step,ren[],solar[],wind_on[],wind_off[],wind_gw[],solar_gw[]}`, `sources[]` je Quelle: `name`, `host`, `used`, `last_try`, `last_ok`, `next`, `fails`, `r429`, `tomorrow`, `stage`, `err` |
 | `GET` | `/api/em/forecast` | `total[]` kW, `meas_t0`, `planes[]{name,cal,kwh_today,kwh_tomorrow,meas_kwh_today,kw[],mkwh[],mcov[]}` — `mkwh` gemessene kWh je Viertelstunde ab `meas_t0` (null = keine Messung), `mcov` Abdeckung in % |
@@ -314,7 +324,7 @@ Ausgeführt wird das als Zwangsladung am Fronius (wie „Zwangsbetrieb“ unten)
 
 ## Laden unter Preis (je Akku)
 
-In beiden Akku-Karten im Reiter „Energie“: **Laden unter … ct** mit eigener Leistung und eigenem Ziel-Ladestand, „An“/„Aus“. Solange der **Endpreis** der laufenden Viertelstunde unter der Schwelle liegt, lädt der Akku aus dem Netz, bis das Ziel erreicht ist. Das gilt **in jeder Betriebsart** (auch „Aus“ und „Nur planen“) und egal, was der Plan sagt. Beispiel Sommer: Der Plan braucht nichts, aber unter 0 ct (Geld fürs Beziehen) soll trotzdem geladen werden. Die Schwelle darf negativ sein.
+In beiden Akku-Karten im Reiter „Energiemanagement“: **Laden unter … ct** mit eigener Leistung und eigenem Ziel-Ladestand, „An“/„Aus“. Solange der **Endpreis** der laufenden Viertelstunde unter der Schwelle liegt, lädt der Akku aus dem Netz, bis das Ziel erreicht ist. Das gilt **in jeder Betriebsart** (auch „Aus“ und „Nur planen“) und egal, was der Plan sagt. Beispiel Sommer: Der Plan braucht nichts, aber unter 0 ct (Geld fürs Beziehen) soll trotzdem geladen werden. Die Schwelle darf negativ sein.
 
 * Am Ziel stoppt das Laden; es beginnt erst wieder, wenn der Ladestand 3 Punkte darunter liegt.
 * Deye: über die Deye-Steuerung (Zielladestand im Wechselrichter), alle 30 min erneuert, endet ohne Erneuerung nach 1 h von selbst. Solange er lädt, lässt der Plan den Deye in Ruhe und, falls erlaubt, wird die Entladung des BYD gesperrt (sonst speiste der BYD in den Deye).

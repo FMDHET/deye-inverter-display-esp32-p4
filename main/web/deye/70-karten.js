@@ -10,7 +10,7 @@
  * (localStorage, Zaehler-Tab "deyeSecOrder", sonst "deyeSecOrder:<tab>"),
  * sonst der Standard auf dem Geraet (GET /api/ui/order?tab=...), sonst die
  * eingebaute des Markups. Ein unbekannter Name wird uebergangen, eine neue
- * Karte landet an ihrem eingebauten Platz am Ende.
+ * Karte landet hinter ihrer eingebauten Vorgaengerin (die erste ganz oben).
  *
  * Einklappen: Karten mit <details> klappen wie bisher ueber ihre Kopfzeile,
  * alle anderen ueber ihre h2. Der Zustand, den der Nutzer setzt, bleibt je
@@ -56,8 +56,9 @@
     function apply(order) {
       const by = {};
       cards().forEach(c => { by[c.dataset.sec] = c; });
-      order.filter(id => by[id]).concat(DEFAULT.filter(id => order.indexOf(id) < 0))
-           .forEach(id => box.insertBefore(by[id], bar));
+      const seq = order.filter(id => by[id]);
+      DEFAULT.forEach((id, i) => { if (seq.indexOf(id) < 0) seq.splice(i ? seq.indexOf(DEFAULT[i - 1]) + 1 : 0, 0, id); });
+      seq.forEach(id => box.insertBefore(by[id], bar));
     }
     function msg(t) {
       const m = bar.querySelector(".sec-msg");

@@ -161,6 +161,8 @@ static void reset(bool token)
     memset(&s_tib, 0, sizeof(s_tib));
     memset(&s_ec, 0, sizeof(s_ec));
     memset(&s_mixj, 0, sizeof(s_mixj));
+    memset(&s_smj, 0, sizeof(s_smj));
+    s_sm_stage = 0; s_sm_weeks = 0; s_sm_ok = 0;
     s_offset         = PF_OFFSET_DEF;
     s_offset_learned = false;
     s_force_px = s_force_mix = false;
@@ -1040,6 +1042,93 @@ static void test_too_big(void)
     CHECK(strcmp(ps.err, "Tibber: Antwort zu groß") == 0);
 }
 
+/* ----------------------------------------------------------- SMARD
+ * One week file as SMARD writes it: 672 pairs from Monday, `known` of them
+ * with a value, the rest null. */
+static char sm_b[5][40 * 1024];
+static char *smard_body(char *o, size_t cap, int64_t mon, int known, double mwh)
+{
+    int p = snprintf(o, cap, "{\"meta_data\":{\"version\":1,\"created\":1},\"series\":[");
+    for (int i = 0; i < 672; i++) {
+        long long ms = (long long)(mon + 900LL * i) * 1000;
+        p += i < known ? snprintf(o + p, cap - p, "%s[%lld,%.2f]", i ? "," : "", ms, mwh)
+                       : snprintf(o + p, cap - p, "%s[%lld,null]", i ? "," : "", ms);
+    }
+    snprintf(o + p, cap - p, "]}");
+    return o;
+}
+
+static void test_smard_stands_in_for_energy_charts(void)
+{
+    reset(false);
+    int64_t now = lt(2026, 10, 21, 10, 0), t0 = lt(2026, 10, 21, 0, 0), mon = lt(2026, 10, 19, 0, 0);
+    s_ec.day = t0; s_ec.tomorrow = true; s_ec.last_try = s_ec.last_ok = now;   /* prices not due */
+    s_mixj.fails = 1; s_mixj.last_try = now;                                 /* one failure: not yet */
+    snprintf(s_mixj.err, sizeof(s_mixj.err), "Energy-Charts: HTTP 503");
+    price_feed_tick(now + 10);
+    CHECK_I(f_calls, 0);
+    s_mixj.fails = 2;                                                        /* the second: SMARD steps in */
+    snprintf(sm_b[0], sizeof(sm_b[0]), "{\"timestamps\":[%lld,%lld]}",
+             (long long)(mon - 7 * 86400) * 1000, (long long)mon * 1000);
+    f_push(200, sm_b[0]);
+    f_push(200, smard_body(sm_b[1], sizeof(sm_b[1]), mon, 4 * 96, 1000.0));    /* sun: 4 GW, to the end of tomorrow */
+    f_push(200, smard_body(sm_b[2], sizeof(sm_b[2]), mon, 4 * 96, 2500.0));    /* wind on land: 10 GW */
+    f_push(200, smard_body(sm_b[3], sizeof(sm_b[3]), mon, 4 * 96, 500.0));     /* at sea: 2 GW */
+    f_push(200, smard_body(sm_b[4], sizeof(sm_b[4]), mon, 4 * 96, 12500.0));   /* load: 50 GW */
+    price_feed_tick(now + 20);
+    CHECK(url_has("www.smard.de/app/chart_data/125/DE/index_quarterhour.json"));
+    price_feed_get_mix(&gm);
+    CHECK_I(gm.fetched, 0);                                                  /* nothing shown half done */
+    for (int i = 0; i < 4; i++) price_feed_tick(now + 30 + i * 10);
+    CHECK_I(f_calls, 5);
+    char want[96];
+    snprintf(want, sizeof(want), "/411/DE/411_DE_quarterhour_%lld.json", (long long)mon * 1000);
+    CHECK(url_has(want));
+    price_feed_get_mix(&gm);
+    CHECK(strcmp(gm.src, "smard") == 0);
+    CHECK(gm.err[0] == '\0');
+    CHECK_I(gm.solar_gw.t0, t0);
+    CHECK_I(gm.solar_gw.n, 192);                                             /* today and tomorrow */
+    CHECK_F(gm.solar_gw.v[0], 4.0, 1e-3);
+    CHECK_F(gm.wind_on_gw.v[191], 10.0, 1e-3);
+    CHECK_F(gm.wind_off_gw.v[40], 2.0, 1e-3);
+    CHECK_F(gm.ren.v[40], 32.0, 1e-3);                                       /* (4 + 10 + 2) / 50 */
+    CHECK_F(gm.solar.v[40], 8.0, 1e-3);
+    CHECK_F(gm.wind_on.v[40], 20.0, 1e-3);
+    CHECK_F(gm.wind_off.v[40], 4.0, 1e-3);
+    CHECK_I(s_smj.fails, 0);
+    CHECK(s_smj.tomorrow);
+    int c = f_calls;
+    price_feed_tick(now + 120);                                              /* nothing more for 3 h */
+    CHECK_I(f_calls, c);
+
+    /* Energy-Charts still down an hour later: its error stays in the list
+     * of sources, not over the numbers SMARD delivered */
+    f_push(503, "");
+    for (int64_t t = now + 600; t < now + 2000 && f_calls == c; t += 30) price_feed_tick(t);
+    CHECK_I(f_calls, c + 1);
+    CHECK(url_has("api.energy-charts.info/ren_share_forecast"));
+    price_feed_get_mix(&gm);
+    CHECK(gm.err[0] == '\0');
+    CHECK(strcmp(gm.src, "smard") == 0);
+
+    /* a broken file: no half week is published, the job fails */
+    reset(false);
+    s_ec.day = t0; s_ec.tomorrow = true; s_ec.last_try = s_ec.last_ok = now;
+    s_mixj.fails = 2; s_mixj.last_try = now;
+    f_push(200, sm_b[0]);
+    f_push(200, "{\"series\":[[1,2],[3");
+    price_feed_tick(now + 20);
+    price_feed_tick(now + 30);
+    CHECK_I(s_smj.fails, 1);
+    price_feed_get_mix(&gm);
+    CHECK_I(gm.fetched, 0);
+    pf_src_t src[PF_SRC_N];
+    price_feed_sources(now + 40, src);
+    CHECK(src[PF_SRC_SMARD].used);
+    CHECK(strstr(src[PF_SRC_SMARD].err, "SMARD") != NULL);
+}
+
 int main(void)
 {
     setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
@@ -1067,5 +1156,6 @@ int main(void)
     RUN(test_too_big);
     RUN(test_epex_extends_tibber);
     RUN(test_epex_alone);
+    RUN(test_smard_stands_in_for_energy_charts);
     return t_report("price_feed");
 }

@@ -20,7 +20,7 @@ static const char *TAG = "meter_web";
 /* esp_http_server dispatches requests from a single task, so handlers never run
  * concurrently -- a static response buffer avoids putting 3 kB on the (6 kB)
  * server stack. */
-#define JSON_CAP  3584
+#define JSON_CAP  3840
 /* Never start another device row without this much room left: the served +
  * manip tail that follows the loop is ~600 B (with the request/answer
  * counters and the last answer sent) and must always fit. Cap and tail grew
@@ -126,12 +126,13 @@ static esp_err_t values_handler(httpd_req_t *req)
          * ANSWERED round measured (bit 0 / 1 / 2, mb_dev_last_mask): what a
          * device that has gone quiet is shown with as its last reading. */
         o = jcat(s_json, JSON_CAP, o,
-                 "%s{\"idx\":%d,\"name\":\"%s\",\"ip\":\"%s\",\"slave\":%u,"
+                 "%s{\"idx\":%d,\"id\":\"%08lx\",\"name\":\"%s\",\"ip\":\"%s\",\"slave\":%u,"
                  "\"mfr\":\"%s\",\"role\":\"%s\",\"rc\":%u,\"grid\":%d,\"act\":%d,\"conn\":%d,"
                  "\"phases\":%d,\"age\":%u,\"ptot\":%.0f,"
                  "\"pv\":%.0f,\"w\":%.0f,\"soc\":%.0f,\"inv\":%d,"
                  "\"pv_ok\":%s,\"bat_ok\":%s,\"soc_ok\":%s,\"bat_has\":%s,\"last\":%u",
-                 i ? "," : "", i, name, ip, dl[i].slave,
+                 i ? "," : "", i, (unsigned long)mb_dev_id(dl[i].ip, dl[i].port, dl[i].slave),
+                 name, ip, dl[i].slave,
                  modbus_tcp_mfr_name(dl[i].mfr), modbus_tcp_role_name(dl[i].role),
                  dl[i].role, dl[i].role == MB_ROLE_GRID ? 1 : 0, i == gslot ? 1 : 0,
                  dl[i].connected ? 1 : 0,

@@ -104,6 +104,7 @@ static int64_t  s_byd_t0;                  /* slot 0 of s_byd_block           */
 static uint16_t s_byd_n;
 static float    s_byd_thr = NAN;
 static bool     s_loss_measured;
+static uint32_t s_plan_ms;                 /* how long the last plan took      */
 static uint32_t s_plan_steps;              /* work of the last plan            */
 static bool     s_plan_cut;                /* ... it ran out of budget          */
 
@@ -341,7 +342,21 @@ static bool build_deye(const em_cfg_t *c, char *err, size_t errlen)
 
 /* A plan over six days takes seconds on this task (core 0, priority 3):
  * let the idle task and everything below run now and then, or the task
- * watchdog bites. */
+ * watchdog bites.
+ *
+ * That alone is not enough. Three of the feeds' hosts present chains with
+ * three P-384 signatures (Let's Encrypt YE1/YE2 -> Root YE -> X2); checking
+ * them is seconds of arithmetic without a pause. The feed task (priority 2,
+ * same core) took every gap the planner left (core dump of build 457,
+ * 2026-12-27), and with the planner below it the check alone kept the idle
+ * task out for 5 s (build 458). So:
+ *  - the feeds run at the IDLE priority: equal tasks take turns tick by tick,
+ *    the idle task gets its share however long a handshake lasts;
+ *  - the planner computes just above them, and its gaps are shared by both.
+ * /api/em/plan reports the longest stretch without the idle task (idle_gap). */
+#define EM_FEED_PRIO 0          /* tskIDLE_PRIORITY */
+#define EM_TASK_PRIO 3
+#define EM_PLAN_PRIO 1
 static void plan_yield(void) { vTaskDelay(1); }
 
 /* The BYD's grid charge for this plan (em_byd_grid.h), into blk[] on the
@@ -451,7 +466,9 @@ static void plan_now(int64_t now, const em_cfg_t *c)
         int64_t t0 = esp_timer_get_time();
         s_pw.max_steps = 0;
         s_pw.yield     = plan_yield;
+        vTaskPrioritySet(NULL, EM_PLAN_PRIO);
         em_plan_compute(&s_in, &s_work, &s_pw);
+        vTaskPrioritySet(NULL, EM_TASK_PRIO);
         ms = (int)((esp_timer_get_time() - t0) / 1000);
     }
     plan_byd(now, c, common);
@@ -460,6 +477,7 @@ static void plan_now(int64_t now, const em_cfg_t *c)
         s_plan = s_work;
         s_st.updated = now;
         s_st.err[0] = '\0';
+        s_plan_ms    = (uint32_t)ms;
         s_plan_steps = s_pw.steps; s_plan_cut = s_pw.budget_hit;
     } else {
         snprintf(s_st.err, sizeof(s_st.err), "%s", err);
@@ -1228,6 +1246,7 @@ static void describe(int64_t now)
         st->thr_active[EM_THR_BYD]  = s_thr_byd_until != 0;
         st->thr_full[EM_THR_DEYE]   = c.thr_on[EM_THR_DEYE] && s_thr_full[EM_THR_DEYE];
         st->thr_full[EM_THR_BYD]    = c.thr_on[EM_THR_BYD] && s_thr_full[EM_THR_BYD];
+        st->plan_ms    = s_plan_ms;
         st->plan_steps = s_plan_steps;
         st->plan_cut   = s_plan_cut;
         st->plan_end   = s_plan.n ? s_plan.t0 + (int64_t)s_plan.n * EM_SLOT_S : 0;
@@ -1433,7 +1452,7 @@ static void feed_task(void *arg)
 static void feed_task_create(void)
 {
     s_feed_try_ms = esp_timer_get_time() / 1000;
-    if (xTaskCreatePinnedToCore(feed_task, "em_feeds", 8192, NULL, 2, &s_feed_task, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(feed_task, "em_feeds", 8192, NULL, EM_FEED_PRIO, &s_feed_task, 0) != pdPASS) {
         s_feed_task = NULL;
         if (!s_feeds_off) {
             ESP_LOGE(TAG, "no task for the feeds -- fetches SUSPENDED, local control goes on (retry every minute)");
@@ -1766,7 +1785,7 @@ void em_mgr_start(void)
      * unless the result is looked at. */
     if (esp_register_shutdown_handler(em_shutdown) != ESP_OK)
         ESP_LOGE(TAG, "no room for the shutdown handler: load profile and battery price are not saved on restart");
-    if (xTaskCreatePinnedToCore(em_task, "energy_mgr", 8192, NULL, 3, &s_task, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(em_task, "energy_mgr", 8192, NULL, EM_TASK_PRIO, &s_task, 0) != pdPASS) {
         s_task = NULL;
         ESP_LOGE(TAG, "task not created -- energy manager NOT started");
         return;

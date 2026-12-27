@@ -8,6 +8,8 @@
 #include "eff_sweep.h"
 #include "nvs_store.h"
 #include "em_cfg.h"
+#include "https_get.h"
+#include "esp_freertos_hooks.h"
 #include "energy_mgr.h"
 #include "price_feed.h"
 #include "pv_forecast.h"
@@ -642,12 +644,24 @@ static esp_err_t order_post_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
+/* The longest time (ms) core 0's idle task did not run, since a minute after
+ * boot: the task watchdog restarts the device at 5000 (energy_mgr.c). */
+static volatile uint32_t s_idle_gap_ms;
+static bool idle0_hook(void)
+{
+    static uint32_t last;
+    uint32_t t = (uint32_t)(esp_timer_get_time() / 1000);
+    if (last && t > 60000 && t - last > s_idle_gap_ms) s_idle_gap_ms = t - last;
+    last = t;
+    return true;
+}
+
 /* Off the httpd stack (single task, see s_live_json): on the 6 kB stack the
  * 1.8 kB JSON plus a float snprintf below it left almost no margin. Same for
  * the em_cfg_t the POST /api/em/... routes edit -- three branch-local copies of
  * it pushed em_post_handler to 2.4 kB, and with em_mgr_set_mode -> em_cfg_set
  * -> ESP_LOGI(%f) below that the server task overflowed (panics 2026-12-02/03). */
-#define EM_CFG_JSON_CAP 1800
+#define EM_CFG_JSON_CAP 2048
 static EXT_RAM_BSS_ATTR char s_em_cfg_json[EM_CFG_JSON_CAP];
 static EXT_RAM_BSS_ATTR em_cfg_t s_em_post_cfg;
 
@@ -682,11 +696,15 @@ static esp_err_t em_cfg_route_get(httpd_req_t *req)
         c.thr_on[0], c.thr_ct[0], c.thr_w[0], c.thr_soc[0], c.thr_on[1], c.thr_ct[1], c.thr_w[1], c.thr_soc[1],
         c.inv_eur[0], c.cycles[0], c.inv_eur[1], c.cycles[1], wd, wb,
         c.tibber_token[0] ? 1 : 0, EM_MAX_PLANES);
-    for (int i = 0; i < c.nplanes && o < (int)EM_CFG_JSON_CAP - 120; i++) {
+    for (int i = 0; i < c.nplanes && o < (int)EM_CFG_JSON_CAP - 160; i++) {
         const em_plane_t *p = &c.plane[i];
         o += snprintf(buf + o, EM_CFG_JSON_CAP - o,
-                      "%s{\"name\":\"%s\",\"kwp\":%.2f,\"tilt\":%d,\"az\":%d,\"meter\":%d,\"ac\":%.2f}",
+                      "%s{\"name\":\"%s\",\"kwp\":%.2f,\"tilt\":%d,\"az\":%d,\"meter\":%d,\"ac\":%.2f",
                       i ? "," : "", p->name, p->kwp, p->tilt, p->azimuth, p->meter, p->ac_w / 1000.0);
+        /* mid = the measuring device itself ("id" of /api/meter); with
+         * meter -1: remembered, but missing from the device list. */
+        if (c.mkey[i]) o += snprintf(buf + o, EM_CFG_JSON_CAP - o, ",\"mid\":\"%08lx\"", (unsigned long)c.mkey[i]);
+        o += snprintf(buf + o, EM_CFG_JSON_CAP - o, "}");
     }
     snprintf(buf + o, EM_CFG_JSON_CAP - o, "]}");
     httpd_resp_set_type(req, "application/json");
@@ -802,6 +820,8 @@ static __attribute__((noinline)) esp_err_t em_cfg_route_post(httpd_req_t *req)
         int n = cJSON_GetArraySize(pl);
         if (n > EM_MAX_PLANES) snprintf(err, sizeof(err), "höchstens %d PV-Felder", EM_MAX_PLANES);
         else {
+            uint32_t known[EM_MAX_PLANES];
+            memcpy(known, c.mkey, sizeof(known));
             c.nplanes = (uint8_t)n;
             for (int i = 0; i < n; i++) {
                 const cJSON *p = cJSON_GetArrayItem(pl, i);
@@ -814,6 +834,17 @@ static __attribute__((noinline)) esp_err_t em_cfg_route_post(httpd_req_t *req)
                 d->tilt    = (t >= -1 && t <= 1000) ? (int16_t)lroundf(t) : -1;
                 d->azimuth = (a >= -1 && a <= 1000) ? (int16_t)lroundf(a) : -1;
                 d->meter   = (m >= -1 && m <= 127) ? (int8_t)lroundf(m) : -2;
+                /* mid names the device itself and wins over its place, which
+                 * may have changed since the page was loaded. */
+                const cJSON *jm = cJSON_GetObjectItem(p, "mid");
+                c.mkey[i] = cJSON_IsString(jm) ? (uint32_t)strtoul(jm->valuestring, NULL, 16) : 0;
+                if (c.mkey[i]) {
+                    d->meter = (int8_t)em_cfg_dev_find(c.mkey[i]);
+                    bool mine = false;
+                    for (int k = 0; k < EM_MAX_PLANES; k++) mine |= known[k] == c.mkey[i];
+                    if (d->meter < 0 && !mine)
+                        snprintf(err, sizeof(err), "Messgerät nicht mehr in der Geräteliste – Seite neu laden");
+                }
                 float ac   = jnum(p, "ac", 0.0f);          /* kW, missing = no limit */
                 d->ac_w    = (ac >= 0.0f && ac <= 65.0f) ? (uint16_t)lroundf(ac * 1000.0f) : 65535;
             }
@@ -916,6 +947,8 @@ static int em_prices(char *b)
     o = jcat(b, EM_JSON_CAP, o, ",\"mix\":{\"t0\":%lld,\"step\":%d,\"fetched\":%lld,", (long long)mx.ren.t0, EM_SLOT_S, (long long)mx.fetched);
     o = em_str(b, o, "err", mx.err);
     o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_str(b, o, "src", mx.src);
+    o = jcat(b, EM_JSON_CAP, o, ",");
     o = em_arr(b, o, "ren", &mx.ren, 1);      o = jcat(b, EM_JSON_CAP, o, ",");
     o = em_arr(b, o, "solar", &mx.solar, 1);  o = jcat(b, EM_JSON_CAP, o, ",");
     o = em_arr(b, o, "wind_on", &mx.wind_on, 1); o = jcat(b, EM_JSON_CAP, o, ",");
@@ -936,11 +969,12 @@ static int em_prices(char *b)
 
     /* Is each source reachable: last attempt, last success, next attempt. */
     static const char *const SRC_NAME[PF_SRC_N] = { "Tibber", "Energy-Charts Preise", "Energy-Charts Strommix",
-                                                     "Energy-Charts Erzeugung", "EPEX Predictor (Prognose)" };
+                                                     "Energy-Charts Erzeugung", "EPEX Predictor (Prognose)",
+                                                     "SMARD Strommix (Ersatz)" };
     static const char *const SRC_HOST[PF_SRC_N] = { "api.tibber.com", "api.energy-charts.info",
                                                      "api.energy-charts.info", "api.energy-charts.info",
-                                                     "epexpredictor.batzill.com" };
-    _Static_assert(PF_SRC_N == 5, "a name and a host for every price source");
+                                                     "epexpredictor.batzill.com", "www.smard.de" };
+    _Static_assert(PF_SRC_N == 6, "a name and a host for every price source");
     static EXT_RAM_BSS_ATTR pf_src_t src[PF_SRC_N];
     static EXT_RAM_BSS_ATTR pv_fc_t pv;
     int64_t now = time(NULL);
@@ -957,9 +991,15 @@ static int em_prices(char *b)
         o = jcat(b, EM_JSON_CAP, o, "}");
     }
     /* Open-Meteo (weather for the PV forecast) keeps only its last success. */
-    o = jcat(b, EM_JSON_CAP, o, ",{\"name\":\"Open-Meteo Wetter\",\"host\":\"api.open-meteo.com\",\"used\":1,"
+    o = jcat(b, EM_JSON_CAP, o, ",{\"name\":\"Open-Meteo Wetter\",\"host\":\"api.open-meteo.com\",\"used\":1,\"tomorrow\":1,"
              "\"last_ok\":%lld,\"fails\":%d,", (long long)pv.fetched, pv.err[0] ? 1 : 0);
     o = em_str(b, o, "err", pv.err);
+    static EXT_RAM_BSS_ATTR pv_dwd_t dw;
+    pv_forecast_get_dwd(&dw);
+    o = jcat(b, EM_JSON_CAP, o, "},{\"name\":\"DWD MOSMIX Wetter (Vergleich)\",\"host\":\"api.brightsky.dev\",\"used\":%d,"
+             "\"tomorrow\":1,\"last_ok\":%lld,\"next\":%lld,\"fails\":%d,", dw.n ? 1 : 0, (long long)dw.fetched,
+             (long long)dw.next, dw.err[0] ? 1 : 0);
+    o = em_str(b, o, "err", dw.err);
     return jcat(b, EM_JSON_CAP, o, "}]}");
 }
 
@@ -972,7 +1012,23 @@ static int em_forecast(char *b)
     o = jcat(b, EM_JSON_CAP, o, ",\"t0\":%lld,\"step\":%d,\"meas_t0\":%lld,",
              (long long)pv.total_kw.t0, EM_SLOT_S, (long long)pv.meas_t0);
     o = em_arr(b, o, "total", &pv.total_kw, 3);
+    /* The DWD's forecast for the same planes, same grid (pv_forecast.h). */
+    static EXT_RAM_BSS_ATTR pv_dwd_t dw;
+    pv_forecast_get_dwd(&dw);
+    o = jcat(b, EM_JSON_CAP, o, ",\"dwd\":{\"fetched\":%lld,\"t0\":%lld,", (long long)dw.fetched, (long long)dw.total_kw.t0);
+    o = em_str(b, o, "station", dw.station); o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_num(b, o, "dist_km", dw.dist_km, 1); o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_str(b, o, "err", dw.err); o = jcat(b, EM_JSON_CAP, o, ",");
+    o = em_arr(b, o, "total", &dw.total_kw, 2);
     o = jcat(b, EM_JSON_CAP, o, ",\"planes\":[");
+    for (int i = 0; i < dw.n; i++) {
+        o = jcat(b, EM_JSON_CAP, o, "%s{", i ? "," : "");
+        o = em_num(b, o, "kwh_today", dw.kwh_today[i], 2);       o = jcat(b, EM_JSON_CAP, o, ",");
+        o = em_num(b, o, "kwh_tomorrow", dw.kwh_tomorrow[i], 2); o = jcat(b, EM_JSON_CAP, o, ",");
+        o = em_arr(b, o, "kw", &dw.kw[i], 2);
+        o = jcat(b, EM_JSON_CAP, o, "}");
+    }
+    o = jcat(b, EM_JSON_CAP, o, "]},\"planes\":[");
     for (int i = 0; i < pv.n; i++) {
         const pv_plane_fc_t *p = &pv.p[i];
         o = jcat(b, EM_JSON_CAP, o, "%s{", i ? "," : "");
@@ -1444,8 +1500,11 @@ static int em_plan_json(char *b)
             o = jcat(b, EM_JSON_CAP, o, "%s%u", i ? "," : "", k >= 0 && k < bn ? bc[k] : 0);
         }
     }
-    o = jcat(b, EM_JSON_CAP, o, "],\"fc_from\":%lld,\"steps\":%lu,\"cut\":%d,",
-             (long long)st.fc_from, (unsigned long)st.plan_steps, st.plan_cut ? 1 : 0);
+    o = jcat(b, EM_JSON_CAP, o, "],\"fc_from\":%lld,\"steps\":%lu,\"cut\":%d,"
+             "\"plan_ms\":%lu,\"tls_ms\":%lu,\"tls_max\":%lu,\"idle_gap\":%lu,",
+             (long long)st.fc_from, (unsigned long)st.plan_steps, st.plan_cut ? 1 : 0,
+             (unsigned long)st.plan_ms, (unsigned long)https_open_ms(false), (unsigned long)https_open_ms(true),
+             (unsigned long)s_idle_gap_ms);
     o = jcat(b, EM_JSON_CAP, o, "\"byd_grid\":{\"on\":%d,\"now\":%d,\"ours\":%d,\"from\":%lld,\"to\":%lld,",
              st.byd_grid_on ? 1 : 0, st.byd_chg_now ? 1 : 0, st.byd_chg_ours ? 1 : 0,
              (long long)st.byd_chg_from, (long long)st.byd_chg_to);
@@ -2249,6 +2308,7 @@ static esp_err_t gw_test_handler(httpd_req_t *req)
 
 void deye_web_register(httpd_handle_t server)
 {
+    esp_register_freertos_idle_hook_for_cpu(idle0_hook, 0);
     httpd_uri_t page  = { .uri = "/deye",       .method = HTTP_GET, .handler = page_handler };
     httpd_uri_t rd    = { .uri = "/deye/read",  .method = HTTP_GET, .handler = read_handler };
     httpd_uri_t wr    = { .uri = "/deye/write", .method = HTTP_GET, .handler = write_handler };

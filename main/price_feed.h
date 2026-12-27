@@ -49,6 +49,10 @@ typedef struct {
      * GW. Fetched separately from the shares above, one type per request. */
     em_series_t wind_on_gw, wind_off_gw, solar_gw;
     int64_t     gen_fetched;
+    /* Where shares and generation came from last: "energy-charts", or
+     * "smard" while Energy-Charts is down (the shares are then computed:
+     * sun + wind over the load forecast, without biomass and hydro). */
+    char        src[16];
 } grid_mix_t;
 
 /* Called every ~10 s from the energy manager task with the wall clock (unix
@@ -72,7 +76,7 @@ void price_feed_get_mix(grid_mix_t *out);
 uint32_t price_feed_rev(void);
 
 /* State of each source, for the web page ("is it reachable?"). */
-enum { PF_SRC_TIBBER, PF_SRC_EC_PRICE, PF_SRC_MIX, PF_SRC_GEN, PF_SRC_EPEX, PF_SRC_N };
+enum { PF_SRC_TIBBER, PF_SRC_EC_PRICE, PF_SRC_MIX, PF_SRC_GEN, PF_SRC_EPEX, PF_SRC_SMARD, PF_SRC_N };
 typedef struct {
     bool    used;       /* false: not asked at all (no token, not needed as fallback) */
     int64_t last_try;   /* last attempt, 0 = never                                   */

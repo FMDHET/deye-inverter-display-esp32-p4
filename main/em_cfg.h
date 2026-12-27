@@ -22,6 +22,7 @@
 #define EM_METER_NONE     (-1)     /* not measured on its own            */
 #define EM_METER_DEYE     99       /* the Deye's own PV strings          */
                                    /* 0..7: index of a Modbus-TCP device */
+#define EM_MAX_DEVS       8        /* = MB_MAX_DEVICES (settings_web.c)  */
 
 #define EM_PLANE_AC_MAX_W 60000
 
@@ -120,6 +121,20 @@ typedef struct {
     uint8_t    rsv_on;                  /* 1 = the reserve is wanted            */
     uint8_t    rsv_soc;                 /* at least this SoC at the deadline, % */
     uint8_t    _rsv4[2];
+
+    /* ---- the device each plane is measured by ---- appended; v7 tells a
+     * record from before. plane[].meter is only the device's PLACE in the
+     * Modbus-TCP list and follows it (em_cfg_devs_changed). */
+    uint32_t   mkey[EM_MAX_PLANES];     /* mb_dev_id() of the device; 0 = none (or
+                                         * not known yet). With meter == NONE: the
+                                         * device is missing from the list.      */
+    int8_t     mtag[EM_MAX_PLANES];     /* names the MEASUREMENT for pv_forecast: stays
+                                         * while the device stays, wherever it is in
+                                         * the list; another device gets another tag.
+                                         * Starts as the index, so factors learnt
+                                         * before this field existed stay valid.  */
+    uint8_t    v7;                      /* 1 = the two fields above were written */
+    uint8_t    _rsv5;
 } em_cfg_t;
 
 #define EM_THR_DEYE 0
@@ -156,6 +171,8 @@ static inline float em_cfg_deye_wear_ct(const em_cfg_t *c)
 #define EM_CFG_SIZE_V4  344
 /* ... and before the one-time reserve. */
 #define EM_CFG_SIZE_V5  356
+/* ... and before the planes remembered their device (up to build 455). */
+#define EM_CFG_SIZE_V6  364
 
 /* The one-time reserve: its target, and how far ahead its deadline may lie
  * (the longest horizon the planner ever has: six days of quarter hours). */
@@ -203,35 +220,33 @@ esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t 
 
 bool      em_cfg_has_token(void);
 
-/* A PV plane names its meter by POSITION in the Modbus-TCP device list. When
- * device `removed` is deleted, the devices behind it move up by one -- so every
- * reference has to move with them, in the same step: a plane on the deleted
- * device becomes EM_METER_NONE, a plane on a later one follows its device.
- * Without this "Netz, Ost, West" minus "Netz" left the plane Ost pointing at
- * West, and the calibration learnt on the wrong inverter without noticing
- * (same index, valid data). The changed index is also what makes pv_forecast
- * start that plane's factor over (plane_sig covers the meter).
- * Pure: returns how many planes changed. */
-static inline int em_planes_dev_removed(em_plane_t *pl, int nplanes, int removed)
-{
-    int n = 0;
-    if (removed < 0) return 0;
-    for (int i = 0; i < nplanes && i < EM_MAX_PLANES; i++) {
-        int m = pl[i].meter;
-        if (m < 0 || m == EM_METER_DEYE) continue;      /* none / the Deye itself */
-        if (m == removed)     { pl[i].meter = EM_METER_NONE; n++; }
-        else if (m > removed) { pl[i].meter = (int8_t)(m - 1); n++; }
-    }
-    return n;
-}
+/* A PV plane remembers its measuring DEVICE (mkey = mb_dev_id(): IP, port and
+ * unit). The place in the Modbus-TCP list (plane.meter) is what the readers
+ * use; it is looked up again whenever the list changes. Without that, a list
+ * in another order left "Ost" measured by the grid meter, and the calibration
+ * learnt on the wrong device without noticing (same index, valid data).
+ *
+ * What the planes and the known list were, to go back should saving the
+ * device list fail afterwards. */
+typedef struct {
+    int8_t   meter[EM_MAX_PLANES];
+    uint32_t mkey[EM_MAX_PLANES];
+    uint32_t dev[EM_MAX_DEVS];
+    int      ndev;
+} em_meters_t;
 
-/* The same on the stored settings. Call BEFORE the device list is saved.
- * Returns the number of planes changed (0 = nothing to do, nothing written),
- * -1 when the write failed (nothing changed). `old`, if not NULL, receives
- * every plane's meter as it was, for em_cfg_restore_meters() should saving
- * the device list fail afterwards. */
-int       em_cfg_dev_removed(int removed, int8_t old[EM_MAX_PLANES]);
-esp_err_t em_cfg_restore_meters(const int8_t old[EM_MAX_PLANES]);
+/* The device list is (about to be) key[0..n-1]. `edited` = the entry whose
+ * address was edited in place, its planes follow it; -1 = none. Call BEFORE
+ * the list is saved, and once at start after em_cfg_init(). A plane whose
+ * device is gone gets EM_METER_NONE but keeps the key: when the device comes
+ * back, so does the measurement, with its factor. Returns how many planes lost
+ * their device by this change, -1 when the write failed (nothing changed).
+ * Writes only when something changed. `old` may be NULL. */
+int       em_cfg_devs_changed(const uint32_t *key, int n, int edited, em_meters_t *old);
+esp_err_t em_cfg_devs_restore(const em_meters_t *old);
+
+/* Place of a device in the list as last announced, -1 = not in it. */
+int       em_cfg_dev_find(uint32_t key);
 
 /* ---- the one-time reserve ---- */
 

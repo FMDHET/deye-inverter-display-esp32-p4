@@ -157,6 +157,16 @@ void app_main(void)
         if (!deye_ctrl_started()) ota_note_start_failure("deye_ctrl");
         eff_sweep_init();    /* efficiency sweep, idle until started from /deye */
         em_cfg_init();       /* energy manager settings (Energie tab)          */
+        {   /* the PV planes find their measuring devices in the list (em_cfg.h) */
+            mb_dev_cfg_t *d = calloc(MB_MAX_DEVICES, sizeof(*d));
+            uint32_t id[MB_MAX_DEVICES];
+            if (d) {
+                int n = modbus_tcp_get_devices(d, MB_MAX_DEVICES);
+                mb_dev_ids(d, n, id);
+                em_cfg_devs_changed(id, n, -1, NULL);
+                free(d);
+            }
+        }
         em_mgr_start();      /* energy manager task: feeds, plan, actions      */
         if (!em_mgr_started(0)) ota_note_start_failure("energy_mgr");
         /* Modbus-TCP <-> RTU bridge: serve the RS485 buses (i.e. the Deye's

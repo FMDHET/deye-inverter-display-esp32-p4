@@ -19,6 +19,15 @@
  *                        Energy-Charts: exchange * 1.19 + the learned offset.
  *                        epexpredictor.batzill.com, free on fair use, data
  *                        CC BY 4.0 (Energy-Charts, ENTSO-E, Open-Meteo).
+ *   ENTSO-E              with the operator's key (em_cfg entsoe_token) only.
+ *                        Exchange price of the day-ahead auction per quarter
+ *                        hour -- asked BEFORE Energy-Charts, which then only
+ *                        stands in while ENTSO-E fails. And the forecasts of
+ *                        sun, wind and load per quarter hour, today and
+ *                        tomorrow -- then the grid mix comes from there
+ *                        (shares computed: sun + wind over the load, without
+ *                        biomass and hydro, as for SMARD) and Energy-Charts'
+ *                        mix and SMARD only stand in. No price forecast.
  *
  * Every series is aligned to local midnight of today (em_types.h). No task of
  * its own: the energy manager task calls price_feed_tick(), which does the
@@ -31,7 +40,7 @@
 typedef struct {
     em_series_t total;      /* ct/kWh end price, NAN unknown          */
     em_series_t energy;     /* ct/kWh exchange part, NAN unknown      */
-    char        src[16];    /* "tibber", "energy-charts", "epex" or "" */
+    char        src[16];    /* "tibber", "entsoe", "energy-charts", "epex" or "" */
     int64_t     fetched;    /* unix time of the last good fetch, 0    */
     bool        tomorrow;   /* prices for tomorrow are in             */
     char        err[80];    /* last error, German, "" = none          */
@@ -50,8 +59,9 @@ typedef struct {
     em_series_t wind_on_gw, wind_off_gw, solar_gw;
     int64_t     gen_fetched;
     /* Where shares and generation came from last: "energy-charts", or
-     * "smard" while Energy-Charts is down (the shares are then computed:
-     * sun + wind over the load forecast, without biomass and hydro). */
+     * "entsoe" (with a key) or "smard" while Energy-Charts is down (the
+     * shares are then computed: sun + wind over the load forecast, without
+     * biomass and hydro). */
     char        src[16];
 } grid_mix_t;
 
@@ -76,7 +86,8 @@ void price_feed_get_mix(grid_mix_t *out);
 uint32_t price_feed_rev(void);
 
 /* State of each source, for the web page ("is it reachable?"). */
-enum { PF_SRC_TIBBER, PF_SRC_EC_PRICE, PF_SRC_MIX, PF_SRC_GEN, PF_SRC_EPEX, PF_SRC_SMARD, PF_SRC_N };
+enum { PF_SRC_TIBBER, PF_SRC_EC_PRICE, PF_SRC_MIX, PF_SRC_GEN, PF_SRC_EPEX, PF_SRC_SMARD,
+       PF_SRC_EN_PRICE, PF_SRC_EN_MIX, PF_SRC_N };
 typedef struct {
     bool    used;       /* false: not asked at all (no token, not needed as fallback) */
     int64_t last_try;   /* last attempt, 0 = never                                   */
@@ -85,7 +96,7 @@ typedef struct {
     uint8_t fails;      /* attempts in a row that failed                              */
     bool    r429;       /* the last failure was "too many requests"                   */
     bool    tomorrow;   /* the last good answer covered tomorrow                      */
-    uint8_t stage;      /* generation: requests of the current round done (0..6)     */
+    uint8_t stage;      /* generation, ENTSO-E mix: requests of the current round done */
     char    err[80];    /* last error, German, "" = none                              */
 } pf_src_t;
 void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N]);

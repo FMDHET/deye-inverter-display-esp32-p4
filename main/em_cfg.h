@@ -17,6 +17,7 @@
 #define EM_MAX_PLANES     6
 #define EM_CFG_VER        1
 #define EM_TOKEN_MAX      96       /* Tibber tokens are ~43 chars */
+#define EM_ENTSOE_MAX     40       /* ENTSO-E security tokens are UUIDs, 36 chars */
 
 /* Which measurement belongs to a plane, for calibrating its forecast. */
 #define EM_METER_NONE     (-1)     /* not measured on its own            */
@@ -135,6 +136,12 @@ typedef struct {
                                          * before this field existed stay valid.  */
     uint8_t    v7;                      /* 1 = the two fields above were written */
     uint8_t    _rsv5;
+
+    /* ---- ENTSO-E Transparency Platform (price_feed.h) ---- appended; a
+     * record from before reads "" = none. The "security token" of the
+     * operator's account there, a UUID. Like the Tibber token it never leaves
+     * the device except in the settings backup. */
+    char       entsoe_token[EM_ENTSOE_MAX];
 } em_cfg_t;
 
 #define EM_THR_DEYE 0
@@ -173,6 +180,8 @@ static inline float em_cfg_deye_wear_ct(const em_cfg_t *c)
 #define EM_CFG_SIZE_V5  356
 /* ... and before the planes remembered their device (up to build 455). */
 #define EM_CFG_SIZE_V6  364
+/* ... and before the ENTSO-E key (builds 457-459). */
+#define EM_CFG_SIZE_V7  396
 
 /* The one-time reserve: its target, and how far ahead its deadline may lie
  * (the longest horizon the planner ever has: six days of quarter hours). */
@@ -218,7 +227,12 @@ esp_err_t em_cfg_set_token(const char *tok, char *err, size_t errlen);
  * em_cfg_set_token() left the settings saved when the token was refused. */
 esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t errlen);
 
+/* The same with the ENTSO-E key as a third part of the one save: entsoe NULL =
+ * keep the stored key, "" = delete it. em_cfg_set_all() keeps it. */
+esp_err_t em_cfg_set_all2(const em_cfg_t *in, const char *tok, const char *entsoe, char *err, size_t errlen);
+
 bool      em_cfg_has_token(void);
+bool      em_cfg_has_entsoe(void);
 
 /* A PV plane remembers its measuring DEVICE (mkey = mb_dev_id(): IP, port and
  * unit). The place in the Modbus-TCP list (plane.meter) is what the readers

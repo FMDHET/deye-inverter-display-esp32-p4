@@ -19,6 +19,9 @@ typedef struct {
     const char *auth_bearer;   /* NULL = no Authorization header           */
     const char *post_json;     /* NULL = GET, else POST with this JSON body */
     int         timeout_ms;    /* 0 = 15000                                 */
+    const char *accept;        /* NULL = "application/json". ENTSO-E answers
+                                * that with another format altogether, not
+                                * with its XML: it asks for application/xml */
 } https_req_t;
 
 /* Fetch into buf (NUL-terminated). Returns ESP_OK only for HTTP 200 with a

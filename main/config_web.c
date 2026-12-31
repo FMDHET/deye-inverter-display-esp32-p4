@@ -49,7 +49,7 @@ static size_t fix_mb_devices(uint8_t *raw, size_t len, size_t cap)
 static size_t fix_em_cfg(uint8_t *raw, size_t len, size_t cap)
 {
     if ((len == EM_CFG_SIZE_V1 || len == EM_CFG_SIZE_V2 || len == EM_CFG_SIZE_V3 ||
-         len == EM_CFG_SIZE_V4 || len == EM_CFG_SIZE_V5 || len == EM_CFG_SIZE_V6) && len < sizeof(em_cfg_t) && sizeof(em_cfg_t) <= cap) {
+         len == EM_CFG_SIZE_V4 || len == EM_CFG_SIZE_V5 || len == EM_CFG_SIZE_V6 || len == EM_CFG_SIZE_V7) && len < sizeof(em_cfg_t) && sizeof(em_cfg_t) <= cap) {
         memset(raw + len, 0, sizeof(em_cfg_t) - len);
         return sizeof(em_cfg_t);
     }

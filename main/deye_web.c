@@ -666,10 +666,11 @@ static EXT_RAM_BSS_ATTR char s_em_cfg_json[EM_CFG_JSON_CAP];
 static EXT_RAM_BSS_ATTR em_cfg_t s_em_post_cfg;
 
 /* ---------------- energy manager settings (Energie tab) ----------------
- * GET  /api/em/cfg -> everything but the Tibber token, which only reports
- *                     whether it is set ("tok":1).
- * POST /api/em/cfg    JSON body, same field names; "token" is optional:
- *                     absent = keep, "" = delete, else store. */
+ * GET  /api/em/cfg -> everything but the Tibber token and the ENTSO-E key,
+ *                     which only report whether they are set ("tok":1,
+ *                     "en":1).
+ * POST /api/em/cfg    JSON body, same field names; "token" and "entsoe" are
+ *                     optional: absent = keep, "" = delete, else store. */
 static esp_err_t em_cfg_route_get(httpd_req_t *req)
 {
     em_cfg_t c;
@@ -687,7 +688,7 @@ static esp_err_t em_cfg_route_get(httpd_req_t *req)
         "\"rsv_on\":%u,\"rsv_soc\":%u,\"rsv_until\":%lu,"
         "\"thr\":{\"deye\":{\"on\":%u,\"ct\":%.2f,\"w\":%u,\"soc\":%u},\"byd\":{\"on\":%u,\"ct\":%.2f,\"w\":%u,\"soc\":%u}},"
         "\"inv_deye\":%.0f,\"cyc_deye\":%u,\"inv_byd\":%.0f,\"cyc_byd\":%u,\"wear_deye\":%s,\"wear_byd\":%s,"
-        "\"tok\":%d,\"max\":%d,\"planes\":[",
+        "\"tok\":%d,\"en\":%d,\"max\":%d,\"planes\":[",
         c.lat, c.lon, c.deye_kwh, c.byd_kwh, c.byd_reserve_pct, c.byd_max_soc ? c.byd_max_soc : 100,
         c.charge_kw, c.min_spread_ct, c.cycle_cost_ct, c.soc_min_pct, c.soc_max_pct,
         c.mode, c.byd_ctrl, c.feedin_ct, c.byd_eff_pct, c.feedin_neg0, c.win_hours, c.byd_plan,
@@ -695,7 +696,7 @@ static esp_err_t em_cfg_route_get(httpd_req_t *req)
         c.rsv_on, c.rsv_soc, (unsigned long)c.rsv_until,
         c.thr_on[0], c.thr_ct[0], c.thr_w[0], c.thr_soc[0], c.thr_on[1], c.thr_ct[1], c.thr_w[1], c.thr_soc[1],
         c.inv_eur[0], c.cycles[0], c.inv_eur[1], c.cycles[1], wd, wb,
-        c.tibber_token[0] ? 1 : 0, EM_MAX_PLANES);
+        c.tibber_token[0] ? 1 : 0, c.entsoe_token[0] ? 1 : 0, EM_MAX_PLANES);
     for (int i = 0; i < c.nplanes && o < (int)EM_CFG_JSON_CAP - 160; i++) {
         const em_plane_t *p = &c.plane[i];
         o += snprintf(buf + o, EM_CFG_JSON_CAP - o,
@@ -854,7 +855,9 @@ static __attribute__((noinline)) esp_err_t em_cfg_route_post(httpd_req_t *req)
      * stored and taken over together -- the settings used to be in force
      * already when the token check refused the request afterwards. */
     const cJSON *tok = cJSON_GetObjectItem(root, "token");
-    if (!err[0]) em_cfg_set_all(&c, cJSON_IsString(tok) ? tok->valuestring : NULL, err, sizeof(err));
+    const cJSON *ent = cJSON_GetObjectItem(root, "entsoe");     /* the ENTSO-E key, same rules */
+    if (!err[0]) em_cfg_set_all2(&c, cJSON_IsString(tok) ? tok->valuestring : NULL,
+                                 cJSON_IsString(ent) ? ent->valuestring : NULL, err, sizeof(err));
     cJSON_Delete(root);
 
     if (err[0]) {
@@ -970,11 +973,13 @@ static int em_prices(char *b)
     /* Is each source reachable: last attempt, last success, next attempt. */
     static const char *const SRC_NAME[PF_SRC_N] = { "Tibber", "Energy-Charts Preise", "Energy-Charts Strommix",
                                                      "Energy-Charts Erzeugung", "EPEX Predictor (Prognose)",
-                                                     "SMARD Strommix (Ersatz)" };
+                                                     "SMARD Strommix (Ersatz)", "ENTSO-E Preise",
+                                                     "ENTSO-E Wind, Sonne, Last" };
     static const char *const SRC_HOST[PF_SRC_N] = { "api.tibber.com", "api.energy-charts.info",
                                                      "api.energy-charts.info", "api.energy-charts.info",
-                                                     "epexpredictor.batzill.com", "www.smard.de" };
-    _Static_assert(PF_SRC_N == 6, "a name and a host for every price source");
+                                                     "epexpredictor.batzill.com", "www.smard.de",
+                                                     "web-api.tp.entsoe.eu", "web-api.tp.entsoe.eu" };
+    _Static_assert(PF_SRC_N == 8, "a name and a host for every price source");
     static EXT_RAM_BSS_ATTR pf_src_t src[PF_SRC_N];
     static EXT_RAM_BSS_ATTR pv_fc_t pv;
     int64_t now = time(NULL);

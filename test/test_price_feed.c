@@ -27,7 +27,7 @@ typedef struct {
 } fresp_t;
 static fresp_t f_q[16];
 static int     f_qn, f_qi, f_calls;
-static char    f_url[256], f_auth[128], f_post[512];
+static char    f_url[256], f_auth[128], f_post[512], f_accept[32];
 
 static void f_push(int status, const char *body)
 {
@@ -42,6 +42,7 @@ esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, i
     snprintf(f_url, sizeof(f_url), "%s", rq->url);
     snprintf(f_auth, sizeof(f_auth), "%s", rq->auth_bearer ? rq->auth_bearer : "");
     snprintf(f_post, sizeof(f_post), "%s", rq->post_json ? rq->post_json : "");
+    snprintf(f_accept, sizeof(f_accept), "%s", rq->accept ? rq->accept : "");
     *len = 0; *status = 0; buf[0] = '\0';
     if (f_qi >= f_qn) return ESP_FAIL;
     fresp_t r = f_q[f_qi++];
@@ -147,6 +148,65 @@ static char *mix_body(char *o, size_t cap, int64_t t0, int n)
 }
 
 static char b1[64 * 1024], b2[64 * 1024], b3[64 * 1024];
+
+/* ---- ENTSO-E: XML as the Transparency Platform writes it ---- */
+static size_t en_head(char *o, size_t cap)
+{
+    return snprintf(o, cap, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                    "<Publication_MarketDocument xmlns=\"urn:iec62325.351:tc57wg16:451-3:publicationdocument:7:3\">\n"
+                    "  <mRID>abc</mRID>\n  <period.timeInterval>\n    <start>2026-10-20T22:00Z</start>\n"
+                    "    <end>2026-10-22T22:00Z</end>\n  </period.timeInterval>\n");
+}
+
+static void en_utc(int64_t t, char *out, size_t cap)
+{
+    time_t tt = (time_t)t;
+    struct tm tm;
+    gmtime_r(&tt, &tm);
+    strftime(out, cap, "%Y-%m-%dT%H:%MZ", &tm);
+}
+
+/* One <TimeSeries> with one <Period> of n positions from t, `res` seconds
+ * each; value base + i * step. skip > 0: every skip-th point (from the 2nd)
+ * is left out, as curve type A03 does with a repeated value. `hdr` goes into
+ * the series' head, `tag` names the value. */
+static size_t en_series(char *o, size_t cap, const char *hdr, const char *tag, int64_t t, int n, int res,
+                        double base, double step, int skip)
+{
+    char a[24], b[24];
+    en_utc(t, a, sizeof(a));
+    en_utc(t + (int64_t)n * res, b, sizeof(b));
+    size_t p = snprintf(o, cap, "  <TimeSeries>\n    <mRID>1</mRID>\n%s    <curveType>A03</curveType>\n"
+                        "    <Period>\n      <timeInterval>\n        <start>%s</start>\n        <end>%s</end>\n"
+                        "      </timeInterval>\n      <resolution>%s</resolution>\n",
+                        hdr, a, b, res == 900 ? "PT15M" : "PT60M");
+    for (int i = 0; i < n; i++) {
+        if (skip && i && i % skip == 0) continue;
+        p += snprintf(o + p, cap - p, "      <Point>\n        <position>%d</position>\n        <%s>%.2f</%s>\n"
+                      "      </Point>\n", i + 1, tag, base + i * step, tag);
+    }
+    p += snprintf(o + p, cap - p, "    </Period>\n  </TimeSeries>\n");
+    return p;
+}
+
+#define EN_PX_HDR "    <auction.type>A01</auction.type>\n    <businessType>A62</businessType>\n" \
+                  "    <in_Domain.mRID codingScheme=\"A01\">10Y1001A1001A82H</in_Domain.mRID>\n" \
+                  "    <contract_MarketAgreement.type>A01</contract_MarketAgreement.type>\n" \
+                  "    <currency_Unit.name>EUR</currency_Unit.name>\n" \
+                  "    <classificationSequence_AttributeInstanceComponent.position>1" \
+                  "</classificationSequence_AttributeInstanceComponent.position>\n"
+#define EN_END    "</Publication_MarketDocument>\n"
+#define EN_NODATA "<?xml version=\"1.0\" encoding=\"utf-8\"?><Acknowledgement_MarketDocument><Reason><code>999</code>" \
+                  "<text>No matching data found for Data item ENERGY_PRICES</text></Reason></Acknowledgement_MarketDocument>"
+#define EN_KEY    "3f2a8c1e-0000-4b1d-9c7e-5a6b7c8d9e0f"
+
+static void en_cfg(void) { snprintf(f_cfg.entsoe_token, sizeof(f_cfg.entsoe_token), EN_KEY); }
+/* ... for the price tests: wind, sun and load are in, that job stays quiet */
+static void en_cfg_px(int64_t t0, int64_t now)
+{
+    en_cfg();
+    s_enm.day = t0; s_enm.tomorrow = true; s_enm.last_try = s_enm.last_ok = now;
+}
 static price_set_t ps;
 static grid_mix_t  gm;
 
@@ -162,6 +222,9 @@ static void reset(bool token)
     memset(&s_ec, 0, sizeof(s_ec));
     memset(&s_mixj, 0, sizeof(s_mixj));
     memset(&s_smj, 0, sizeof(s_smj));
+    memset(&s_enp, 0, sizeof(s_enp));
+    memset(&s_enm, 0, sizeof(s_enm));
+    s_enm_stage = 0;
     s_sm_stage = 0; s_sm_weeks = 0; s_sm_ok = 0;
     s_offset         = PF_OFFSET_DEF;
     s_offset_learned = false;
@@ -372,7 +435,7 @@ static void test_energy_charts(void)
     price_feed_tick(lt(2026, 10, 21, 14, 0));
     CHECK_I(f_calls, 1);
     CHECK(url_has("api.energy-charts.info/price?bzn=DE-LU&start=2026-10-21&end=2026-10-22"));
-    CHECK(f_auth[0] == '\0' && f_post[0] == '\0');
+    CHECK(f_auth[0] == '\0' && f_post[0] == '\0' && f_accept[0] == '\0');
     price_feed_get(&ps);
     CHECK(strcmp(ps.src, "energy-charts") == 0);
     CHECK(ps.err[0] == '\0');
@@ -1129,6 +1192,282 @@ static void test_smard_stands_in_for_energy_charts(void)
     CHECK(strstr(src[PF_SRC_SMARD].err, "SMARD") != NULL);
 }
 
+/* ENTSO-E prices: quarter hours, a left-out point repeats the one before,
+ * and with a key Energy-Charts is not asked. */
+static void test_entsoe_prices(void)
+{
+    reset(false);
+    en_cfg();
+    int64_t t0 = lt(2026, 10, 21, 0, 0), now = lt(2026, 10, 21, 14, 0);
+    size_t p = en_head(b1, sizeof(b1));
+    p += en_series(b1 + p, sizeof(b1) - p, EN_PX_HDR, "price.amount", t0, 96, 900, 100.0, 1.0, 5);
+    p += en_series(b1 + p, sizeof(b1) - p, EN_PX_HDR, "price.amount", t0 + 86400, 96, 900, 200.0, 1.0, 0);
+    snprintf(b1 + p, sizeof(b1) - p, EN_END);
+    f_push(200, b1);
+    price_feed_tick(now);
+    CHECK_I(f_calls, 1);
+    CHECK(url_has("https://web-api.tp.entsoe.eu/api?documentType=A44&in_Domain=10Y1001A1001A82H"
+                  "&out_Domain=10Y1001A1001A82H&periodStart=202610202200&periodEnd=202610222200"
+                  "&securityToken=" EN_KEY));
+    CHECK(strcmp(f_accept, "application/xml") == 0);     /* else ENTSO-E answers JSON */
+    CHECK(strncmp(f_url + 48, "securityToken", 13) != 0 && strstr(f_url, EN_KEY) - f_url > 48);   /* not in the log */
+    price_feed_get(&ps);
+    CHECK(strcmp(ps.src, "entsoe") == 0);
+    CHECK(ps.err[0] == '\0');
+    CHECK(ps.tomorrow);
+    CHECK_I(ps.total.n, 192);
+    CHECK_I(ps.known, 192);
+    CHECK_F(ps.energy.v[0], 10.0, 1e-3);                 /* 100 EUR/MWh = 10 ct/kWh */
+    CHECK_F(ps.total.v[0], 10.0 * 1.19 + 20.0, 1e-3);
+    CHECK_F(ps.energy.v[4], 10.4, 1e-3);
+    CHECK_F(ps.energy.v[5], 10.4, 1e-3);                 /* position 6 left out: as position 5 */
+    CHECK_F(ps.energy.v[6], 10.6, 1e-3);
+    CHECK_F(ps.energy.v[95], 10.4 + 9.0, 1e-3);          /* the last one left out too: until the period's end */
+    CHECK_F(ps.energy.v[96], 20.0, 1e-3);
+    CHECK_F(ps.energy.v[191], 29.5, 1e-3);
+
+    /* nothing more: neither Energy-Charts' prices nor ENTSO-E again */
+    int c = f_calls;
+    price_feed_tick(now + 20);
+    CHECK(!url_has("energy-charts.info/price") || f_calls == c);
+    pf_src_t src[PF_SRC_N];
+    price_feed_sources(now + 30, src);
+    CHECK(src[PF_SRC_EN_PRICE].used && src[PF_SRC_EN_PRICE].tomorrow);
+    CHECK_I(src[PF_SRC_EN_PRICE].fails, 0);
+    CHECK(!src[PF_SRC_EC_PRICE].used);
+}
+
+/* Several series for the same hours: the day-ahead auction only, quarter
+ * hours before hours, sequence 1 before 2. */
+static void test_entsoe_which_series(void)
+{
+    reset(false);
+    en_cfg();
+    int64_t t0 = lt(2026, 10, 21, 0, 0), now = lt(2026, 10, 21, 10, 0);
+    size_t p = en_head(b1, sizeof(b1));
+    p += en_series(b1 + p, sizeof(b1) - p, "    <contract_MarketAgreement.type>A01</contract_MarketAgreement.type>\n",
+                   "price.amount", t0, 24, 3600, 500.0, 0.0, 0);                       /* hourly, all 50 ct */
+    p += en_series(b1 + p, sizeof(b1) - p, "    <contract_MarketAgreement.type>A01</contract_MarketAgreement.type>\n"
+                   "    <classificationSequence_AttributeInstanceComponent.position>2"
+                   "</classificationSequence_AttributeInstanceComponent.position>\n",
+                   "price.amount", t0, 96, 900, 300.0, 0.0, 0);                        /* sequence 2: 30 ct */
+    p += en_series(b1 + p, sizeof(b1) - p, EN_PX_HDR, "price.amount", t0, 48, 900, 100.0, 0.0, 0);   /* the one: 10 ct, half a day */
+    p += en_series(b1 + p, sizeof(b1) - p, "    <contract_MarketAgreement.type>A07</contract_MarketAgreement.type>\n",
+                   "price.amount", t0, 96, 900, 900.0, 0.0, 0);                        /* intraday auction */
+    snprintf(b1 + p, sizeof(b1) - p, EN_END);
+    f_push(200, b1);
+    price_feed_tick(now);
+    price_feed_get(&ps);
+    CHECK_I(ps.total.n, 96);
+    CHECK(!ps.tomorrow);
+    CHECK_F(ps.energy.v[0], 10.0, 1e-3);
+    CHECK_F(ps.energy.v[47], 10.0, 1e-3);
+    CHECK_F(ps.energy.v[48], 30.0, 1e-3);                /* where sequence 1 ends: 2, not the hourly one */
+    CHECK_F(ps.energy.v[95], 30.0, 1e-3);
+
+    /* hourly only: each value covers its four quarter hours */
+    reset(false);
+    en_cfg();
+    p = en_head(b1, sizeof(b1));
+    p += en_series(b1 + p, sizeof(b1) - p, EN_PX_HDR, "price.amount", t0, 24, 3600, 100.0, 10.0, 0);
+    snprintf(b1 + p, sizeof(b1) - p, EN_END);
+    f_push(200, b1);
+    price_feed_tick(now);
+    price_feed_get(&ps);
+    CHECK_F(ps.energy.v[3], 10.0, 1e-3);
+    CHECK_F(ps.energy.v[4], 11.0, 1e-3);
+    CHECK_F(ps.energy.v[95], 33.0, 1e-3);
+}
+
+/* A wrong key, no data, a broken answer -- and Energy-Charts stepping in. */
+static void test_entsoe_errors(void)
+{
+    reset(false);
+    int64_t t0 = lt(2026, 10, 21, 0, 0), now = lt(2026, 10, 21, 10, 0);
+    en_cfg_px(t0, now);
+    f_push(401, "Unauthorized");
+    price_feed_tick(now);
+    CHECK(url_has("entsoe"));
+    price_feed_get(&ps);
+    CHECK(ps.err[0] == '\0');                            /* Energy-Charts has not failed (yet) */
+    pf_src_t src[PF_SRC_N];
+    price_feed_sources(now + 5, src);
+    CHECK(strcmp(src[PF_SRC_EN_PRICE].err, "ENTSO-E: Schl\xc3\xbcssel ung\xc3\xbcltig") == 0);
+    CHECK(strstr(src[PF_SRC_EN_PRICE].err, EN_KEY) == NULL);
+
+    /* Energy-Charts at the next tick */
+    f_push(200, ec_body(b2, sizeof(b2), t0, 96, 900));
+    price_feed_tick(now + 10);
+    CHECK(url_has("energy-charts.info/price"));
+    price_feed_get(&ps);
+    CHECK(strcmp(ps.src, "energy-charts") == 0);
+    CHECK_F(ps.energy.v[0], 10.0, 1e-3);
+    CHECK(ps.err[0] == '\0');
+
+    /* ENTSO-E back after its pause: it is asked again and takes over */
+    size_t p = en_head(b1, sizeof(b1));
+    p += en_series(b1 + p, sizeof(b1) - p, EN_PX_HDR, "price.amount", t0, 96, 900, 400.0, 0.0, 0);
+    snprintf(b1 + p, sizeof(b1) - p, EN_END);
+    f_push(200, b1);
+    int c = f_calls;
+    price_feed_tick(now + 200);
+    CHECK_I(f_calls, c);                                 /* 5 min after a failure */
+    price_feed_tick(now + 301);
+    CHECK(url_has("entsoe"));
+    price_feed_get(&ps);
+    CHECK(strcmp(ps.src, "entsoe") == 0);
+    CHECK_F(ps.energy.v[0], 40.0, 1e-3);
+
+    /* both down: the error over the prices is ENTSO-E's */
+    reset(false);
+    en_cfg_px(t0, now);
+    f_push(200, EN_NODATA);
+    price_feed_tick(now);
+    f_push(503, "");
+    price_feed_tick(now + 10);
+    price_feed_get(&ps);
+    CHECK(strcmp(ps.err, "ENTSO-E: keine Preise f\xc3\xbcr heute") == 0);
+
+    reset(false);
+    en_cfg_px(t0, now);
+    f_push(200, "<html>maintenance</html>");
+    price_feed_tick(now);
+    CHECK(strcmp(s_enp.err, "ENTSO-E: unerwartete Antwort") == 0);
+    reset(false);
+    en_cfg_px(t0, now);
+    f_push(200, "<TimeSeries><Period><timeInterval><start>2026-10-20T22:00Z</start><end>2026-10-21T22:00Z</end>"
+                "</timeInterval><resolution>PT15M</resolution><Point><position>97</position>"
+                "<price.amount>1</price.amount></Point></Period></TimeSeries>");
+    price_feed_tick(now);
+    CHECK(strcmp(s_enp.err, "ENTSO-E: unerwartete Antwort") == 0);
+}
+
+/* With Tibber: ENTSO-E is second in line, as Energy-Charts was -- asked from
+ * 13:00 while Tibber's tomorrow is late, and never over a Tibber price. */
+static void test_entsoe_after_tibber(void)
+{
+    reset(true);
+    int64_t t0 = lt(2026, 10, 21, 0, 0);
+    en_cfg_px(t0, lt(2026, 10, 21, 12, 50));
+    s_mixj = s_enm;
+    f_push(200, tibber_body(b2, sizeof(b2), t0, 96, 0, 0, 900, false));
+    price_feed_tick(lt(2026, 10, 21, 10, 0));
+    int c = f_calls;
+    price_feed_tick(lt(2026, 10, 21, 10, 1));
+    CHECK(!url_has("entsoe") || f_calls == c);           /* Tibber is fine: not needed */
+
+    f_push(200, b2);                                     /* 13:00: Tibber still without tomorrow */
+    price_feed_tick(lt(2026, 10, 21, 13, 0));
+    CHECK(url_has("tibber"));
+    size_t p = en_head(b1, sizeof(b1));
+    p += en_series(b1 + p, sizeof(b1) - p, EN_PX_HDR, "price.amount", t0, 192, 900, 100.0, 1.0, 0);
+    snprintf(b1 + p, sizeof(b1) - p, EN_END);
+    f_push(200, b1);
+    price_feed_tick(lt(2026, 10, 21, 13, 1));
+    CHECK(url_has("entsoe"));
+    price_feed_get(&ps);
+    CHECK(strcmp(ps.src, "tibber") == 0);
+    CHECK_I(ps.total.n, 192);
+    CHECK_F(ps.total.v[1], 25.1, 1e-3);                  /* Tibber's */
+    CHECK_F(ps.energy.v[100], 20.0, 1e-3);               /* ENTSO-E's tomorrow */
+    c = f_calls;
+    price_feed_tick(lt(2026, 10, 21, 13, 2));
+    CHECK(!url_has("energy-charts.info/price"));
+}
+
+/* Wind, sun and load from ENTSO-E: three requests, the shares computed,
+ * Energy-Charts' mix not asked. */
+static void test_entsoe_mix(void)
+{
+    static char g0[80 * 1024], g1[32 * 1024], g2[32 * 1024];
+    reset(false);
+    en_cfg();
+    int64_t t0 = lt(2026, 10, 21, 0, 0), now = lt(2026, 10, 21, 14, 0);
+    s_enp.day = t0; s_enp.tomorrow = true; s_enp.last_try = s_enp.last_ok = now;   /* prices are in */
+#define PSR(t) "    <MktPSRType>\n      <psrType>" t "</psrType>\n    </MktPSRType>\n"
+    size_t p = en_head(g0, sizeof(g0));
+    p += en_series(g0 + p, sizeof(g0) - p, PSR("B16"), "quantity", t0, 192, 900, 4000.0, 0.0, 0);   /* sun 4 GW */
+    p += en_series(g0 + p, sizeof(g0) - p, PSR("B19"), "quantity", t0, 192, 900, 10000.0, 0.0, 0);  /* wind on land */
+    p += en_series(g0 + p, sizeof(g0) - p, PSR("B18"), "quantity", t0, 192, 900, 2000.0, 0.0, 0);   /* wind at sea */
+    p += en_series(g0 + p, sizeof(g0) - p, PSR("B01"), "quantity", t0, 192, 900, 7000.0, 0.0, 0);   /* something else */
+    snprintf(g0 + p, sizeof(g0) - p, EN_END);
+    p = en_head(g1, sizeof(g1));                         /* intraday: the sun, 8:00-12:00 only, 6 GW */
+    p += en_series(g1 + p, sizeof(g1) - p, PSR("B16"), "quantity", t0 + 8 * 3600, 16, 900, 6000.0, 0.0, 0);
+    snprintf(g1 + p, sizeof(g1) - p, EN_END);
+    p = en_head(g2, sizeof(g2));
+    p += en_series(g2 + p, sizeof(g2) - p, "", "quantity", t0, 192, 900, 50000.0, 0.0, 0);          /* load 50 GW */
+    snprintf(g2 + p, sizeof(g2) - p, EN_END);
+    f_push(200, g0); f_push(200, g1); f_push(200, g2);
+    price_feed_tick(now);
+    CHECK(url_has("documentType=A69&processType=A01&in_Domain=10Y1001A1001A82H&periodStart=202610202200"));
+    price_feed_get_mix(&gm);
+    CHECK_I(gm.fetched, 0);                              /* nothing published mid-round */
+    price_feed_tick(now + 10);
+    CHECK(url_has("documentType=A69&processType=A40"));
+    CHECK(strcmp(f_accept, "application/xml") == 0);
+    price_feed_tick(now + 20);
+    CHECK(url_has("documentType=A65&processType=A01&outBiddingZone_Domain=10Y1001A1001A82H"));
+    CHECK_I(f_calls, 3);
+    price_feed_get_mix(&gm);
+    CHECK(strcmp(gm.src, "entsoe") == 0);
+    CHECK(gm.err[0] == '\0');
+    CHECK_I(gm.ren.n, 192);
+    CHECK_F(gm.solar_gw.v[0], 4.0, 1e-3);
+    CHECK_F(gm.solar_gw.v[32], 6.0, 1e-3);               /* intraday over day-ahead */
+    CHECK_F(gm.solar_gw.v[47], 6.0, 1e-3);
+    CHECK_F(gm.solar_gw.v[48], 4.0, 1e-3);
+    CHECK_F(gm.wind_on_gw.v[100], 10.0, 1e-3);
+    CHECK_F(gm.wind_off_gw.v[100], 2.0, 1e-3);
+    CHECK_F(gm.ren.v[0], 32.0, 1e-3);                    /* (4 + 10 + 2) / 50 */
+    CHECK_F(gm.ren.v[40], 36.0, 1e-3);
+    CHECK_F(gm.solar.v[40], 12.0, 1e-3);
+    CHECK_F(gm.wind_on.v[191], 20.0, 1e-3);
+    CHECK(s_enm.tomorrow);
+
+    /* nothing more for 3 h: neither ENTSO-E nor Energy-Charts' mix or SMARD */
+    int c = f_calls;
+    for (int64_t t = now + 30; t < now + 3 * 3600; t += 600) price_feed_tick(t);
+    CHECK_I(f_calls, c);
+    pf_src_t src[PF_SRC_N];
+    price_feed_sources(now + 60, src);
+    CHECK(src[PF_SRC_EN_MIX].used && !src[PF_SRC_MIX].used && !src[PF_SRC_SMARD].used);
+    CHECK_I(src[PF_SRC_EN_MIX].next, now + 20 + 3 * 3600);
+
+    /* no intraday forecast is no failure; no load forecast is */
+    reset(false);
+    en_cfg();
+    s_enp.day = t0; s_enp.tomorrow = true; s_enp.last_try = s_enp.last_ok = now;
+    f_push(200, g0); f_push(200, EN_NODATA); f_push(200, EN_NODATA);
+    price_feed_tick(now); price_feed_tick(now + 10); price_feed_tick(now + 20);
+    CHECK_I(s_enm_stage, 2);
+    CHECK(strcmp(s_enm.err, "ENTSO-E: keine Lastprognose") == 0);
+    /* ... the round resumes at the load after the pause, and is published */
+    f_push(200, g2);
+    price_feed_tick(now + 20 + 301);
+    CHECK(url_has("documentType=A65"));
+    price_feed_get_mix(&gm);
+    CHECK(strcmp(gm.src, "entsoe") == 0);
+    CHECK_F(gm.solar_gw.v[40], 4.0, 1e-3);
+
+    /* ENTSO-E down twice: Energy-Charts' mix is asked again */
+    reset(false);
+    en_cfg();
+    s_enp.day = t0; s_enp.tomorrow = true; s_enp.last_try = s_enp.last_ok = now;
+    price_feed_tick(now);                                /* no connection */
+    CHECK_I(s_enm.fails, 1);
+    c = f_calls;
+    price_feed_tick(now + 60);
+    CHECK_I(f_calls, c);                                 /* one failure: wait */
+    price_feed_tick(now + 301);
+    CHECK_I(s_enm.fails, 2);
+    f_push(200, mix_body(b3, sizeof(b3), t0, 96));
+    price_feed_tick(now + 311);
+    CHECK(url_has("ren_share_forecast"));
+    price_feed_get_mix(&gm);
+    CHECK(strcmp(gm.src, "energy-charts") == 0);
+#undef PSR
+}
+
 int main(void)
 {
     setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
@@ -1157,5 +1496,10 @@ int main(void)
     RUN(test_epex_extends_tibber);
     RUN(test_epex_alone);
     RUN(test_smard_stands_in_for_energy_charts);
+    RUN(test_entsoe_prices);
+    RUN(test_entsoe_which_series);
+    RUN(test_entsoe_errors);
+    RUN(test_entsoe_after_tibber);
+    RUN(test_entsoe_mix);
     return t_report("price_feed");
 }

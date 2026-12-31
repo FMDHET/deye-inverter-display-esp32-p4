@@ -675,6 +675,51 @@ static void test_a_record_from_before_is_named(void)
     TAGS(1, 2, 3, EM_METER_DEYE);
 }
 
+/* The ENTSO-E key: part of the one save, kept unless it is sent, and a
+ * record from before the field (builds 457-459) loads with none. */
+static void test_the_entsoe_key(void)
+{
+    reset();
+    char err[100] = "";
+    em_cfg_t c = base(), g;
+    CHECK_I(em_cfg_set_all2(&c, "tib", "3f2a8c1e-0000-4b1d-9c7e-5a6b7c8d9e0f", err, sizeof(err)), ESP_OK);
+    CHECK(em_cfg_has_entsoe() && em_cfg_has_token());
+    em_cfg_init();                                       /* from NVS */
+    em_cfg_get(&g);
+    CHECK(strcmp(g.entsoe_token, "3f2a8c1e-0000-4b1d-9c7e-5a6b7c8d9e0f") == 0);
+
+    /* kept by every save that does not name it */
+    snprintf(c.entsoe_token, sizeof(c.entsoe_token), "garbage");
+    CHECK_I(em_cfg_set(&c, err, sizeof(err)), ESP_OK);
+    CHECK_I(em_cfg_set_all(&c, "tib2", err, sizeof(err)), ESP_OK);
+    CHECK_I(em_cfg_set_token("tib3", err, sizeof(err)), ESP_OK);
+    em_cfg_get(&g);
+    CHECK(strcmp(g.entsoe_token, "3f2a8c1e-0000-4b1d-9c7e-5a6b7c8d9e0f") == 0);
+
+    /* refused: nothing changes, the Tibber token neither */
+    CHECK(em_cfg_set_all2(&c, "tib4", "with space", err, sizeof(err)) != ESP_OK);
+    CHECK(strstr(err, "ENTSO-E") != NULL);
+    CHECK(em_cfg_set_all2(&c, NULL, "0123456789012345678901234567890123456789", err, sizeof(err)) != ESP_OK);
+    em_cfg_get(&g);
+    CHECK(strcmp(g.tibber_token, "tib3") == 0);
+    CHECK(strcmp(g.entsoe_token, "3f2a8c1e-0000-4b1d-9c7e-5a6b7c8d9e0f") == 0);
+
+    /* a record of the build before: no key, everything else as it was */
+    em_cfg_t old = g;
+    CHECK_I(sizeof(em_cfg_t), EM_CFG_SIZE_V7 + EM_ENTSOE_MAX);
+    nvs_store_set_em_cfg(&old, EM_CFG_SIZE_V7);
+    memset(&g, 0, sizeof(g));
+    em_cfg_init();
+    em_cfg_get(&g);
+    CHECK(strcmp(g.tibber_token, "tib3") == 0);
+    CHECK(g.entsoe_token[0] == '\0' && !em_cfg_has_entsoe());
+
+    /* deleted on purpose */
+    CHECK_I(em_cfg_set_all2(&c, NULL, "3f2a8c1e", err, sizeof(err)), ESP_OK);
+    CHECK_I(em_cfg_set_all2(&c, NULL, "", err, sizeof(err)), ESP_OK);
+    CHECK(!em_cfg_has_entsoe() && em_cfg_has_token());
+}
+
 int main(void)
 {
     RUN(test_a_good_record_is_stored_and_loaded);
@@ -696,5 +741,6 @@ int main(void)
     RUN(test_another_device_gets_another_tag);
     RUN(test_device_list_write_failures);
     RUN(test_a_record_from_before_is_named);
+    RUN(test_the_entsoe_key);
     return t_report("em_cfg");
 }

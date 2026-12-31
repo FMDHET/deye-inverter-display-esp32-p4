@@ -388,7 +388,7 @@ function renderStatus() {
   const en = pr ? at(pr.energy, pr.t0, pr.step, now) : null;
   tile("emTPrice", p === null ? "–" : num(p, 1) + " ct/kWh",
        (en !== null ? "davon Energie " + num(en, 1) + " ct" : "")
-       + (pr && pr.src ? (en !== null ? " · " : "") + esc(pr.src === "tibber" ? "Tibber" : pr.src) : "")
+       + (pr && pr.src ? (en !== null ? " · " : "") + srcName(pr.src) : "")
        + (pr && pr.err ? '<br><span class="pos">' + esc(pr.err) + "</span>" : ""));
 
   const mx = mixAt(now);
@@ -994,7 +994,7 @@ function drawPlan() {
   $("emPlanSum").textContent = (p !== null ? "jetzt " + num(p, 1) + " ct" : "")
     + (first !== null ? " · Laden ab " + (first > midnight(now, 1) - 1 ? dayTxt(first) + " " : "") + hm(first) : "");
   const parts = [planDay >= 2 ? dayTxt(d0) + "–" + dayTxt(midnight(now, planDay === 3 ? 5 : 1)) : dayTxt(d0)];
-  if (pr) parts.push("Preise " + (pr.src === "tibber" ? "Tibber" : pr.src === "epex" ? "EPEX Predictor" : esc(pr.src || "?"))
+  if (pr) parts.push("Preise " + srcName(pr.src)
                      + (pr.fetched ? ", geholt " + hm(pr.fetched) : "") + (pr.err ? ' – <span class="pos">' + esc(pr.err) + "</span>" : ""));
   if (fcT !== null) parts.push("Prognose ab " + dayTxt(fcT) + " " + hm(fcT)
                                + (pr.fc_fetched ? " (EPEX Predictor, " + hm(pr.fc_fetched) + ")" : ""));
@@ -1599,6 +1599,15 @@ function renderTok() {
   $("emTokState").textContent = t ? "Token gesetzt" : "Token nicht gesetzt";
   $("emTokState").className = "pill " + (t ? "ok" : "");
   $("emTokDel").disabled = !t;
+  const e = D.cfg && D.cfg.en;
+  $("emEnState").textContent = e ? "Schlüssel gesetzt" : "Schlüssel nicht gesetzt";
+  $("emEnState").className = "pill " + (e ? "ok" : "");
+  $("emEnDel").disabled = !e;
+}
+/* Quelle der Preise, wie die Firmware sie nennt, als Name fuer die Seite */
+function srcName(s) {
+  return s === "tibber" ? "Tibber" : s === "epex" ? "EPEX Predictor" : s === "entsoe" ? "ENTSO-E"
+       : s === "energy-charts" ? "Energy-Charts" : esc(s || "?");
 }
 /* Pruefen wie im Zaehler-Tab: leer, unlesbar oder ausserhalb min/max wird
  * nicht gesendet; die Meldung nennt das Feld, der Fokus springt hin. */
@@ -1654,6 +1663,7 @@ async function postCfg(body, msgEl) {
     msgEl.textContent = "gespeichert";
     formDirty = false;
     $("emTok").value = "";
+    $("emEnKey").value = "";
     D.cfg = null;           /* frisch laden: der naechste Durchlauf fuellt das Formular */
     kick(true);
     setTimeout(() => { if (msgEl.textContent === "gespeichert") msgEl.textContent = ""; }, 5000);
@@ -1670,21 +1680,25 @@ $("emSave").addEventListener("click", () => {
   try { b = formBody(); } catch (e) { m.textContent = e.message; return; }
   const tok = $("emTok").value.trim();
   if (tok) b.token = tok;
+  const enKey = $("emEnKey").value.trim();
+  if (enKey) b.entsoe = enKey;
   postCfg(b, m);
 });
 /* Token loeschen schickt die zuletzt GELADENEN Werte mit, nicht das
  * Formular -- sonst wuerden halb getippte Aenderungen nebenbei gespeichert. */
-$("emTokDel").addEventListener("click", () => {
+function delKey(field, question) {
   const c = D.cfg;
-  if (!c || !confirm("Tibber-Token löschen? Ohne Token holt der Manager keine Preise mehr.")) return;
+  if (!c || !confirm(question)) return;
   const b = {};
   ["lat", "lon", "deye_kwh", "byd_kwh", "byd_res", "feedin", "byd_eff", "win_h", "neg0", "byd_plan", "charge_kw", "spread", "cycle", "soc_min", "soc_max", "mode", "byd_ctrl",
    "epex", "fc_margin", "max_chg", "byd_grid", "byd_grid_w", "inv_deye", "cyc_deye", "inv_byd", "cyc_byd", "planes"]
     .forEach(k => { b[k] = c[k]; });
-  b.token = "";
+  b[field] = "";
   const keep = formDirty;
   postCfg(b, $("emSaveMsg")).then(okd => { if (okd && keep) formDirty = true; });
-});
+}
+$("emTokDel").addEventListener("click", () => delKey("token", "Tibber-Token löschen? Ohne Token holt der Manager keine Preise mehr."));
+$("emEnDel").addEventListener("click", () => delKey("entsoe", "ENTSO-E-Schlüssel löschen? Preise und Strommix kommen dann wieder von Energy-Charts."));
 
 /* Ortssuche: Open-Meteo Geocoding, CORS ist dort offen */
 async function geoSearch() {
@@ -1900,7 +1914,7 @@ function renderSrc() {
     if (q.used) { used++; if (q.fails) bad++; }
     /* Was die letzte gute Antwort abdeckte; Open-Meteo: immer zwei Tage */
     const cov = !q.used || !q.last_ok ? "–" : i === 4 ? "heute + morgen" : q.tomorrow ? "heute + morgen"
-              : "nur heute" + (i >= 2 ? " (morgen kommt meist abends)" : i === 0 ? " (morgen ab ~13 Uhr)" : "");
+              : "nur heute" + (i === 0 || q.name === "ENTSO-E Preise" ? " (morgen ab ~13 Uhr)" : i >= 2 ? " (morgen kommt meist abends)" : "");
     const next = q.next ? (q.next <= now + 15 ? "jetzt" : when(q.next)) : "–";
     return "<tr><td>" + esc(q.name) + '<span class="host">' + esc(q.host) + "</span></td>"
       + '<td><span class="' + st[0] + '">' + st[1] + "</span>"

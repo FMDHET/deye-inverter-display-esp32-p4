@@ -25,7 +25,8 @@
 static const char *TAG = "price_feed";
 
 #define PF_CLOCK_OK       1700000000LL     /* before this the clock is not set  */
-#define PF_BUF_CAP        (48 * 1024)      /* Tibber ~20 kB for 2 days, EPEX ~33 kB for 6 */
+#define PF_BUF_CAP        (128 * 1024)     /* Tibber ~20 kB for 2 days, EPEX ~33 kB for 6,
+                                            * ENTSO-E's XML ~65 kB (3 forecasts, 2 days) */
 #define PF_MAX_ENT        640              /* entries of one answer we keep: EPEX has 577 */
 #define PF_VAT            1.19f
 #define PF_OFFSET_DEF     20.0f            /* ct, fees + taxes before Tibber told us */
@@ -68,6 +69,12 @@ static const char *TAG = "price_feed";
  * null (seen 2026-10-24, 19:41: today's wind and sun gone after a restart).
  * Intraday covers today. So day-ahead fills, intraday overwrites today with
  * the newer numbers; a null never overwrites a value. */
+/* ENTSO-E Transparency Platform, with the operator's key (em_cfg). The key
+ * comes last: https_get logs the first 48 characters of a failing URL. */
+#define EN_URL       "https://web-api.tp.entsoe.eu/api?%s&periodStart=%s&periodEnd=%s&securityToken=%s"
+#define EN_ZONE      "10Y1001A1001A82H"    /* bidding zone DE-LU */
+#define EN_STAGES    3                     /* generation day-ahead, intraday, load */
+
 #define GEN_STAGES   6
 /* Energy-Charts answers 429 after a handful of calls in a short time. With
  * prices (fallback), the mix and three generation forecasts all going there,
@@ -111,7 +118,9 @@ typedef struct {
     double      num[PF_MAX_ENT];
     em_series_t sm[4];              /* SMARD: sun, wind on, wind off, load (GW) */
     em_series_t smsh[4];            /* ... and the shares computed from them (%) */
+    em_series_t en[4];              /* ENTSO-E: the same four, a round of its own */
 } pf_big_t;
+_Static_assert(EM_MAX_SLOTS <= PF_MAX_ENT, "span[] doubles as a per-slot rank (en_put)");
 
 /* The getters run in the HTTP server task: copy under a spinlock. */
 static portMUX_TYPE  s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -119,6 +128,8 @@ static pf_big_t     *s_big;
 
 /* Task-only state. Static, not on the stack: the caller has ~6 kB. */
 static pf_job_t      s_tib, s_ec, s_mixj, s_genj, s_epexj, s_smj;
+static pf_job_t      s_enp, s_enm;      /* ENTSO-E: prices; wind, sun and load */
+static int           s_enm_stage;       /* ... next request of its round, 0..EN_STAGES-1 */
 static int           s_sm_stage;        /* SMARD: 0 = index, then 4 files per week */
 static int64_t       s_sm_week[2];      /* ... the weeks to fetch (ms, as SMARD names them) */
 static int           s_sm_weeks;
@@ -391,6 +402,7 @@ static void compute_spans(void)
 
 /* Put s_big->ts/s_big->va(/s_big->vb) onto total(/energy) for the day starting at t0 and
  * check the result. Returns false when today has no value at all. */
+static bool prices_finish(int64_t t0, em_series_t *total, em_series_t *energy, bool *tomorrow);
 static bool fill_prices(int64_t t0, em_series_t *total, em_series_t *energy, bool *tomorrow)
 {
     compute_spans();
@@ -400,6 +412,12 @@ static bool fill_prices(int64_t t0, em_series_t *total, em_series_t *energy, boo
         series_put(total,  s_big->ts[i], s_big->span[i], s_big->va[i]);
         series_put(energy, s_big->ts[i], s_big->span[i], s_big->vb[i]);
     }
+    return prices_finish(t0, total, energy, tomorrow);
+}
+
+/* ... and the check alone, for prices that are on the grid already. */
+static bool prices_finish(int64_t t0, em_series_t *total, em_series_t *energy, bool *tomorrow)
+{
     int i1 = slots(t0, local_at(t0, 1, 0));
     if (!any_finite(total, 0, i1)) return false;
     *tomorrow = any_finite(total, i1, EM_MAX_SLOTS);
@@ -512,12 +530,22 @@ static int64_t forced_due(const pf_job_t *j, int64_t now)
  * result may be out at Energy-Charts first. compose() takes a Tibber price
  * wherever there is one, so an estimated end price never overwrites a real
  * one. */
-static bool ec_needed(bool tok, int64_t now)
+static bool xchg_needed(bool tok, int64_t now)
 {
     int64_t day = local_midnight(now - PF_ROLL_PX);
     if (!tok || (s_tib.fails && s_tib.day < day)) return true;
     return s_tib.day >= day && !s_tib.tomorrow && now >= local_at(day, 0, PF_TMRW_FROM_H) &&
-           !(s_ec.day >= day && s_ec.tomorrow);
+           !(s_ec.day >= day && s_ec.tomorrow) && !(s_enp.day >= day && s_enp.tomorrow);
+}
+
+/* With a key, ENTSO-E is asked for that exchange price first (the auction's
+ * own publication, quarter hours, no tight rate limit); Energy-Charts only
+ * without a key or while ENTSO-E fails. */
+static bool en_key(void) { return s_cfg.entsoe_token[0] != '\0'; }
+
+static bool ec_needed(bool tok, int64_t now)
+{
+    return xchg_needed(tok, now) && (!en_key() || s_enp.fails);
 }
 
 /* ------------------------------------------------------------ results */
@@ -560,6 +588,12 @@ static const char *http_err(const char *who, esp_err_t rc, int status, char *out
 static const char *px_err(bool tok)
 {
     if (tok && s_tib.fails) return s_tib.err;
+    if (!tok && en_key()) {
+        /* ENTSO-E delivers: an old Energy-Charts failure says nothing. Both
+         * down: ENTSO-E's error, the one a wrong key shows up in. */
+        if (!s_enp.fails) return "";
+        return s_ec.fails ? s_enp.err : "";
+    }
     if (s_ec.fails && (!tok || s_tib.fails)) return s_ec.err;
     return "";
 }
@@ -573,7 +607,8 @@ static void publish_err(bool tok)
 }
 
 /* Compose the published prices, per quarter hour in the operator's order
- * (2026-12-02): Tibber, then Energy-Charts, then the EPEX Predictor. EPEX's
+ * (2026-12-02): Tibber, then the exchange price (ENTSO-E or Energy-Charts,
+ * whichever answered last -- `ecp`), then the EPEX Predictor. EPEX's
  * real part (up to epex_known) counts as known; from its first forecast on
  * every slot counts as forecast (`known` is where that starts). Without any
  * real prices (no Tibber, Energy-Charts down) the EPEX series alone still
@@ -634,7 +669,7 @@ static void compose(int64_t now, bool tok)
     c->total.n = c->energy.n = (uint16_t)n;
     c->known   = (uint16_t)(known < n ? known : n);
     c->tomorrow = tb->tomorrow || ec->tomorrow;
-    snprintf(c->src, sizeof(c->src), "%s", tb->total.n ? "tibber" : ec->total.n ? "energy-charts" : n ? "epex" : "");
+    snprintf(c->src, sizeof(c->src), "%s", tb->total.n ? "tibber" : ec->total.n ? ec->src : n ? "epex" : "");
     c->fetched    = tb->total.n ? tb->fetched : ec->total.n ? ec->fetched : (use_ep ? s_epexj.last_ok : 0);
     c->fc_fetched = use_ep ? s_epexj.last_ok : 0;
     snprintf(c->err, sizeof(c->err), "%s", px_err(tok));
@@ -1081,9 +1116,16 @@ static void gen_fetch(int64_t now)
 #define PF_REFRESH_SMARD (3 * 3600)
 static const int SMARD_ID[4] = { 125, 123, 3791, 411 };   /* forecast: PV, wind onshore, offshore, load */
 
+/* Energy-Charts' mix and generation are asked without an ENTSO-E key, or
+ * while ENTSO-E's forecasts fail. */
+static bool ecmix_needed(void)
+{
+    return !en_key() || s_enm.fails >= PF_SMARD_AFTER;
+}
+
 static bool smard_needed(void)
 {
-    return s_mixj.fails >= PF_SMARD_AFTER || (s_gen_on && s_genj.fails >= PF_SMARD_AFTER);
+    return ecmix_needed() && (s_mixj.fails >= PF_SMARD_AFTER || (s_gen_on && s_genj.fails >= PF_SMARD_AFTER));
 }
 
 static int64_t smard_due(int64_t now)
@@ -1118,9 +1160,9 @@ static bool smard_pair(const char *p, size_t len, int64_t *t, double *v)
     return true;
 }
 
-static void smard_publish(int64_t now, int64_t t0)
+static void mix_publish(int64_t now, int64_t t0, em_series_t *sm, const char *src)
 {
-    em_series_t *sm = s_big->sm, *sh = s_big->smsh;
+    em_series_t *sh = s_big->smsh;
     uint16_t n = slots(t0, local_at(t0, 1, 0));
     for (int k = 0; k < 3; k++)
         for (int i = EM_MAX_SLOTS - 1; i >= n; i--)
@@ -1146,7 +1188,7 @@ static void smard_publish(int64_t now, int64_t t0)
     s_big->mix.solar_gw = sm[0]; s_big->mix.wind_on_gw = sm[1]; s_big->mix.wind_off_gw = sm[2];
     s_big->mix.fetched = s_big->mix.gen_fetched = now;
     s_big->mix.err[0] = '\0';
-    snprintf(s_big->mix.src, sizeof(s_big->mix.src), "smard");
+    snprintf(s_big->mix.src, sizeof(s_big->mix.src), "%s", src);
     portEXIT_CRITICAL(&s_mux);
     s_sm_ok = now;
 }
@@ -1217,9 +1259,291 @@ next:
         job_fail(j, 0, "SMARD: keine Prognose f\xc3\xbcr heute");
         return;
     }
-    smard_publish(now, t0);
+    mix_publish(now, t0, s_big->sm, "smard");
     job_ok(j, now, t0, has_tomorrow(&s_big->sm[0], t0) && has_tomorrow(&s_big->sm[1], t0));
     ESP_LOGI(TAG, "SMARD stands in for Energy-Charts: %u slots", s_big->sm[0].n);
+}
+
+/* ------------------------------------------------------------ ENTSO-E
+ * The Transparency Platform of the European grid operators, with the
+ * operator's own key ("security token", free, by e-mail request). It is
+ * where the numbers of the others come from:
+ *   A44  day-ahead prices of the bidding zone DE-LU, quarter hours since
+ *        October 2025, EUR/MWh -- the exchange price, as from Energy-Charts.
+ *   A69  generation forecast for sun, wind on land and at sea, day-ahead
+ *        (A01) and intraday (A40), MW per quarter hour.
+ *   A65  load forecast, day-ahead, MW per quarter hour.
+ * No price FORECAST: beyond the auction's result the EPEX Predictor stays.
+ * The shares are computed as for SMARD (mix_publish): sun and wind over the
+ * forecast load, no biomass or hydro.
+ *
+ * The answers are XML: <TimeSeries> with <Period>s of <Point>s, each a
+ * position (from 1) on the period's resolution. A point may be left out when
+ * its value repeats the one before (curve type A03): a value lasts until the
+ * next point or the period's end. Walked as text, like the JSON. */
+static const char *mem_find(const char *p, const char *e, const char *s, size_t n)
+{
+    for (; p && p + n <= e; p++)
+        if (*p == *s && memcmp(p, s, n) == 0) return p;
+    return NULL;
+}
+
+/* The next <tag>...</tag> in [p, e): its content in *v / *len. Returns the
+ * position behind the closing tag, NULL when there is none. */
+static const char *xml_elem(const char *p, const char *e, const char *tag, const char **v, size_t *len)
+{
+    char open[72], close[72];
+    int  no = snprintf(open, sizeof(open), "<%s", tag);
+    int  nc = snprintf(close, sizeof(close), "</%s>", tag);
+    if (no >= (int)sizeof(open) || nc >= (int)sizeof(close)) return NULL;
+    for (;;) {
+        p = mem_find(p, e, open, (size_t)no);
+        if (!p) return NULL;
+        p += no;
+        if (p < e && (*p == '>' || *p == ' ')) break;       /* else a longer name */
+    }
+    while (p < e && *p != '>') p++;
+    if (p >= e) return NULL;
+    p++;
+    const char *c = mem_find(p, e, close, (size_t)nc);
+    if (!c) return NULL;
+    *v   = p;
+    *len = (size_t)(c - p);
+    return c + nc;
+}
+
+static bool xml_num(const char *p, const char *e, const char *tag, double *out)
+{
+    const char *v;
+    size_t      len;
+    char        tmp[32], *end;
+    if (!xml_elem(p, e, tag, &v, &len) || len == 0 || len >= sizeof(tmp)) return false;
+    memcpy(tmp, v, len);
+    tmp[len] = '\0';
+    double d = strtod(tmp, &end);
+    if (end == tmp || !isfinite(d)) return false;
+    *out = d;
+    return true;
+}
+
+/* "2026-10-20T22:00Z" -- UTC, minutes, no seconds. */
+static bool en_time(const char *s, size_t len, int64_t *out)
+{
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0;
+    if (len != 17 || s[16] != 'Z' || !digits(s, 4, &y) || s[4] != '-' || !digits(s + 5, 2, &mo) || s[7] != '-' ||
+        !digits(s + 8, 2, &d) || s[10] != 'T' || !digits(s + 11, 2, &h) || s[13] != ':' || !digits(s + 14, 2, &mi))
+        return false;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59) return false;
+    *out = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60;
+    return true;
+}
+
+static int32_t en_res(const char *v, size_t len)
+{
+    if (len == 5 && !memcmp(v, "PT15M", 5)) return 900;
+    if (len == 5 && !memcmp(v, "PT30M", 5)) return 1800;
+    if ((len == 5 && !memcmp(v, "PT60M", 5)) || (len == 4 && !memcmp(v, "PT1H", 4))) return 3600;
+    return 0;
+}
+
+/* v for the slots of [t, t1). With a rank (prices), a slot keeps the value
+ * of the better -- lower -- rank; s_big->span holds the rank per slot. */
+static void en_put(em_series_t *s, int64_t t, int64_t t1, float v, int32_t rank)
+{
+    if (!isfinite(v)) return;
+    for (t = em_slot_floor(t); t < t1; t += EM_SLOT_S) {
+        if (t < s->t0) continue;
+        int64_t i = (t - s->t0) / EM_SLOT_S;
+        if (i >= EM_MAX_SLOTS) return;
+        if (rank && isfinite(s->v[i]) && s_big->span[i] <= rank) continue;
+        s->v[i] = v;
+        if (rank) s_big->span[i] = rank;
+    }
+}
+
+enum { EN_PRICE, EN_GEN, EN_LOAD };
+
+/* The answer in s_buf onto the grid: prices (ct/kWh) into wpx.energy, the
+ * generation by type and the load (GW) into s_big->en[]. The targets were
+ * cleared by the caller; what an answer does not cover stays as it was (the
+ * intraday forecast overwrites the day-ahead one where it has values).
+ * Returns the number of values taken, -1 when the answer is malformed.
+ *
+ * Prices: only the day-ahead auction (contract type A01). Where a quarter
+ * hour is in more than one series, the finer resolution wins, then the lower
+ * "classification sequence" (1 = the single day-ahead coupling's result). */
+static int en_parse(size_t blen, int kind)
+{
+    const char *p = s_buf, *e = s_buf + blen, *ts, *v;
+    const char *valtag = kind == EN_PRICE ? "price.amount" : "quantity";
+    size_t      tl, vl;
+    int         pts = 0;
+    while ((p = xml_elem(p, e, "TimeSeries", &ts, &tl)) != NULL) {
+        const char *te = ts + tl, *hdr = mem_find(ts, te, "<Period", 7);
+        if (!hdr) continue;
+        em_series_t *dst;
+        double       seq = 1.0;
+        float        scale = 0.001f;                        /* MW -> GW */
+        if (kind == EN_PRICE) {
+            if (xml_elem(ts, hdr, "contract_MarketAgreement.type", &v, &vl) && !(vl == 3 && !memcmp(v, "A01", 3)))
+                continue;
+            xml_num(ts, hdr, "classificationSequence_AttributeInstanceComponent.position", &seq);
+            dst   = &s_big->wpx.energy;
+            scale = 0.1f;                                   /* EUR/MWh -> ct/kWh */
+        } else if (kind == EN_LOAD) {
+            dst = &s_big->en[3];
+        } else {
+            if (!xml_elem(ts, hdr, "psrType", &v, &vl) || vl != 3) continue;
+            int k = !memcmp(v, "B16", 3) ? 0 : !memcmp(v, "B19", 3) ? 1 : !memcmp(v, "B18", 3) ? 2 : -1;
+            if (k < 0) continue;                            /* sun, wind on land, wind at sea */
+            dst = &s_big->en[k];
+        }
+        const char *q = ts, *pd;
+        size_t      pl;
+        while ((q = xml_elem(q, te, "Period", &pd, &pl)) != NULL) {
+            const char *pe = pd + pl, *first = mem_find(pd, pe, "<Point", 6);
+            int64_t     start, end;
+            if (!first) continue;
+            if (!xml_elem(pd, first, "start", &v, &vl) || !en_time(v, vl, &start)) return -1;
+            if (!xml_elem(pd, first, "end", &v, &vl) || !en_time(v, vl, &end)) return -1;
+            if (!xml_elem(pd, pe, "resolution", &v, &vl)) return -1;
+            int32_t res = en_res(v, vl);
+            if (!res || end <= start) continue;
+            int32_t rank = kind == EN_PRICE ? res * 16 + (seq < 1.0 ? 1 : seq > 15.0 ? 15 : (int32_t)seq) : 0;
+            int64_t npos = (end - start) / res, prev = 0;
+            float   pv   = NAN;
+            const char *r = first, *pt;
+            size_t      ptl;
+            while ((r = xml_elem(r, pe, "Point", &pt, &ptl)) != NULL) {
+                double pos, val = NAN;
+                if (!xml_num(pt, pt + ptl, "position", &pos) || pos < 1.0 || pos > (double)npos ||
+                    (int64_t)pos <= prev)
+                    return -1;
+                bool has = xml_num(pt, pt + ptl, valtag, &val);
+                if (prev) en_put(dst, start + (prev - 1) * res, start + ((int64_t)pos - 1) * res, pv, rank);
+                prev = (int64_t)pos;
+                pv   = has ? (float)val * scale : NAN;
+                pts += has;
+            }
+            if (prev) en_put(dst, start + (prev - 1) * res, end, pv, rank);
+        }
+    }
+    return pts;
+}
+
+/* An answer without data is an "Acknowledgement" saying so, not an error of
+ * the transport. */
+static bool en_no_data(size_t blen)
+{
+    return mem_find(s_buf, s_buf + blen, "No matching data", 16) != NULL;
+}
+
+static esp_err_t en_get(const char *query, int64_t t0, size_t *len, int *status)
+{
+    char      a[16], b[16], url[288];
+    time_t    ta = (time_t)t0, tb = (time_t)local_at(t0, 2, 0);
+    struct tm tm;
+    gmtime_r(&ta, &tm);
+    strftime(a, sizeof(a), "%Y%m%d%H%M", &tm);
+    gmtime_r(&tb, &tm);
+    strftime(b, sizeof(b), "%Y%m%d%H%M", &tm);
+    snprintf(url, sizeof(url), EN_URL, query, a, b, s_cfg.entsoe_token);
+    /* XML asked for by name: to "Accept: application/json" (https_get's
+     * default) the platform answers 200 with a JSON of its own making --
+     * build 460 read that as "unerwartete Antwort" (2026-12-31). */
+    return https_get(&(https_req_t){ .url = url, .timeout_ms = 20000, .accept = "application/xml" },
+                     s_buf, PF_BUF_CAP, len, status);
+}
+
+static const char *en_http_err(esp_err_t rc, int status, char *out, size_t len)
+{
+    if (status == 401 || status == 403) return "ENTSO-E: Schl\xc3\xbcssel ung\xc3\xbcltig";
+    return http_err("ENTSO-E", rc, status, out, len);
+}
+
+static void en_price_fetch(int64_t now, bool tok)
+{
+    pf_job_t *j  = &s_enp;
+    int64_t   t0 = local_midnight(now);
+    char      why[80];
+    size_t    len = 0;
+    int       status = 0;
+    esp_err_t rc = en_get("documentType=A44&in_Domain=" EN_ZONE "&out_Domain=" EN_ZONE, t0, &len, &status);
+    j->last_try = now;
+
+    bool tomorrow = false;
+    const char *bad = NULL;
+    if (rc != ESP_OK) {
+        bad = en_http_err(rc, status, why, sizeof(why));
+    } else {
+        em_series_t *tot = &s_big->wpx.total, *en = &s_big->wpx.energy;
+        series_clear(tot, t0);
+        series_clear(en, t0);
+        s_n = en_parse(len, EN_PRICE);
+        /* No end price here either: VAT on the exchange part plus the fees
+         * Tibber last showed us (a NAN stays a NAN). */
+        for (int i = 0; i < EM_MAX_SLOTS; i++) tot->v[i] = en->v[i] * PF_VAT + s_offset;
+        if (s_n < 0 || (s_n == 0 && !en_no_data(len))) bad = "ENTSO-E: unerwartete Antwort";
+        else if (!prices_finish(t0, tot, en, &tomorrow)) bad = "ENTSO-E: keine Preise f\xc3\xbcr heute";
+    }
+    if (bad) {
+        job_fail(j, status, bad);
+        publish_err(tok);
+        return;
+    }
+    job_ok(j, now, t0, tomorrow);
+    publish_px(now, "entsoe", tomorrow, tok);
+    ESP_LOGI(TAG, "ENTSO-E: %d prices, %u slots, tomorrow %s, +%.2f ct %s",
+             s_n, s_big->wpx.total.n, tomorrow ? "yes" : "no", (double)s_offset,
+             s_offset_learned ? "(from Tibber)" : "(default)");
+}
+
+/* Wind, sun and load: three requests, one per tick. A round that fails
+ * resumes at the failed request. */
+static void en_mix_fetch(int64_t now)
+{
+    static const char *const query[EN_STAGES] = {
+        "documentType=A69&processType=A01&in_Domain=" EN_ZONE,
+        "documentType=A69&processType=A40&in_Domain=" EN_ZONE,
+        "documentType=A65&processType=A01&outBiddingZone_Domain=" EN_ZONE,
+    };
+    pf_job_t    *j  = &s_enm;
+    em_series_t *en = s_big->en;
+    int64_t      t0 = local_midnight(now);
+    char         why[80];
+    size_t       len = 0;
+    int          status = 0;
+    if (s_enm_stage && en[0].t0 != t0) s_enm_stage = 0;    /* midnight passed mid-round: start over */
+    int          st = s_enm_stage;
+    esp_err_t rc = en_get(query[st], t0, &len, &status);
+    j->last_try = now;
+
+    const char *bad = NULL;
+    if (rc != ESP_OK) {
+        bad = en_http_err(rc, status, why, sizeof(why));
+    } else {
+        if (st == 0) for (int k = 0; k < 4; k++) series_clear(&en[k], t0);
+        int n = en_parse(len, st == 2 ? EN_LOAD : EN_GEN);
+        if (n < 0 || (n == 0 && !en_no_data(len))) bad = "ENTSO-E: unerwartete Antwort";
+        else if (n == 0 && st == 0) bad = "ENTSO-E: keine Erzeugungsprognose";
+        else if (n == 0 && st == 2) bad = "ENTSO-E: keine Lastprognose";
+        /* no intraday forecast (yet) is no failure: the day-ahead one stands */
+    }
+    if (bad) {
+        job_fail(j, status, bad);
+        return;
+    }
+    j->fails = 0;
+    if (++s_enm_stage < EN_STAGES) return;                 /* the next request at the next tick */
+    s_enm_stage = 0;
+    int i1 = slots(t0, local_at(t0, 1, 0));
+    if (!any_finite(&en[0], 0, i1) || !any_finite(&en[1], 0, i1) || !any_finite(&en[3], 0, i1)) {
+        job_fail(j, 0, "ENTSO-E: keine Prognose f\xc3\xbcr heute");
+        return;
+    }
+    mix_publish(now, t0, en, "entsoe");
+    job_ok(j, now, t0, has_tomorrow(&en[0], t0) && has_tomorrow(&en[1], t0));
+    ESP_LOGI(TAG, "ENTSO-E: wind, sun and load, %u slots", en[0].n);
 }
 
 /* ------------------------------------------------------------ day roll
@@ -1282,26 +1606,34 @@ void price_feed_tick(int64_t now)
     /* EPEX switched on or off: the published prices change without a fetch. */
     if (s_epex_seen != s_cfg.epex_off && (s_big->firm.total.n || s_big->ecp.total.n || s_big->epex.n)) compose(now, tok);
 
-    enum { PF_NONE, PF_TIB, PF_EC, PF_EPEX, PF_MIX, PF_GEN, PF_SMARD } what = PF_NONE;
+    enum { PF_NONE, PF_TIB, PF_ENP, PF_EC, PF_EPEX, PF_ENM, PF_MIX, PF_GEN, PF_SMARD } what = PF_NONE;
     bool fpx = s_force_px, fmix = s_force_mix, fep = s_force_epex;
     bool ec_ok = !s_ec_last || now - s_ec_last >= PF_EC_SPACING;
     /* a generation round in progress continues without waiting 3 h */
     bool gen_go = s_gen_stage > 0 ? now >= s_genj.last_try + (s_genj.fails ? backoff_s(&s_genj) : 0)
                                   : now >= (fmix ? forced_due(&s_genj, now) : gen_due(&s_genj, now));
+    bool key = en_key(), ecmix = ecmix_needed();
+    /* ENTSO-E's round of three goes on like the generation's */
+    bool enm_go = key && (s_enm_stage > 0 ? now >= s_enm.last_try + (s_enm.fails ? backoff_s(&s_enm) : 0)
+                                          : now >= (fmix ? forced_due(&s_enm, now) : mix_due(&s_enm, now)));
     if (tok && now >= (fpx ? forced_due(&s_tib, now) : price_due(&s_tib, now)))
         what = PF_TIB;
+    else if (key && xchg_needed(tok, now) && now >= (fpx ? forced_due(&s_enp, now) : price_due(&s_enp, now)))
+        what = PF_ENP;
     else if (ec_ok && ec_needed(tok, now) && now >= (fpx ? forced_due(&s_ec, now) : ec_due(&s_ec, now)))
         what = PF_EC;
     else if (!s_cfg.epex_off && now >= (fep ? forced_due(&s_epexj, now) : epex_due(&s_epexj, now, false)))
         what = PF_EPEX;
-    else if (ec_ok && now >= (fmix ? forced_due(&s_mixj, now) : mix_due(&s_mixj, now)))
+    else if (enm_go)
+        what = PF_ENM;
+    else if (ec_ok && ecmix && now >= (fmix ? forced_due(&s_mixj, now) : mix_due(&s_mixj, now)))
         what = PF_MIX;
-    else if (ec_ok && s_gen_on && gen_go)
+    else if (ec_ok && s_gen_on && (ecmix || s_gen_stage > 0) && gen_go)
         what = PF_GEN;
     else if (smard_needed() && now >= smard_due(now))
         what = PF_SMARD;
     if (what == PF_NONE) return;
-    if (what != PF_TIB && what != PF_EPEX && what != PF_SMARD) s_ec_last = now;
+    if (what == PF_EC || what == PF_MIX || what == PF_GEN) s_ec_last = now;
 
     s_buf = PF_BUF_ALLOC(PF_BUF_CAP);
     if (!s_buf) {
@@ -1310,6 +1642,8 @@ void price_feed_tick(int64_t now)
     }
     switch (what) {
     case PF_TIB: s_force_px = false;  tibber_fetch(now, tok);   break;
+    case PF_ENP: s_force_px = false;  en_price_fetch(now, tok); break;
+    case PF_ENM: s_force_mix = false; en_mix_fetch(now);        break;
     case PF_EC:  s_force_px = false;  ec_price_fetch(now, tok); break;
     case PF_EPEX: s_force_epex = false; epex_fetch(now, tok);  break;
     case PF_MIX: s_force_mix = false; mix_fetch(now);           break;
@@ -1358,8 +1692,9 @@ void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N])
     bool tok = s_cfg.tibber_token[0] != '\0';
     portENTER_CRITICAL(&s_mux);
     j[PF_SRC_TIBBER] = s_tib; j[PF_SRC_EC_PRICE] = s_ec; j[PF_SRC_MIX] = s_mixj; j[PF_SRC_GEN] = s_genj;
-    j[PF_SRC_EPEX] = s_epexj; j[PF_SRC_SMARD] = s_smj;
-    int stage = s_gen_stage, sm_stage = s_sm_stage;
+    j[PF_SRC_EPEX] = s_epexj; j[PF_SRC_SMARD] = s_smj; j[PF_SRC_EN_PRICE] = s_enp; j[PF_SRC_EN_MIX] = s_enm;
+    int stage = s_gen_stage, sm_stage = s_sm_stage, en_stage = s_enm_stage;
+    bool key = en_key(), ecmix = ecmix_needed();
     portEXIT_CRITICAL(&s_mux);
     for (int i = 0; i < PF_SRC_N; i++) {
         pf_src_t *o = &out[i];
@@ -1370,8 +1705,13 @@ void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N])
     }
     out[PF_SRC_TIBBER].used   = tok;
     out[PF_SRC_EC_PRICE].used = ec_needed(tok, now) || s_ec.last_try;
-    out[PF_SRC_MIX].used      = true;
-    out[PF_SRC_GEN].used      = s_gen_on;
+    /* Not asked any more since ENTSO-E took over: an old failure of
+     * Energy-Charts is not a source that is down. */
+    out[PF_SRC_MIX].used      = ecmix || (j[PF_SRC_MIX].last_try && !j[PF_SRC_MIX].fails);
+    out[PF_SRC_GEN].used      = s_gen_on && (ecmix || (j[PF_SRC_GEN].last_try && !j[PF_SRC_GEN].fails));
+    out[PF_SRC_EN_PRICE].used = key;
+    out[PF_SRC_EN_MIX].used   = key;
+    out[PF_SRC_EN_MIX].stage  = (uint8_t)en_stage;
     out[PF_SRC_GEN].stage     = (uint8_t)stage;
     out[PF_SRC_EPEX].used     = !s_cfg.epex_off;
     out[PF_SRC_SMARD].used    = smard_needed() || j[PF_SRC_SMARD].last_try;
@@ -1379,9 +1719,13 @@ void price_feed_sources(int64_t now, pf_src_t out[PF_SRC_N])
     if (now >= PF_CLOCK_OK) {
         if (tok) out[PF_SRC_TIBBER].next = price_due(&j[PF_SRC_TIBBER], now);
         if (ec_needed(tok, now)) out[PF_SRC_EC_PRICE].next = ec_due(&j[PF_SRC_EC_PRICE], now);
-        out[PF_SRC_MIX].next = mix_due(&j[PF_SRC_MIX], now);
+        if (ecmix) out[PF_SRC_MIX].next = mix_due(&j[PF_SRC_MIX], now);
+        if (key && xchg_needed(tok, now)) out[PF_SRC_EN_PRICE].next = price_due(&j[PF_SRC_EN_PRICE], now);
+        if (key) out[PF_SRC_EN_MIX].next = en_stage > 0 ? j[PF_SRC_EN_MIX].last_try
+                                                          + (j[PF_SRC_EN_MIX].fails ? backoff_s(&j[PF_SRC_EN_MIX]) : 0)
+                                                        : mix_due(&j[PF_SRC_EN_MIX], now);
         out[PF_SRC_EPEX].next = epex_due(&j[PF_SRC_EPEX], now, s_cfg.epex_off);
-        out[PF_SRC_GEN].next = stage > 0 ? j[PF_SRC_GEN].last_try + PF_EC_SPACING
+        if (ecmix || stage > 0) out[PF_SRC_GEN].next = stage > 0 ? j[PF_SRC_GEN].last_try + PF_EC_SPACING
                                            + (j[PF_SRC_GEN].fails ? backoff_s(&j[PF_SRC_GEN]) : 0)
                                          : gen_due(&j[PF_SRC_GEN], now);
         if (smard_needed()) out[PF_SRC_SMARD].next = smard_due(now);

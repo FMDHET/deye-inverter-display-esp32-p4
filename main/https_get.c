@@ -99,7 +99,7 @@ esp_err_t https_get(const https_req_t *rq, char *buf, size_t cap, size_t *len, i
         esp_http_client_set_header(c, "Content-Type", "application/json");
         body_len = (int)strlen(rq->post_json);
     }
-    esp_http_client_set_header(c, "Accept", "application/json");
+    esp_http_client_set_header(c, "Accept", rq->accept ? rq->accept : "application/json");
 
     int64_t t_open = esp_timer_get_time();
     e = esp_http_client_open(c, body_len);

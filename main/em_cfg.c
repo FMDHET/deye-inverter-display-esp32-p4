@@ -24,7 +24,9 @@ _Static_assert(EM_CFG_SIZE_V5 == EM_CFG_SIZE_V4 + 12, "em_cfg_t v5 layout");
 _Static_assert(offsetof(em_cfg_t, rsv_until) == EM_CFG_SIZE_V5, "em_cfg_t v6 fields start where v5 ended");
 _Static_assert(EM_CFG_SIZE_V6 == EM_CFG_SIZE_V5 + 8, "em_cfg_t v6 layout");
 _Static_assert(offsetof(em_cfg_t, mkey) == EM_CFG_SIZE_V6, "em_cfg_t v7 fields start where v6 ended");
-_Static_assert(sizeof(em_cfg_t) == EM_CFG_SIZE_V6 + EM_MAX_PLANES * 5 + 2, "em_cfg_t layout");
+_Static_assert(EM_CFG_SIZE_V7 == EM_CFG_SIZE_V6 + EM_MAX_PLANES * 5 + 2, "em_cfg_t v7 layout");
+_Static_assert(offsetof(em_cfg_t, entsoe_token) == EM_CFG_SIZE_V7, "em_cfg_t v8 fields start where v7 ended");
+_Static_assert(sizeof(em_cfg_t) == EM_CFG_SIZE_V7 + EM_ENTSOE_MAX, "em_cfg_t layout");
 
 static em_cfg_t     s_cfg = { .ver = EM_CFG_VER, .charge_kw = EM_DEF_CHARGE_KW,
                               .min_spread_ct = EM_DEF_MIN_SPREAD, .cycle_cost_ct = EM_DEF_CYCLE_COST,
@@ -245,6 +247,14 @@ static bool token_ok(const char *t)
     return true;
 }
 
+/* The ENTSO-E key is a UUID; the same characters, shorter. */
+static bool entsoe_ok(const char *t)
+{
+    return strlen(t) < EM_ENTSOE_MAX && token_ok(t);
+}
+
+#define ENTSOE_ERR "ENTSO-E-Schlüssel: nur Buchstaben, Ziffern und - (höchstens 39 Zeichen)"
+
 void em_cfg_init(void)
 {
     em_cfg_t c;
@@ -253,6 +263,8 @@ void em_cfg_init(void)
     defaults(&c);
     char err[80];
     c.tibber_token[EM_TOKEN_MAX - 1] = '\0';
+    c.entsoe_token[EM_ENTSOE_MAX - 1] = '\0';
+    if (!entsoe_ok(c.entsoe_token)) memset(c.entsoe_token, 0, sizeof(c.entsoe_token));
     if (check(&c, err, sizeof(err)) != ESP_OK || !token_ok(c.tibber_token)) {
         ESP_LOGW(TAG, "stored settings invalid (%s), ignored", err);
         return;
@@ -280,6 +292,14 @@ bool em_cfg_has_token(void)
     return b;
 }
 
+bool em_cfg_has_entsoe(void)
+{
+    portENTER_CRITICAL(&s_mux);
+    bool b = s_cfg.entsoe_token[0] != '\0';
+    portEXIT_CRITICAL(&s_mux);
+    return b;
+}
+
 static esp_err_t store(const em_cfg_t *c, char *err, size_t len)
 {
     if (nvs_store_set_em_cfg(c, sizeof(*c)) != ESP_OK)
@@ -300,6 +320,7 @@ esp_err_t em_cfg_set(const em_cfg_t *in, char *err, size_t len)
     bind(&c);
     portENTER_CRITICAL(&s_mux);
     memcpy(c.tibber_token, s_cfg.tibber_token, sizeof(c.tibber_token));   /* kept */
+    memcpy(c.entsoe_token, s_cfg.entsoe_token, sizeof(c.entsoe_token));
     portEXIT_CRITICAL(&s_mux);
     e = store(&c, err, len);
     if (e == ESP_OK)
@@ -308,6 +329,11 @@ esp_err_t em_cfg_set(const em_cfg_t *in, char *err, size_t len)
 }
 
 esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t len)
+{
+    return em_cfg_set_all2(in, tok, NULL, err, len);
+}
+
+esp_err_t em_cfg_set_all2(const em_cfg_t *in, const char *tok, const char *entsoe, char *err, size_t len)
 {
     if (!in) return refuse(err, len, "keine Angaben");
     /* Heap, not stack: called from the httpd task below a JSON parse. */
@@ -320,8 +346,18 @@ esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t 
      * refused must not leave the other fields saved behind it. */
     if (e == ESP_OK && tok && !token_ok(tok))
         e = refuse(err, len, "Tibber-Token: nur Buchstaben, Ziffern, - _ . (höchstens 95 Zeichen)");
+    if (e == ESP_OK && entsoe && !entsoe_ok(entsoe))
+        e = refuse(err, len, ENTSOE_ERR);
     if (e == ESP_OK) {
         bind(c);
+        if (entsoe) {
+            memset(c->entsoe_token, 0, sizeof(c->entsoe_token));
+            memcpy(c->entsoe_token, entsoe, strlen(entsoe));
+        } else {
+            portENTER_CRITICAL(&s_mux);
+            memcpy(c->entsoe_token, s_cfg.entsoe_token, sizeof(c->entsoe_token));   /* kept */
+            portEXIT_CRITICAL(&s_mux);
+        }
         if (tok) {
             memset(c->tibber_token, 0, sizeof(c->tibber_token));
             memcpy(c->tibber_token, tok, strlen(tok));
@@ -332,8 +368,9 @@ esp_err_t em_cfg_set_all(const em_cfg_t *in, const char *tok, char *err, size_t 
         }
         e = store(c, err, len);             /* one write, then one swap */
         if (e == ESP_OK)
-            ESP_LOGI(TAG, "settings saved: %u PV planes, %.4f/%.4f%s", c->nplanes, c->lat, c->lon,
-                     !tok ? "" : tok[0] ? ", Tibber token stored" : ", Tibber token deleted");
+            ESP_LOGI(TAG, "settings saved: %u PV planes, %.4f/%.4f%s%s", c->nplanes, c->lat, c->lon,
+                     !tok ? "" : tok[0] ? ", Tibber token stored" : ", Tibber token deleted",
+                     !entsoe ? "" : entsoe[0] ? ", ENTSO-E key stored" : ", ENTSO-E key deleted");
     }
     free(c);
     return e;
